@@ -1,11 +1,17 @@
 import UIKit
 
-/// Sits behind the ink inside the canvas scroll view and always covers exactly
-/// the visible viewport. It redraws the pages that are on screen for the current
-/// scroll offset and zoom, so lines stay crisp at any zoom and memory stays at
-/// one screen's worth no matter how many pages the note has.
+/// Sits behind the (transparent) canvas, outside PencilKit's own view tree, and
+/// covers the visible viewport. It redraws the pages that are on screen for the
+/// current scroll offset and zoom, so lines stay crisp at any zoom and memory
+/// stays at one screen's worth no matter how many pages the note has.
+///
+/// It must not live inside the PKCanvasView: PencilKit rebuilds its ink tiles
+/// after zoom and rotation and can insert them beneath any view placed there,
+/// which hides the ink.
 final class PaperBackgroundView: UIView {
     var zoomScale: CGFloat = 1
+    /// The canvas's content offset (its bounds origin), in zoomed points.
+    var contentOrigin: CGPoint = .zero
     var pageCount: Int = 1
     var style: PaperStyle = .lined
 
@@ -19,20 +25,19 @@ final class PaperBackgroundView: UIView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    /// Follows the scroll view's visible bounds (its frame origin is the
-    /// content offset) and redraws.
-    func update(viewport: CGRect, zoomScale: CGFloat, pageCount: Int, style: PaperStyle) {
+    /// Matches the canvas's scroll position and zoom, then redraws.
+    func update(contentOrigin: CGPoint, zoomScale: CGFloat, pageCount: Int, style: PaperStyle) {
+        self.contentOrigin = contentOrigin
         self.zoomScale = zoomScale
         self.pageCount = pageCount
         self.style = style
-        if frame != viewport { frame = viewport }
         setNeedsDisplay()
     }
 
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext(), zoomScale > 0 else { return }
         let z = zoomScale
-        let origin = frame.origin
+        let origin = contentOrigin
         let visibleTop = origin.y / z
         let visibleBottom = (origin.y + bounds.height) / z
 

@@ -46,7 +46,10 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         canvasView.bouncesZoom = true
         canvasView.drawing = model.initialDrawing
         canvasView.delegate = self
-        canvasView.insertSubview(paperView, at: 0)
+        // The paper sits behind the transparent canvas, not inside it (see PaperBackgroundView).
+        paperView.frame = view.bounds
+        paperView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(paperView)
         view.addSubview(canvasView)
 
         let pencil = UIPencilInteraction()
@@ -96,6 +99,22 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         let maxY = max(0, canvasView.contentSize.height - canvasView.bounds.height)
         canvasView.contentOffset = CGPoint(x: -canvasView.contentInset.left,
                                            y: min(maxY, topY * canvasView.zoomScale))
+        if !firstLayout { refreshInkTiles() }
+    }
+
+    /// After a programmatic zoom change (rotation) PencilKit only redraws its ink
+    /// tiles at the new scale once the scroll position changes. At the top of a
+    /// note the position doesn't change, so some ink would stay blank until the
+    /// next scroll. Nudging the offset by a point and back forces the redraw.
+    private func refreshInkTiles() {
+        DispatchQueue.main.async { [weak self] in
+            guard let canvas = self?.canvasView else { return }
+            let offset = canvas.contentOffset
+            canvas.contentOffset = CGPoint(x: offset.x, y: offset.y + 1)
+            canvas.layoutIfNeeded()
+            canvas.contentOffset = offset
+            canvas.layoutIfNeeded()
+        }
     }
 
     private func updateContentSize() {
@@ -113,9 +132,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     }
 
     private func refreshPaper() {
-        paperView.update(viewport: canvasView.bounds, zoomScale: canvasView.zoomScale,
+        paperView.update(contentOrigin: canvasView.bounds.origin, zoomScale: canvasView.zoomScale,
                          pageCount: model.pageCount, style: model.paperStyle)
-        canvasView.sendSubviewToBack(paperView)
         selection.layout()
 
         let centerY = (canvasView.bounds.midY) / max(canvasView.zoomScale, 0.01)

@@ -19,11 +19,13 @@ struct EraserSize: Identifiable, Equatable {
     let points: CGFloat
     let dot: CGFloat
 
+    // PencilKit's pixel eraser won't go below about 16 points, so the sizes
+    // start there and are spaced to stay clearly different.
     static let all: [EraserSize] = [
-        EraserSize(id: 0, name: "Small", points: 8, dot: 7),
-        EraserSize(id: 1, name: "Medium", points: 18, dot: 11),
-        EraserSize(id: 2, name: "Large", points: 34, dot: 15),
-        EraserSize(id: 3, name: "Extra Large", points: 60, dot: 19),
+        EraserSize(id: 0, name: "Small", points: 16, dot: 7),
+        EraserSize(id: 1, name: "Medium", points: 26, dot: 11),
+        EraserSize(id: 2, name: "Large", points: 40, dot: 15),
+        EraserSize(id: 3, name: "Extra Large", points: 64, dot: 19),
     ]
 }
 
