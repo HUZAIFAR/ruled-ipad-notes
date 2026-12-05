@@ -17,8 +17,6 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private var hasUnsavedChanges = false
     private var saveWork: DispatchWorkItem?
     private var lastPencilTap = Date.distantPast
-    private var savedScrollTouchTypes: [NSNumber]?
-    private var savedScrollMinTouches: Int?
 
     init(model: NoteEditorModel) {
         self.model = model
@@ -149,34 +147,16 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         setBoxMode(tool == .box, finger: finger)
     }
 
-    /// In box mode PencilKit stops drawing and our own pan gesture takes the
-    /// Pencil (or one finger when finger drawing is on). Scrolling keeps
-    /// working with fingers (or two fingers).
+    /// In box mode PencilKit stops drawing and the box gesture takes the Pencil
+    /// (or one finger when finger drawing is on). PencilKit's own scroll gesture
+    /// is left alone: it only ever takes fingers, needing one finger in
+    /// Pencil-only mode and two when finger drawing is on, so scrolling keeps
+    /// working either way.
     private func setBoxMode(_ on: Bool, finger: Bool) {
         canvasView.drawingGestureRecognizer.isEnabled = !on
         selection.isEnabled = on
         selection.allowsFinger = finger
-        let pan = canvasView.panGestureRecognizer
-        if on {
-            if savedScrollTouchTypes == nil {
-                savedScrollTouchTypes = pan.allowedTouchTypes
-                savedScrollMinTouches = pan.minimumNumberOfTouches
-            }
-            if finger {
-                pan.allowedTouchTypes = savedScrollTouchTypes ?? pan.allowedTouchTypes
-                pan.minimumNumberOfTouches = 2
-            } else {
-                pan.allowedTouchTypes = [UITouch.TouchType.direct, .indirect, .indirectPointer]
-                    .map { NSNumber(value: $0.rawValue) }
-                pan.minimumNumberOfTouches = savedScrollMinTouches ?? 1
-            }
-        } else {
-            if let types = savedScrollTouchTypes { pan.allowedTouchTypes = types }
-            if let min = savedScrollMinTouches { pan.minimumNumberOfTouches = min }
-            savedScrollTouchTypes = nil
-            savedScrollMinTouches = nil
-            selection.clear()
-        }
+        if !on { selection.clear() }
     }
 
     // MARK: Apple Pencil double-tap
