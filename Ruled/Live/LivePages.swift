@@ -11,6 +11,10 @@ enum LivePages {
     /// Fingerprints keyed by page number (1-based).
     static func fingerprints(of drawing: PKDrawing, pageCount: Int, style: PaperStyle) -> [Int: String] {
         guard pageCount > 0 else { return [:] }
+        // Hash the drawing in the form it's saved in. Fresh ink carries more
+        // precision than the saved copy, and a note that's closed and opened
+        // again must give the same fingerprints, or every page goes out again.
+        let drawing = (try? PKDrawing(data: drawing.dataRepresentation())) ?? drawing
         var hashes = (0..<pageCount).map { index -> FNV in
             var hash = FNV()
             hash.add(renderVersion)
