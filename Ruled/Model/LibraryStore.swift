@@ -1,0 +1,292 @@
+import Foundation
+import PencilKit
+import UIKit
+
+/// Owns the folder tree, note metadata and the ink files on disk.
+///
+/// Layout inside the app's Documents folder:
+///
+///     RuledLibrary/
+///       library.json            folders + note metadata
+///       Notes/<id>.drawing      PencilKit ink, one file per note
+///       Thumbnails/<id>.png     first-page preview for the library grid
+final class LibraryStore: ObservableObject {
+    @Published private(set) var index = LibraryIndex()
+    /// Bumped whenever a note's thumbnail file is rewritten.
+    @Published private(set) var thumbnailVersions: [UUID: Int] = [:]
+
+    let rootURL: URL
+    let notesURL: URL
+    let thumbnailsURL: URL
+    private var indexURL: URL { rootURL.appendingPathComponent("library.json") }
+    private let ioQueue = DispatchQueue(label: "ruled.library.io", qos: .utility)
+
+    init(rootURL: URL? = nil) {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        self.rootURL = rootURL ?? docs.appendingPathComponent("RuledLibrary", isDirectory: true)
+        notesURL = self.rootURL.appendingPathComponent("Notes", isDirectory: true)
+        thumbnailsURL = self.rootURL.appendingPathComponent("Thumbnails", isDirectory: true)
+        for dir in [self.rootURL, notesURL, thumbnailsURL] {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        load()
+    }
+
+    // MARK: Persistence
+
+    private func load() {
+        guard let data = try? Data(contentsOf: indexURL),
+              let decoded = try? JSONDecoder().decode(LibraryIndex.self, from: data) else { return }
+        index = decoded
+    }
+
+    private func persist() {
+        let snapshot = index
+        ioQueue.async { [indexURL] in
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            guard let data = try? encoder.encode(snapshot) else { return }
+            try? data.write(to: indexURL, options: .atomic)
+        }
+    }
+
+    // MARK: Queries
+
+    func folder(_ id: UUID?) -> Folder? {
+        guard let id else { return nil }
+        return index.folders.first { $0.id == id }
+    }
+
+    func note(_ id: UUID) -> NoteMeta? {
+        index.notes.first { $0.id == id }
+    }
+
+    func folders(in parentID: UUID?, sort: LibrarySort = .name) -> [Folder] {
+        let items = index.folders.filter { $0.parentID == parentID }
+        switch sort {
+        case .name: return items.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        case .modified: return items.sorted { $0.modified > $1.modified }
+        case .created: return items.sorted { $0.created > $1.created }
+        }
+    }
+
+    func notes(in folderID: UUID?, sort: LibrarySort = .modified) -> [NoteMeta] {
+        let items = index.notes.filter { $0.folderID == folderID }
+        switch sort {
+        case .name: return items.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        case .modified: return items.sorted { $0.modified > $1.modified }
+        case .created: return items.sorted { $0.created > $1.created }
+        }
+    }
+
+    func itemCount(in folderID: UUID) -> Int {
+        index.folders.filter { $0.parentID == folderID }.count + index.notes.filter { $0.folderID == folderID }.count
+    }
+
+    /// Ancestors from the root down to (and including) the folder.
+    func path(to folderID: UUID?) -> [Folder] {
+        var result: [Folder] = []
+        var current = folder(folderID)
+        while let f = current {
+            result.insert(f, at: 0)
+            current = folder(f.parentID)
+        }
+        return result
+    }
+
+    func descendantFolderIDs(of id: UUID) -> Set<UUID> {
+        var result: Set<UUID> = []
+        var queue = [id]
+        while let next = queue.popLast() {
+            for child in index.folders where child.parentID == next && !result.contains(child.id) {
+                result.insert(child.id)
+                queue.append(child.id)
+            }
+        }
+        return result
+    }
+
+    /// Notes inside a folder and all of its subfolders.
+    func noteCount(inTreeOf id: UUID) -> Int {
+        let ids = descendantFolderIDs(of: id).union([id])
+        return index.notes.filter { $0.folderID.map(ids.contains) ?? false }.count
+    }
+
+    // MARK: Folders
+
+    @discardableResult
+    func createFolder(name: String, in parentID: UUID?) -> Folder {
+        let folder = Folder(name: cleaned(name, fallback: "New Folder"), parentID: parentID)
+        index.folders.append(folder)
+        touchFolder(parentID)
+        persist()
+        return folder
+    }
+
+    func renameFolder(_ id: UUID, to name: String) {
+        guard let i = index.folders.firstIndex(where: { $0.id == id }) else { return }
+        index.folders[i].name = cleaned(name, fallback: index.folders[i].name)
+        index.folders[i].modified = Date()
+        persist()
+    }
+
+    func canMove(folder id: UUID, to parentID: UUID?) -> Bool {
+        guard let parentID else { return true }
+        return parentID != id && !descendantFolderIDs(of: id).contains(parentID)
+    }
+
+    func moveFolder(_ id: UUID, to parentID: UUID?) {
+        guard canMove(folder: id, to: parentID),
+              let i = index.folders.firstIndex(where: { $0.id == id }) else { return }
+        index.folders[i].parentID = parentID
+        index.folders[i].modified = Date()
+        touchFolder(parentID)
+        persist()
+    }
+
+    /// Deletes the folder, every subfolder and every note inside them.
+    func deleteFolder(_ id: UUID) {
+        let ids = descendantFolderIDs(of: id).union([id])
+        let doomed = index.notes.filter { $0.folderID.map(ids.contains) ?? false }.map(\.id)
+        index.folders.removeAll { ids.contains($0.id) }
+        index.notes.removeAll { doomed.contains($0.id) }
+        persist()
+        removeFiles(for: doomed)
+    }
+
+    // MARK: Notes
+
+    @discardableResult
+    func createNote(title: String = "Untitled", in folderID: UUID?) -> NoteMeta {
+        let note = NoteMeta(title: cleaned(title, fallback: "Untitled"), folderID: folderID, pageCount: 1)
+        index.notes.append(note)
+        touchFolder(folderID)
+        persist()
+        return note
+    }
+
+    func renameNote(_ id: UUID, to title: String) {
+        guard let i = index.notes.firstIndex(where: { $0.id == id }) else { return }
+        index.notes[i].title = cleaned(title, fallback: index.notes[i].title)
+        index.notes[i].modified = Date()
+        persist()
+    }
+
+    func moveNote(_ id: UUID, to folderID: UUID?) {
+        guard let i = index.notes.firstIndex(where: { $0.id == id }) else { return }
+        index.notes[i].folderID = folderID
+        touchFolder(folderID)
+        persist()
+    }
+
+    func deleteNote(_ id: UUID) {
+        index.notes.removeAll { $0.id == id }
+        persist()
+        removeFiles(for: [id])
+    }
+
+    @discardableResult
+    func duplicateNote(_ id: UUID) -> NoteMeta? {
+        guard let original = note(id) else { return nil }
+        var copy = NoteMeta(title: original.title + " copy", folderID: original.folderID, pageCount: original.pageCount)
+        copy.modified = Date()
+        index.notes.append(copy)
+        persist()
+        let pairs = [(drawingURL(for: id), drawingURL(for: copy.id)),
+                     (thumbnailURL(for: id), thumbnailURL(for: copy.id))]
+        ioQueue.async { [weak self] in
+            for (from, to) in pairs { try? FileManager.default.copyItem(at: from, to: to) }
+            DispatchQueue.main.async { self?.thumbnailVersions[copy.id, default: 0] += 1 }
+        }
+        return copy
+    }
+
+    // MARK: Ink
+
+    func drawingURL(for id: UUID) -> URL { notesURL.appendingPathComponent("\(id.uuidString).drawing") }
+    func thumbnailURL(for id: UUID) -> URL { thumbnailsURL.appendingPathComponent("\(id.uuidString).png") }
+
+    func loadDrawing(for id: UUID) -> PKDrawing {
+        guard let data = try? Data(contentsOf: drawingURL(for: id)),
+              let drawing = try? PKDrawing(data: data) else { return PKDrawing() }
+        return drawing
+    }
+
+    /// Saves ink off the main thread, updates metadata and refreshes the thumbnail.
+    func saveDrawing(_ drawing: PKDrawing, pageCount: Int, for id: UUID) {
+        if let i = index.notes.firstIndex(where: { $0.id == id }) {
+            index.notes[i].modified = Date()
+            index.notes[i].pageCount = pageCount
+            touchFolder(index.notes[i].folderID)
+            persist()
+        }
+        let drawingURL = drawingURL(for: id)
+        let thumbURL = thumbnailURL(for: id)
+        ioQueue.async { [weak self] in
+            try? drawing.dataRepresentation().write(to: drawingURL, options: .atomic)
+            if let png = Self.renderThumbnail(for: drawing).pngData() {
+                try? png.write(to: thumbURL, options: .atomic)
+            }
+            DispatchQueue.main.async {
+                ThumbnailCache.shared.invalidate(id)
+                self?.thumbnailVersions[id, default: 0] += 1
+            }
+        }
+    }
+
+    /// First page, paper and ink, about 280pt wide.
+    static func renderThumbnail(for drawing: PKDrawing) -> UIImage {
+        let width: CGFloat = 280
+        let scale = width / PageLayout.pageSize.width
+        let size = CGSize(width: width, height: PageLayout.pageSize.height * scale)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 2
+        format.opaque = true
+        let page = PageLayout.pageRect(0)
+        var ink: UIImage?
+        UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+            ink = drawing.image(from: page, scale: scale * 2)
+        }
+        return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+            ctx.cgContext.scaleBy(x: scale, y: scale)
+            PaperRenderer.drawPaper(in: ctx.cgContext, lineWidth: 1.5)
+            ink?.draw(in: CGRect(origin: .zero, size: PageLayout.pageSize))
+        }
+    }
+
+    // MARK: Helpers
+
+    private func touchFolder(_ id: UUID?) {
+        guard let id, let i = index.folders.firstIndex(where: { $0.id == id }) else { return }
+        index.folders[i].modified = Date()
+    }
+
+    private func removeFiles(for ids: [UUID]) {
+        let urls = ids.flatMap { [drawingURL(for: $0), thumbnailURL(for: $0)] }
+        ioQueue.async {
+            for url in urls { try? FileManager.default.removeItem(at: url) }
+        }
+    }
+
+    private func cleaned(_ name: String, fallback: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? fallback : trimmed
+    }
+}
+
+/// Small in-memory cache for library thumbnails.
+final class ThumbnailCache {
+    static let shared = ThumbnailCache()
+    private let cache = NSCache<NSString, UIImage>()
+
+    func image(for id: UUID, url: URL) -> UIImage? {
+        if let hit = cache.object(forKey: id.uuidString as NSString) { return hit }
+        guard let image = UIImage(contentsOfFile: url.path) else { return nil }
+        cache.setObject(image, forKey: id.uuidString as NSString)
+        return image
+    }
+
+    func invalidate(_ id: UUID) {
+        cache.removeObject(forKey: id.uuidString as NSString)
+    }
+}

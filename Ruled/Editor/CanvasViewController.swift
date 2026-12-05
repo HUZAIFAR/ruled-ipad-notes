@@ -1,0 +1,388 @@
+import Combine
+import PencilKit
+import UIKit
+
+/// One PencilKit canvas for the whole note. It scrolls and zooms itself; the
+/// lined pages are drawn by `PaperBackgroundView` behind the ink.
+final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPencilInteractionDelegate {
+    let model: NoteEditorModel
+    let canvasView = PKCanvasView()
+    private let paperView = PaperBackgroundView()
+    private lazy var selection = BoxSelection(host: self)
+    private let noteUndoManager = UndoManager()
+
+    private var cancellables = Set<AnyCancellable>()
+    private var lastLayoutWidth: CGFloat = 0
+    private var isLoading = true
+    private var hasUnsavedChanges = false
+    private var saveWork: DispatchWorkItem?
+    private var lastPencilTap = Date.distantPast
+    private var savedScrollTouchTypes: [NSNumber]?
+    private var savedScrollMinTouches: Int?
+
+    init(model: NoteEditorModel) {
+        self.model = model
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var undoManager: UndoManager? { noteUndoManager }
+
+    var zoomScale: CGFloat { canvasView.zoomScale }
+
+    // MARK: Lifecycle
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        overrideUserInterfaceStyle = .light // ink must stay dark on white paper
+        view.backgroundColor = PaperRenderer.deskColor
+
+        canvasView.frame = view.bounds
+        canvasView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        canvasView.backgroundColor = .clear
+        canvasView.isOpaque = false
+        canvasView.contentInsetAdjustmentBehavior = .never
+        canvasView.alwaysBounceVertical = true
+        canvasView.showsHorizontalScrollIndicator = false
+        canvasView.bouncesZoom = true
+        canvasView.drawing = model.initialDrawing
+        canvasView.delegate = self
+        canvasView.insertSubview(paperView, at: 0)
+        view.addSubview(canvasView)
+
+        let pencil = UIPencilInteraction()
+        pencil.delegate = self
+        view.addInteraction(pencil)
+
+        selection.install(on: canvasView)
+        bindModel()
+        observeUndo()
+
+        NotificationCenter.default.addObserver(self, selector: #selector(flushSave),
+                                               name: UIApplication.willResignActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(flushSave),
+                                               name: UIApplication.didEnterBackgroundNotification, object: nil)
+        isLoading = false
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let width = canvasView.bounds.width
+        guard width > 0 else { return }
+        if width != lastLayoutWidth {
+            relayoutForWidth(width)
+        }
+        refreshPaper()
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        flushSave()
+    }
+
+    /// Fit the page width to the screen. On rotation keep the same relative
+    /// zoom and the same spot of the note at the top of the screen.
+    private func relayoutForWidth(_ width: CGFloat) {
+        let firstLayout = lastLayoutWidth == 0
+        let oldFit = firstLayout ? 1 : lastLayoutWidth / PageLayout.canvasWidth
+        let relativeZoom = firstLayout ? 1 : canvasView.zoomScale / oldFit
+        let topY = firstLayout ? 0 : canvasView.contentOffset.y / max(canvasView.zoomScale, 0.01)
+        lastLayoutWidth = width
+
+        let fit = width / PageLayout.canvasWidth
+        canvasView.minimumZoomScale = fit * 0.5
+        canvasView.maximumZoomScale = fit * 5
+        canvasView.zoomScale = min(max(fit * relativeZoom, canvasView.minimumZoomScale), canvasView.maximumZoomScale)
+        updateContentSize()
+        let maxY = max(0, canvasView.contentSize.height - canvasView.bounds.height)
+        canvasView.contentOffset = CGPoint(x: -canvasView.contentInset.left,
+                                           y: min(maxY, topY * canvasView.zoomScale))
+    }
+
+    private func updateContentSize() {
+        let z = canvasView.zoomScale
+        let size = CGSize(width: PageLayout.canvasWidth * z,
+                          height: PageLayout.contentHeight(pageCount: model.pageCount) * z)
+        if canvasView.contentSize != size {
+            canvasView.contentSize = size
+        }
+        // Center the pages horizontally when zoomed out past the screen width.
+        let side = max(0, (canvasView.bounds.width - size.width) / 2)
+        if canvasView.contentInset.left != side {
+            canvasView.contentInset = UIEdgeInsets(top: 0, left: side, bottom: 0, right: side)
+        }
+    }
+
+    private func refreshPaper() {
+        paperView.update(viewport: canvasView.bounds, zoomScale: canvasView.zoomScale, pageCount: model.pageCount)
+        canvasView.sendSubviewToBack(paperView)
+        selection.layout()
+
+        let centerY = (canvasView.bounds.midY) / max(canvasView.zoomScale, 0.01)
+        let page = min(model.pageCount, PageLayout.pageIndex(atY: centerY) + 1)
+        if page != model.currentPage { model.currentPage = page }
+    }
+
+    // MARK: Tools
+
+    private func bindModel() {
+        Publishers.CombineLatest4(model.$tool, model.$colorIndex, model.$widthIndex, model.$eraserMode)
+            .combineLatest(model.$fingerDrawing)
+            .sink { [weak self] values, finger in
+                let (tool, color, width, eraser) = values
+                self?.applyTool(tool, color: PenColor.palette[color], width: PenWidth.all[width], eraser: eraser, finger: finger)
+            }
+            .store(in: &cancellables)
+    }
+
+    private func applyTool(_ tool: EditorTool, color: PenColor, width: PenWidth, eraser: EraserMode, finger: Bool) {
+        canvasView.drawingPolicy = finger ? .anyInput : .pencilOnly
+        switch tool {
+        case .pen:
+            canvasView.tool = PKInkingTool(.pen, color: color.uiColor, width: width.points)
+        case .eraser:
+            canvasView.tool = eraser == .stroke ? PKEraserTool(.vector) : PKEraserTool(.bitmap, width: 18)
+        case .box:
+            break
+        }
+        setBoxMode(tool == .box, finger: finger)
+    }
+
+    /// In box mode PencilKit stops drawing and our own pan gesture takes the
+    /// Pencil (or one finger when finger drawing is on). Scrolling keeps
+    /// working with fingers (or two fingers).
+    private func setBoxMode(_ on: Bool, finger: Bool) {
+        canvasView.drawingGestureRecognizer.isEnabled = !on
+        selection.isEnabled = on
+        selection.allowsFinger = finger
+        let pan = canvasView.panGestureRecognizer
+        if on {
+            if savedScrollTouchTypes == nil {
+                savedScrollTouchTypes = pan.allowedTouchTypes
+                savedScrollMinTouches = pan.minimumNumberOfTouches
+            }
+            if finger {
+                pan.allowedTouchTypes = savedScrollTouchTypes ?? pan.allowedTouchTypes
+                pan.minimumNumberOfTouches = 2
+            } else {
+                pan.allowedTouchTypes = [UITouch.TouchType.direct, .indirect, .indirectPointer]
+                    .map { NSNumber(value: $0.rawValue) }
+                pan.minimumNumberOfTouches = savedScrollMinTouches ?? 1
+            }
+        } else {
+            if let types = savedScrollTouchTypes { pan.allowedTouchTypes = types }
+            if let min = savedScrollMinTouches { pan.minimumNumberOfTouches = min }
+            savedScrollTouchTypes = nil
+            savedScrollMinTouches = nil
+            selection.clear()
+        }
+    }
+
+    // MARK: Apple Pencil double-tap
+
+    func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
+        handlePencilTap()
+    }
+
+    @available(iOS 17.5, *)
+    func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveTap tap: UIPencilInteraction.Tap) {
+        handlePencilTap()
+    }
+
+    private func handlePencilTap() {
+        // Guard against both delegate methods firing for the same tap.
+        guard Date().timeIntervalSince(lastPencilTap) > 0.25 else { return }
+        lastPencilTap = Date()
+        model.togglePenEraser()
+    }
+
+    // MARK: Drawing changes
+
+    func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
+        guard !isLoading else { return }
+        if !selection.isCommitting && !selection.isDragging {
+            selection.clear()
+        }
+        growPagesIfNeeded()
+        scheduleSave()
+        DispatchQueue.main.async { [weak self] in self?.updateUndoState() }
+    }
+
+    private func growPagesIfNeeded() {
+        let needed = PageLayout.pagesNeeded(for: canvasView.drawing.bounds)
+        guard needed > model.pageCount else { return }
+        model.pageCount = needed
+        updateContentSize()
+        refreshPaper()
+    }
+
+    /// Replaces the whole drawing as one undoable step (box moves, deletes, page edits).
+    func commit(_ newDrawing: PKDrawing, previous: PKDrawing, pageCount: Int? = nil, previousPageCount: Int? = nil, actionName: String) {
+        let oldPages = previousPageCount ?? model.pageCount
+        let newPages = pageCount ?? model.pageCount
+        noteUndoManager.registerUndo(withTarget: self) { target in
+            target.commit(previous, previous: newDrawing, pageCount: oldPages, previousPageCount: newPages, actionName: actionName)
+        }
+        noteUndoManager.setActionName(actionName)
+        if newPages != model.pageCount {
+            model.pageCount = newPages
+            updateContentSize()
+        }
+        canvasView.drawing = newDrawing
+        refreshPaper()
+        scheduleSave()
+        updateUndoState()
+    }
+
+    // MARK: Commands from the toolbar
+
+    func undo() {
+        selection.clear()
+        noteUndoManager.undo()
+        updateUndoState()
+    }
+
+    func redo() {
+        selection.clear()
+        noteUndoManager.redo()
+        updateUndoState()
+    }
+
+    func addPage() {
+        guard model.pageCount < PageLayout.maxPages else { return }
+        model.pageCount += 1
+        updateContentSize()
+        refreshPaper()
+        scrollToPage(model.pageCount - 1, animated: true)
+        scheduleSave()
+    }
+
+    func scrollToPage(_ index: Int, animated: Bool) {
+        let z = canvasView.zoomScale
+        let y = (PageLayout.pageRect(index).minY - PageLayout.pageGap / 2) * z
+        let maxY = max(0, canvasView.contentSize.height - canvasView.bounds.height)
+        canvasView.setContentOffset(CGPoint(x: canvasView.contentOffset.x, y: min(max(0, y), maxY)), animated: animated)
+    }
+
+    /// Removes the page in the middle of the screen and pulls later pages up.
+    func deleteCurrentPage() {
+        let index = model.currentPage - 1
+        let old = canvasView.drawing
+        let shift = CGAffineTransform(translationX: 0, y: -PageLayout.pageStride)
+        var kept: [PKStroke] = []
+        for stroke in old.strokes {
+            let page = PageLayout.pageIndex(atY: stroke.renderBounds.midY)
+            if page == index { continue }
+            var s = stroke
+            if page > index { s.transform = s.transform.concatenating(shift) }
+            kept.append(s)
+        }
+        let pages = max(1, model.pageCount - 1)
+        selection.clear()
+        commit(PKDrawing(strokes: kept), previous: old, pageCount: pages, actionName: "Delete Page")
+    }
+
+    // MARK: Undo state
+
+    private func observeUndo() {
+        let names: [Notification.Name] = [.NSUndoManagerDidCloseUndoGroup, .NSUndoManagerDidUndoChange,
+                                          .NSUndoManagerDidRedoChange, .NSUndoManagerWillCloseUndoGroup]
+        for name in names {
+            NotificationCenter.default.publisher(for: name, object: noteUndoManager)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in self?.updateUndoState() }
+                .store(in: &cancellables)
+        }
+    }
+
+    private func updateUndoState() {
+        if model.canUndo != noteUndoManager.canUndo { model.canUndo = noteUndoManager.canUndo }
+        if model.canRedo != noteUndoManager.canRedo { model.canRedo = noteUndoManager.canRedo }
+    }
+
+    // MARK: Saving
+
+    private func scheduleSave() {
+        hasUnsavedChanges = true
+        saveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.flushSave() }
+        saveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
+    }
+
+    @objc func flushSave() {
+        saveWork?.cancel()
+        saveWork = nil
+        guard hasUnsavedChanges, !selection.isDragging else { return }
+        hasUnsavedChanges = false
+        model.store.saveDrawing(canvasView.drawing, pageCount: model.pageCount, for: model.noteID)
+    }
+
+    // MARK: Scrolling & zooming
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        refreshPaper()
+    }
+
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        updateContentSize()
+        refreshPaper()
+    }
+
+    // MARK: Export & share
+
+    func share(_ format: ExportFormat) {
+        guard model.exportProgress == nil else { return }
+        selection.clear()
+        flushSave()
+        let drawing = canvasView.drawing
+        let title = model.title
+        let pageCount = model.pageCount
+        model.exportProgress = 0
+        let model = self.model
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let progress: (Double) -> Void = { value in
+                DispatchQueue.main.async { if model.exportProgress != nil { model.exportProgress = value } }
+            }
+            let urls: [URL]
+            do {
+                switch format {
+                case .pdf: urls = [try NoteExporter.makePDF(drawing: drawing, title: title, pageCount: pageCount, progress: progress)]
+                case .png: urls = try NoteExporter.makePNGs(drawing: drawing, title: title, pageCount: pageCount, progress: progress)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    model.exportProgress = nil
+                    self?.showError("Couldn't export the note", error)
+                }
+                return
+            }
+            DispatchQueue.main.async {
+                model.exportProgress = nil
+                self?.presentShareSheet(urls)
+            }
+        }
+    }
+
+    private func presentShareSheet(_ urls: [URL]) {
+        let sheet = UIActivityViewController(activityItems: urls, applicationActivities: nil)
+        if let popover = sheet.popoverPresentationController {
+            popover.sourceView = view
+            let anchor = model.shareButtonFrame
+            if anchor.isEmpty {
+                popover.sourceRect = CGRect(x: view.bounds.maxX - 44, y: 0, width: 1, height: 1)
+            } else {
+                popover.sourceRect = view.convert(anchor, from: nil)
+            }
+            popover.permittedArrowDirections = [.up, .down]
+        }
+        present(sheet, animated: true)
+    }
+
+    private func showError(_ title: String, _ error: Error) {
+        let alert = UIAlertController(title: title, message: error.localizedDescription, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        present(alert, animated: true)
+    }
+}
