@@ -137,7 +137,7 @@ struct EditorToolbar: View {
             Menu {
                 Section("Share whole note") {
                     Button { model.canvas?.share(.pdf) } label: { Label("PDF", systemImage: "doc.richtext") }
-                    Button { model.canvas?.share(.png) } label: { Label("PNG (one image per page)", systemImage: "photo.on.rectangle") }
+                    Button { model.canvas?.share(.png) } label: { Label("PNG Images", systemImage: "photo.on.rectangle") }
                 }
             } label: {
                 Image(systemName: "square.and.arrow.up")
