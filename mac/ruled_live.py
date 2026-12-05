@@ -7,13 +7,16 @@ with macOS:
 
     /usr/bin/python3 ruled_live.py
 
-The note open on the iPad is always in ~/RuledLive/live/:
+In Ruled you share each note with a session (a name such as Math or CS, one
+per Claude Code session) or keep it offline. The latest note shared with a
+session is in ~/RuledLive/sessions/<name>/:
 
     current-page.png   the page on screen
     page-001.png ...   every page of the note
     note.json          title, page count, the page on screen, when it arrived
 
-Every note that has been shared keeps its own folder in ~/RuledLive/notes/.
+~/RuledLive/sessions.json lists the sessions, ~/RuledLive/live is the note
+used most recently, and every shared note keeps a folder in ~/RuledLive/notes/.
 The first time an iPad connects, this Mac asks you to allow it.
 """
 
@@ -53,7 +56,7 @@ DENY_COOLDOWN = 30
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 PAPER_STYLES = ("lined", "blank", "grid")
-IPAD_STATES = ("writing", "away", "closed")
+IPAD_STATES = ("writing", "away", "closed", "stopped")
 HEX = re.compile(r"^[0-9a-f]{1,64}$")
 TOKEN = re.compile(r"^[0-9a-f]{64}$")
 TIMESTAMP = re.compile(r"^[0-9TZ:.+\- ]{10,40}$")
@@ -66,19 +69,26 @@ Pages from the Ruled app on the iPad, sent to this Mac while they are being writ
 
 ## Where to look
 
-- `live/` is the note open on the iPad right now (a link into `notes/`).
+In Ruled each note is shared with a session, a name such as Math or CS that stands
+for one Claude Code session, or kept offline (never sent).
+
+- `sessions.json` lists each session with its latest note, page and freshness.
+- `sessions/<name>/` is the latest note shared with that session (a link into `notes/`):
   - `current-page.png` is the page on screen. Start here.
   - `page-001.png`, `page-002.png`, ... are every page of the note.
-  - `note.json` has the title, `pageCount`, `currentPage`, `pages` (with when each
-    arrived), `ipadState` and `receivedAt`.
+  - `note.json` has the title, `session`, `pageCount`, `currentPage`, `pages` (with
+    when each arrived), `ipadState` and `receivedAt`.
+- `live/` is the note used most recently, whatever its session.
 - `notes/` keeps every note that has been shared, one folder each.
 
 ## Is it up to date?
 
-`receivedAt` is when this Mac last heard from the iPad.
+`receivedAt` is when this Mac last heard from the iPad about that note.
 
 - `ipadState` "away" (Ruled went to the background) or "closed" (the note was closed):
   the pages are complete as of `receivedAt`.
+- `ipadState` "stopped": sharing was turned off for the note. This is the last copy;
+  it won't change.
 - `ipadState` "writing": Ruled is open and checks in about once a minute, so a
   `receivedAt` more than 2 minutes old means the iPad has stopped sending. Say so
   rather than treating the page as current.
@@ -123,6 +133,11 @@ def clean_name(value, limit):
     value = unicodedata.normalize("NFC", value[:500])
     kept = [ch if unicodedata.category(ch)[0] in "LNM" or ch in SAFE_PUNCTUATION else " " for ch in value]
     return " ".join("".join(kept).split())[:limit].strip()
+
+
+def clean_session(value):
+    """A session name, used as a folder name: never hidden, never "." or ".."."""
+    return clean_name(value, 40).lstrip(". ") or "General"
 
 
 def clean_title(value):
@@ -174,10 +189,11 @@ class Library:
     def __init__(self, root):
         self.root = root
         self.notes = os.path.join(root, "notes")
+        self.sessions = os.path.join(root, "sessions")
         self.private = os.path.join(root, ".ruled-live")
         self.states = os.path.join(self.private, "state")
         self.lock = threading.RLock()
-        for path in (self.root, self.notes, self.private, self.states):
+        for path in (self.root, self.notes, self.sessions, self.private, self.states):
             os.makedirs(path, exist_ok=True)
         os.chmod(self.root, 0o700)
         os.chmod(self.private, 0o700)
@@ -203,8 +219,9 @@ class Library:
             target = os.path.join(self.notes, wanted)
             if current.lower() == wanted.lower() or not os.path.exists(target):
                 os.rename(os.path.join(self.notes, current), target)
-                if self._live_target() == current:
-                    self._point_live(wanted)
+                for link in self._links():
+                    if self._link_target(link) == current:
+                        self._point(link, wanted)
                 return wanted
         return current
 
@@ -216,13 +233,16 @@ class Library:
     def _load_state(self, note_id):
         try:
             with open(self._state_path(note_id), "rb") as handle:
-                pages = json.load(handle).get("pages")
+                data = json.load(handle)
+            pages = data.get("pages")
             if isinstance(pages, dict):
+                session = data.get("session")
                 return {"pages": {key: value for key, value in pages.items()
-                                  if key.isdigit() and isinstance(value, dict)}}
+                                  if key.isdigit() and isinstance(value, dict)},
+                        "session": session if isinstance(session, str) else None}
         except (OSError, ValueError, AttributeError):
             pass
-        return {"pages": {}}
+        return {"pages": {}, "session": None}
 
     def _save_state(self, note_id, state):
         os.makedirs(self.states, exist_ok=True)
@@ -248,12 +268,22 @@ class Library:
             self._save_state(note_id, state)
 
     def commit(self, note_id, note):
-        """Writes note.json and current-page.png, and points `live` at this note."""
+        """Writes note.json and current-page.png, and points the note's session
+        (and `live`) at it. Returns the session name used and the missing pages."""
         with self.lock:
             name = self._folder(note_id, note["title"])
             folder = os.path.join(self.notes, name)
             state = self._load_state(note_id)
             count = note["pageCount"]
+            session = self._session_name(note["session"])
+
+            # Moved to another session: the old one stops showing this note.
+            previous = state.get("session")
+            if previous and previous.lower() != session.lower():
+                old_link = os.path.join(self.sessions, previous)
+                if self._link_target(old_link) == name:
+                    os.unlink(old_link)
+            state["session"] = session
 
             # Pages the note no longer has.
             for key in [key for key in state["pages"] if int(key) > count]:
@@ -283,6 +313,7 @@ class Library:
 
             document = {
                 "title": note["title"],
+                "session": session,
                 "currentPage": current,
                 "currentPageFile": "current-page.png" if os.path.exists(current_copy) else None,
                 "pageCount": count,
@@ -298,20 +329,36 @@ class Library:
             write_atomic(os.path.join(folder, "note.json"),
                          (json.dumps(document, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
             self._save_state(note_id, state)
-            self._point_live(name)
-            return missing
+            self._point(os.path.join(self.sessions, session), name)
+            self._point(os.path.join(self.root, "live"), name)
+            self._write_index()
+            return session, missing
 
-    # ~/RuledLive/live is a link to the note open on the iPad.
+    # sessions/<name> and live are links to note folders.
 
-    def _live_target(self):
+    def _session_name(self, wanted):
+        """APFS ignores case, so "math" and "Math" are one session: keep the first spelling."""
+        os.makedirs(self.sessions, exist_ok=True)
+        for entry in os.listdir(self.sessions):
+            if entry.lower() == wanted.lower():
+                return entry
+        return wanted
+
+    def _links(self):
+        os.makedirs(self.sessions, exist_ok=True)
+        return [os.path.join(self.root, "live")] + [
+            os.path.join(self.sessions, entry) for entry in sorted(os.listdir(self.sessions))]
+
+    @staticmethod
+    def _link_target(link):
         try:
-            return os.path.basename(os.readlink(os.path.join(self.root, "live")))
+            return os.path.basename(os.readlink(link))
         except OSError:
             return None
 
-    def _point_live(self, name):
-        link = os.path.join(self.root, "live")
-        target = os.path.join("notes", name)
+    def _point(self, link, name):
+        """Atomically points `link` at notes/<name>."""
+        target = os.path.relpath(os.path.join(self.notes, name), os.path.dirname(link))
         try:
             if os.readlink(link) == target:
                 return
@@ -319,11 +366,35 @@ class Library:
             if os.path.lexists(link):
                 log("Leaving %s alone: it is not a link" % link)
                 return
-        temp = os.path.join(self.root, ".live-%d" % os.getpid())
+        temp = os.path.join(os.path.dirname(link), ".link-%d" % os.getpid())
         if os.path.lexists(temp):
             os.unlink(temp)
         os.symlink(target, temp)
         os.replace(temp, link)
+
+    def _write_index(self):
+        """sessions.json: each session's latest note, so Claude can find its own."""
+        sessions = {}
+        for link in self._links()[1:]:
+            if not os.path.islink(link):
+                continue
+            try:
+                with open(os.path.join(link, "note.json"), "rb") as handle:
+                    note = json.load(handle)
+            except (OSError, ValueError):
+                continue
+            name = os.path.basename(link)
+            sessions[name] = {
+                "folder": "sessions/" + name,
+                "note": note.get("title"),
+                "currentPage": note.get("currentPage"),
+                "pageCount": note.get("pageCount"),
+                "ipadState": note.get("ipadState"),
+                "receivedAt": note.get("receivedAt"),
+            }
+        write_atomic(os.path.join(self.root, "sessions.json"),
+                     (json.dumps({"sessions": sessions, "updatedAt": now_iso()}, indent=2,
+                                 ensure_ascii=False) + "\n").encode("utf-8"))
 
 
 # ---------------------------------------------------------------------------
@@ -450,7 +521,7 @@ def send_frame(sock, header, payload=b""):
     sock.sendall(struct.pack(">II", len(raw), len(payload)) + raw + payload)
 
 
-class Session:
+class Connection:
     """One connection from an iPad."""
 
     def __init__(self, address):
@@ -458,6 +529,7 @@ class Session:
         self.device = None
         self.note_id = None
         self.title = "Untitled"
+        self.session = "General"
         self.pages_sent = 0
 
 
@@ -473,19 +545,19 @@ class Receiver:
         self.cooldown_lock = threading.Lock()
         self.last_state = {}
 
-    def handle(self, session, header, payload):
+    def handle(self, conn, header, payload):
         """Returns (reply, keep the connection open)."""
         kind = header["type"]
         if kind == "pair":
-            return self.pair(session, header)
+            return self.pair(conn, header)
         if kind == "hello":
-            return self.hello(session, header)
-        if session.device is None:
+            return self.hello(conn, header)
+        if conn.device is None:
             return {"type": "unauthorized"}, False
         if kind == "page":
-            return self.page(session, header, payload)
+            return self.page(conn, header, payload)
         if kind == "commit":
-            return self.commit(session, header)
+            return self.commit(conn, header)
         return {"type": "error", "message": "Unknown request."}, False
 
     @staticmethod
@@ -493,7 +565,7 @@ class Receiver:
         version = header.get("protocol")
         return is_int(version) and 1 <= version <= PROTOCOL
 
-    def pair(self, session, header):
+    def pair(self, conn, header):
         if not self._protocol_ok(header):
             return {"type": "error", "message": "Update Ruled Live on the Mac."}, False
         device_id = canonical_uuid(header.get("deviceId"))
@@ -501,26 +573,26 @@ class Receiver:
             return {"type": "error", "message": "Bad request."}, False
         name = clean_name(header.get("deviceName"), 40) or "An iPad"
         with self.cooldown_lock:
-            if self.cooldown.get(session.address, 0) > time.monotonic():
+            if self.cooldown.get(conn.address, 0) > time.monotonic():
                 return {"type": "denied", "reason": "Wait a moment, then try again."}, False
         if not self.dialog_lock.acquire(blocking=False):
             return {"type": "denied", "reason": "The Mac is already asking about another device."}, False
         try:
-            log("%s (%s) asks to connect" % (name, session.address))
-            allowed = self.auto_approve or ask_to_allow(name, session.address)
+            log("%s (%s) asks to connect" % (name, conn.address))
+            allowed = self.auto_approve or ask_to_allow(name, conn.address)
         finally:
             self.dialog_lock.release()
         if not allowed:
             with self.cooldown_lock:
-                self.cooldown[session.address] = time.monotonic() + DENY_COOLDOWN
-            log("Not allowed: %s (%s)" % (name, session.address))
+                self.cooldown[conn.address] = time.monotonic() + DENY_COOLDOWN
+            log("Not allowed: %s (%s)" % (name, conn.address))
             return {"type": "denied", "reason": "It wasn’t allowed on the Mac."}, False
         token = self.devices.add(device_id, name)
-        log("Allowed: %s (%s)" % (name, session.address))
+        log("Allowed: %s (%s)" % (name, conn.address))
         return {"type": "paired", "token": token, "receiverId": self.receiver_id,
                 "receiverName": self.name}, False
 
-    def hello(self, session, header):
+    def hello(self, conn, header):
         if not self._protocol_ok(header):
             return {"type": "error", "message": "Update Ruled Live on the Mac."}, False
         device = self.devices.find(header.get("token"))
@@ -529,13 +601,14 @@ class Receiver:
         note_id = canonical_uuid(header.get("noteId"))
         if note_id is None:
             return {"type": "error", "message": "Bad request."}, False
-        session.device = device
-        session.note_id = note_id
-        session.title = clean_title(header.get("title"))
-        pages = self.library.stored_pages(note_id, session.title)
+        conn.device = device
+        conn.note_id = note_id
+        conn.title = clean_title(header.get("title"))
+        conn.session = clean_session(header.get("session"))
+        pages = self.library.stored_pages(note_id, conn.title)
         return {"type": "ready", "pages": pages, "receiverName": self.name}, True
 
-    def page(self, session, header, payload):
+    def page(self, conn, header, payload):
         index = header.get("index")
         fingerprint = header.get("fingerprint")
         if not is_int(index) or not 1 <= index <= MAX_PAGES:
@@ -547,39 +620,43 @@ class Receiver:
         width, height = struct.unpack(">II", payload[16:24])
         if not (0 < width <= 6000 and 0 < height <= 8000):
             return {"type": "error", "message": "That page image is too large."}, False
-        self.library.save_page(session.note_id, session.title, index, fingerprint, payload)
-        session.pages_sent += 1
+        self.library.save_page(conn.note_id, conn.title, index, fingerprint, payload)
+        conn.pages_sent += 1
         return {"type": "ok"}, True
 
-    def commit(self, session, header):
+    def commit(self, conn, header):
         count = header.get("pageCount")
         current = header.get("currentPage")
         if not (is_int(count) and 1 <= count <= MAX_PAGES and is_int(current) and 1 <= current <= count):
             return {"type": "error", "message": "Bad page count."}, False
-        session.title = clean_title(header.get("title", session.title))
+        conn.title = clean_title(header.get("title", conn.title))
+        if "session" in header:
+            conn.session = clean_session(header.get("session"))
         style = header.get("paperStyle")
         state = header.get("state")
         edited = header.get("editedAt")
         note = {
-            "title": session.title,
+            "title": conn.title,
             "pageCount": count,
             "currentPage": current,
             "paperStyle": style if style in PAPER_STYLES else "lined",
             "state": state if state in IPAD_STATES else "writing",
             "editedAt": edited if isinstance(edited, str) and TIMESTAMP.match(edited) else None,
-            "device": session.device.get("name", "iPad"),
+            "device": conn.device.get("name", "iPad"),
+            "session": conn.session,
         }
-        missing = self.library.commit(session.note_id, note)
-        previous = self.last_state.get(session.note_id)
-        self.last_state[session.note_id] = (note["state"], current, count)
-        if session.pages_sent or previous != self.last_state[session.note_id]:
-            sent = session.pages_sent
-            log("“%s”: page %d of %d on screen, %s%s%s" % (
-                session.title, current, count,
+        session, missing = self.library.commit(conn.note_id, note)
+        previous = self.last_state.get(conn.note_id)
+        self.last_state[conn.note_id] = (note["state"], current, count, session)
+        if conn.pages_sent or previous != self.last_state[conn.note_id]:
+            sent = conn.pages_sent
+            log("%s ← “%s”: page %d of %d on screen, %s%s%s" % (
+                session, conn.title, current, count,
                 "%d page%s received" % (sent, "" if sent == 1 else "s") if sent else "no new pages",
                 ", %d still to come" % len(missing) if missing else "",
-                {"away": ", Ruled is in the background", "closed": ", note closed"}.get(note["state"], "")))
-        session.pages_sent = 0
+                {"away": ", Ruled is in the background", "closed": ", note closed",
+                 "stopped": ", sharing stopped"}.get(note["state"], "")))
+        conn.pages_sent = 0
         return {"type": "ok", "receivedAt": now_iso()}, True
 
 
@@ -599,13 +676,13 @@ class Handler(socketserver.BaseRequestHandler):
     def _serve(self):
         sock = self.request
         sock.settimeout(IDLE_TIMEOUT)
-        session = Session(display_address(self.client_address[0]))
+        conn = Connection(display_address(self.client_address[0]))
         receiver = self.server.receiver
         while True:
             try:
                 frame = read_frame(sock)
             except ProtocolError as error:
-                log("Dropped a connection from %s: %s" % (session.address, error))
+                log("Dropped a connection from %s: %s" % (conn.address, error))
                 return
             except (OSError, EOFError):
                 return
@@ -613,9 +690,9 @@ class Handler(socketserver.BaseRequestHandler):
                 return
             header, payload = frame
             try:
-                reply, keep_open = receiver.handle(session, header, payload)
+                reply, keep_open = receiver.handle(conn, header, payload)
             except Exception as error:  # one bad request must never stop the receiver
-                log("Couldn't handle %r from %s: %r" % (header.get("type"), session.address, error))
+                log("Couldn't handle %r from %s: %r" % (header.get("type"), conn.address, error))
                 reply, keep_open = {"type": "error", "message": "The Mac couldn't save that."}, False
             try:
                 send_frame(sock, reply)

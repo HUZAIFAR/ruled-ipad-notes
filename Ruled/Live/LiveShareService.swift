@@ -18,6 +18,7 @@ struct LiveSnapshot {
 /// Where Live gets the open note from: the editor.
 @MainActor
 protocol LiveNoteSource: AnyObject {
+    var liveNoteID: UUID { get }
     /// nil while the note can't be captured (in the middle of a box drag);
     /// Live tries again a moment later.
     func liveSnapshot() -> LiveSnapshot?
@@ -31,12 +32,14 @@ enum LiveState: String {
     case away
     /// The note was closed.
     case closed
+    /// Sharing was turned off for the note: this is the last copy.
+    case stopped
 }
 
-/// Sends the open note to Ruled Live on a Mac on the same network, so Claude
-/// Code there can read it while you write. The page on screen goes first, then
-/// any other page that changed. Whether Live is on, the paired Mac and its
-/// token are remembered across launches.
+/// Sends a note to Ruled Live on a Mac on the same network, so a Claude Code
+/// session there can read it while you write. Each note is shared with a
+/// session (a name like Math or CS, one per Claude session) or stays offline.
+/// The page on screen goes first, then any other page that changed.
 @MainActor
 final class LiveShareService: ObservableObject {
     static let shared = LiveShareService()
@@ -56,23 +59,10 @@ final class LiveShareService: ObservableObject {
 
     enum Indicator { case off, upToDate, sending, problem }
 
-    @Published var isEnabled: Bool {
-        didSet {
-            guard isEnabled != oldValue else { return }
-            defaults.set(isEnabled, forKey: Keys.enabled)
-            if isEnabled {
-                startBrowsing()
-                startHeartbeat()
-                requestSync()
-            } else {
-                currentRequest = nil
-                debounceTask?.cancel()
-                syncTask?.cancel()
-                stopHeartbeat()
-                lastError = nil
-            }
-        }
-    }
+    /// Session names used so far, most recent first.
+    @Published private(set) var sessions: [String]
+    /// Where the open note is shared, or nil when it stays on this iPad.
+    @Published private(set) var currentSession: String?
     @Published private(set) var paired: PairedMac?
     @Published private(set) var macs: [Mac] = []
     @Published private(set) var localNetworkDenied = false
@@ -84,6 +74,7 @@ final class LiveShareService: ObservableObject {
     @Published private(set) var lastError: String?
 
     private weak var source: LiveNoteSource?
+    private var noteSessions: [String: String]
     private var browser: NWBrowser?
     private var syncTask: Task<Void, Never>?
     private var pairingTask: Task<Void, Never>?
@@ -91,15 +82,22 @@ final class LiveShareService: ObservableObject {
     private var heartbeat: Timer?
     /// A sync of the open note waiting to run, and the state to report.
     private var currentRequest: LiveState?
-    /// Notes just closed, still owed a final "closed" pass.
-    private var closedQueue: [LiveSnapshot] = []
+    /// Last passes owed for notes that were closed or stopped sharing.
+    private var finalJobs: [Job] = []
     private var firstUnsentChange: Date?
     private var retryDelay: TimeInterval = 2
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private let defaults = UserDefaults.standard
 
+    private struct Job {
+        let snapshot: LiveSnapshot
+        let session: String
+        let state: LiveState
+    }
+
     private enum Keys {
-        static let enabled = "live.enabled"
+        static let sessions = "live.sessions"
+        static let noteSessions = "live.noteSessions"
         static let paired = "live.pairedMac"
         static let deviceID = "live.deviceID"
     }
@@ -111,7 +109,8 @@ final class LiveShareService: ObservableObject {
     }()
 
     private init() {
-        isEnabled = defaults.bool(forKey: Keys.enabled)
+        sessions = defaults.stringArray(forKey: Keys.sessions) ?? []
+        noteSessions = defaults.dictionary(forKey: Keys.noteSessions) as? [String: String] ?? [:]
         if let data = defaults.data(forKey: Keys.paired),
            let mac = try? JSONDecoder().decode(PairedMac.self, from: data),
            LiveKeychain.token(for: mac.id) != nil {
@@ -128,8 +127,11 @@ final class LiveShareService: ObservableObject {
 
     // MARK: Status for the toolbar and panel
 
+    /// The open note is shared and there's a Mac to send it to.
+    private var isSharing: Bool { source != nil && currentSession != nil && paired != nil }
+
     var indicator: Indicator {
-        guard isEnabled else { return .off }
+        guard currentSession != nil else { return .off }
         if paired == nil || localNetworkDenied || lastError != nil { return .problem }
         if isSending || lastSent == nil { return .sending }
         return .upToDate
@@ -139,10 +141,12 @@ final class LiveShareService: ObservableObject {
 
     func attach(_ source: LiveNoteSource) {
         self.source = source
+        currentSession = noteSessions[source.liveNoteID.uuidString]
         lastSent = nil
         lastError = nil
         retryDelay = 2
-        guard isEnabled else { return }
+        guard let session = currentSession else { return }
+        remember(session)
         startBrowsing()
         startHeartbeat()
         requestSync()
@@ -150,20 +154,68 @@ final class LiveShareService: ObservableObject {
 
     func detach(_ source: LiveNoteSource) {
         guard self.source === source else { return }
-        if isEnabled, paired != nil, let snapshot = source.liveSnapshot() {
-            closedQueue.append(snapshot)
+        if let session = currentSession, paired != nil, let snapshot = source.liveSnapshot() {
+            finalJobs.append(Job(snapshot: snapshot, session: session, state: .closed))
         }
         self.source = nil
+        currentSession = nil
         currentRequest = nil
         debounceTask?.cancel()
         stopHeartbeat()
         pump()
     }
 
+    /// Shares the open note with `session`, or keeps it on this iPad (nil).
+    func share(with session: String?) {
+        guard let source else { return }
+        let previous = currentSession
+        guard session != previous else { return }
+        if let previous, session == nil, paired != nil, let snapshot = source.liveSnapshot() {
+            // Mark the Mac's copy as the last one, so Claude doesn't take it as live.
+            finalJobs.append(Job(snapshot: snapshot, session: previous, state: .stopped))
+        }
+        currentSession = session
+        noteSessions[source.liveNoteID.uuidString] = session
+        defaults.set(noteSessions, forKey: Keys.noteSessions)
+        lastSent = nil
+        lastError = nil
+        retryDelay = 2
+        if let session {
+            remember(session)
+            startBrowsing()
+            startHeartbeat()
+            requestSync()
+        } else {
+            currentRequest = nil
+            debounceTask?.cancel()
+            stopHeartbeat()
+            pump()
+        }
+    }
+
+    /// Adds a session by name (reusing one that differs only in case) and shares the open note with it.
+    func addSession(named name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let existing = sessions.first { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
+        share(with: existing ?? String(trimmed.prefix(40)))
+    }
+
+    func removeSession(_ name: String) {
+        sessions.removeAll { $0 == name }
+        defaults.set(sessions, forKey: Keys.sessions)
+    }
+
+    private func remember(_ session: String) {
+        sessions.removeAll { $0 == session }
+        sessions.insert(session, at: 0)
+        defaults.set(sessions, forKey: Keys.sessions)
+    }
+
     /// Ink, a page, the title or the page style changed. Sends after a short
     /// pause in writing, and at least every few seconds while writing goes on.
     func noteDidChange() {
-        guard isEnabled, paired != nil, source != nil else { return }
+        guard isSharing else { return }
         let now = Date()
         if firstUnsentChange == nil { firstUnsentChange = now }
         let waiting = now.timeIntervalSince(firstUnsentChange ?? now)
@@ -172,35 +224,33 @@ final class LiveShareService: ObservableObject {
 
     // MARK: Sending
 
-    private func schedule(after delay: TimeInterval, state: LiveState = .writing) {
+    private func schedule(after delay: TimeInterval) {
         debounceTask?.cancel()
         debounceTask = Task { [weak self] in
             if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
             guard !Task.isCancelled else { return }
-            self?.requestSync(state)
+            self?.requestSync()
         }
     }
 
     func requestSync(_ state: LiveState = .writing) {
-        guard isEnabled, paired != nil, source != nil else { return }
+        guard isSharing else { return }
         currentRequest = state
         pump()
     }
 
     /// Something else is waiting: a long upload stops early and the next pass
     /// carries on, the page on screen first again.
-    private var hasNewerWork: Bool { currentRequest != nil || !closedQueue.isEmpty }
+    private var hasNewerWork: Bool { currentRequest != nil || !finalJobs.isEmpty }
 
     /// Starts the next pass if none is running. One pass at a time.
     private func pump() {
         guard syncTask == nil else { return }
-        let snapshot: LiveSnapshot
-        let state: LiveState
-        if !closedQueue.isEmpty {
-            snapshot = closedQueue.removeFirst()
-            state = .closed
-        } else if let requested = currentRequest, let source {
-            guard let captured = source.liveSnapshot() else {
+        let job: Job
+        if !finalJobs.isEmpty {
+            job = finalJobs.removeFirst()
+        } else if let requested = currentRequest, let source, let session = currentSession {
+            guard let snapshot = source.liveSnapshot() else {
                 Task { [weak self] in
                     try? await Task.sleep(nanoseconds: 500_000_000)
                     self?.pump()
@@ -209,25 +259,25 @@ final class LiveShareService: ObservableObject {
             }
             currentRequest = nil
             firstUnsentChange = nil
-            snapshot = captured
-            state = requested
+            job = Job(snapshot: snapshot, session: session, state: requested)
         } else {
             currentRequest = nil
             endBackgroundTask()
             return
         }
         syncTask = Task { [weak self] in
-            await self?.send(snapshot, state: state)
+            await self?.send(job)
             self?.syncTask = nil
             self?.pump()
         }
     }
 
-    private func send(_ snapshot: LiveSnapshot, state: LiveState) async {
+    private func send(_ job: Job) async {
+        let snapshot = job.snapshot
         guard let paired, let token = LiveKeychain.token(for: paired.id) else { return }
         guard let mac = macs.first(where: { $0.id == paired.id }) else {
             lastError = "Looking for \(paired.name)…"
-            if state == .writing { retryLater() }
+            if job.state == .writing { retryLater() }
             return
         }
         isSending = true
@@ -241,7 +291,7 @@ final class LiveShareService: ObservableObject {
             try await connection.open(timeout: 6)
             let hello = try await connection.request([
                 "type": "hello", "protocol": Self.protocolVersion, "token": token,
-                "noteId": snapshot.noteID.uuidString, "title": snapshot.title,
+                "noteId": snapshot.noteID.uuidString, "title": snapshot.title, "session": job.session,
             ], timeout: 10)
             switch hello.type {
             case "ready":
@@ -268,7 +318,7 @@ final class LiveShareService: ObservableObject {
                 try await sendPage(page, of: snapshot, fingerprint: fingerprints[page] ?? "0", over: connection)
                 pagesLeft = queue.count
             }
-            try await commit(snapshot, state: state, over: connection)
+            try await commit(job, over: connection)
             lastSent = Date()
             lastError = nil
 
@@ -280,14 +330,14 @@ final class LiveShareService: ObservableObject {
                 sentMore = true
             }
             if sentMore {
-                try await commit(snapshot, state: state, over: connection)
+                try await commit(job, over: connection)
                 lastSent = Date()
             }
             retryDelay = 2
         } catch {
             guard !Task.isCancelled else { return }
             lastError = describe(error, mac: mac.name)
-            if state == .writing { retryLater() }
+            if job.state == .writing { retryLater() }
         }
     }
 
@@ -304,11 +354,13 @@ final class LiveShareService: ObservableObject {
         }
     }
 
-    private func commit(_ snapshot: LiveSnapshot, state: LiveState, over connection: LiveConnection) async throws {
+    private func commit(_ job: Job, over connection: LiveConnection) async throws {
+        let snapshot = job.snapshot
         let reply = try await connection.request([
-            "type": "commit", "title": snapshot.title, "pageCount": snapshot.pageCount,
-            "currentPage": snapshot.currentPage, "paperStyle": snapshot.style.rawValue,
-            "state": state.rawValue, "editedAt": Self.timestamp.string(from: snapshot.editedAt),
+            "type": "commit", "title": snapshot.title, "session": job.session,
+            "pageCount": snapshot.pageCount, "currentPage": snapshot.currentPage,
+            "paperStyle": snapshot.style.rawValue, "state": job.state.rawValue,
+            "editedAt": Self.timestamp.string(from: snapshot.editedAt),
         ], timeout: 10)
         guard reply.type == "ok" else {
             throw LiveError.refused(reply.string("message") ?? "The Mac couldn't save the note.")
@@ -316,7 +368,7 @@ final class LiveShareService: ObservableObject {
     }
 
     private func retryLater() {
-        guard source != nil, UIApplication.shared.applicationState == .active else { return }
+        guard isSharing, UIApplication.shared.applicationState == .active else { return }
         let delay = retryDelay
         retryDelay = min(retryDelay * 2, 30)
         schedule(after: delay)
@@ -334,7 +386,7 @@ final class LiveShareService: ObservableObject {
     // MARK: App in the background
 
     private func appWillResignActive() {
-        guard isEnabled, paired != nil, source != nil || syncTask != nil || !closedQueue.isEmpty else { return }
+        guard paired != nil, isSharing || syncTask != nil || !finalJobs.isEmpty else { return }
         debounceTask?.cancel()
         if backgroundTask == .invalid {
             // A few seconds of background time to get the last stroke out, so
@@ -346,7 +398,7 @@ final class LiveShareService: ObservableObject {
                 }
             }
         }
-        if source != nil {
+        if isSharing {
             requestSync(.away)
         } else {
             pump()
@@ -354,7 +406,7 @@ final class LiveShareService: ObservableObject {
     }
 
     private func appDidBecomeActive() {
-        guard isEnabled, source != nil else { return }
+        guard isSharing else { return }
         retryDelay = 2
         requestSync(.writing)
     }
@@ -365,10 +417,9 @@ final class LiveShareService: ObservableObject {
         backgroundTask = .invalid
     }
 
-    /// While a note is open, check in now and then so the Mac can tell an idle
-    /// iPad from one that stopped sending.
+    /// While a shared note is open, check in now and then so the Mac can tell
+    /// an idle iPad from one that stopped sending.
     private func startHeartbeat() {
-        guard source != nil else { return }
         heartbeat?.invalidate()
         heartbeat = Timer.scheduledTimer(withTimeInterval: 45, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -481,7 +532,10 @@ final class LiveShareService: ObservableObject {
                     self.savePaired()
                     self.lastSent = nil
                     self.lastError = nil
-                    if self.isEnabled { self.requestSync() } else { self.isEnabled = true }
+                    if self.currentSession != nil {
+                        self.startHeartbeat()
+                        self.requestSync()
+                    }
                 case "denied":
                     self.pairingError = reply.string("reason") ?? "It wasn’t allowed on \(mac.name)."
                 default:

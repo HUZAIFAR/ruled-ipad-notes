@@ -432,6 +432,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 // MARK: - Live
 
 extension CanvasViewController: LiveNoteSource {
+    var liveNoteID: UUID { model.noteID }
+
     func liveSnapshot() -> LiveSnapshot? {
         // Mid-drag, the moving strokes are out of the drawing (shown as a picture).
         guard !selection.isDragging else { return nil }

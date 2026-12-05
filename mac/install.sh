@@ -1,0 +1,59 @@
+#!/bin/bash
+# Installs Ruled Live on this Mac so it starts at login and keeps running.
+# Re-run it after updating ruled_live.py. Undo with uninstall.sh.
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+label="app.ruled.live"
+domain="gui/$(id -u)"
+support="$HOME/Library/Application Support/RuledLive"
+agent="$HOME/Library/LaunchAgents/$label.plist"
+log="$HOME/Library/Logs/RuledLive.log"
+
+# The script lives outside Desktop/Documents, which macOS keeps from background agents.
+mkdir -p "$support" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+cp "$here/ruled_live.py" "$support/ruled_live.py"
+
+cat > "$agent" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>$label</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/bin/python3</string>
+		<string>$support/ruled_live.py</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>StandardOutPath</key>
+	<string>$log</string>
+	<key>StandardErrorPath</key>
+	<string>$log</string>
+</dict>
+</plist>
+EOF
+plutil -lint "$agent" >/dev/null
+
+launchctl bootout "$domain/$label" 2>/dev/null || true
+launchctl bootstrap "$domain" "$agent"
+launchctl kickstart -k "$domain/$label"
+
+sleep 2
+if launchctl print "$domain/$label" | grep -q "state = running"; then
+    echo "Ruled Live is running and will start at login."
+    echo "Pages arrive in ~/RuledLive. Log: $log"
+else
+    echo "Ruled Live didn't start. The end of its log:" >&2
+    tail -n 20 "$log" >&2 || true
+    exit 1
+fi
