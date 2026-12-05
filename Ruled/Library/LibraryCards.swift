@@ -90,8 +90,8 @@ struct NoteCard: View {
     }
 
     private var subtitle: String {
-        let date = note.modified.formatted(date: .abbreviated, time: .shortened)
-        return note.pageCount > 1 ? "\(date) · \(note.pageCount) pages" : date
+        let date = note.modified.formatted(.dateTime.month(.abbreviated).day().hour().minute())
+        return note.pageCount > 1 ? "\(date) · \(note.pageCount) pp" : date
     }
 }
 

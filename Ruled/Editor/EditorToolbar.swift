@@ -58,6 +58,7 @@ struct EditorToolbar: View {
                     .lineLimit(1)
                     .frame(maxWidth: 220, alignment: .leading)
             }
+            .buttonStyle(.plain)
             .accessibilityLabel("Rename note")
         }
     }

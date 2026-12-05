@@ -7,8 +7,8 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
     private unowned let host: CanvasViewController
     private var canvasView: PKCanvasView { host.canvasView }
 
-    private let pan = UIPanGestureRecognizer()
-    private let tap = UITapGestureRecognizer()
+    /// A press with no delay, so the box starts the moment the Pencil lands.
+    private let press = UILongPressGestureRecognizer()
     private let marquee = SelectionFrameView(style: .marquee)
     private let frameView = SelectionFrameView(style: .selection)
     private let menu = SelectionMenuView()
@@ -19,17 +19,17 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
     private var selectionRect: CGRect?
 
     private enum Drag {
-        case none
+        /// Touch is down but has not moved enough to count as a drag yet.
+        case pending(start: CGPoint)
         case marquee(start: CGPoint)
         case move(start: CGPoint, base: PKDrawing, rest: [PKStroke], moving: [PKStroke], rect: CGRect)
+        /// A second finger landed (scroll/zoom): ignore the rest of this touch.
+        case abandoned
     }
-    private var drag: Drag = .none
+    private var drag: Drag?
 
     var isEnabled = false {
-        didSet {
-            pan.isEnabled = isEnabled
-            tap.isEnabled = isEnabled
-        }
+        didSet { press.isEnabled = isEnabled }
     }
 
     var allowsFinger = false {
@@ -48,13 +48,11 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
     }
 
     func install(on canvas: PKCanvasView) {
-        pan.addTarget(self, action: #selector(handlePan(_:)))
-        pan.maximumNumberOfTouches = 1
-        pan.delegate = self
-        tap.addTarget(self, action: #selector(handleTap(_:)))
-        tap.delegate = self
-        canvas.addGestureRecognizer(pan)
-        canvas.addGestureRecognizer(tap)
+        press.addTarget(self, action: #selector(handlePress(_:)))
+        press.minimumPressDuration = 0
+        press.allowableMovement = .greatestFiniteMagnitude
+        press.delegate = self
+        canvas.addGestureRecognizer(press)
         updateTouchTypes()
         isEnabled = false
 
@@ -69,65 +67,87 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
     private func updateTouchTypes() {
         var types: [UITouch.TouchType] = [.pencil]
         if allowsFinger { types.append(.direct) }
-        let numbers = types.map { NSNumber(value: $0.rawValue) }
-        pan.allowedTouchTypes = numbers
-        tap.allowedTouchTypes = numbers + [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        press.allowedTouchTypes = types.map { NSNumber(value: $0.rawValue) }
     }
 
     // MARK: Gestures
 
-    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
-                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-        false
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        // Let the Duplicate / Delete buttons get their taps.
+        if let view = touch.view, view is UIControl || view.isDescendant(of: menu) { return false }
+        return true
     }
 
-    @objc private func handlePan(_ g: UIPanGestureRecognizer) {
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        // Two-finger scroll and pinch keep working while the box tool is on.
+        other === canvasView.panGestureRecognizer || other === canvasView.pinchGestureRecognizer
+    }
+
+    private func drawingPoint(_ g: UIGestureRecognizer) -> CGPoint {
         let z = host.zoomScale
         let raw = g.location(in: canvasView)
-        let point = CGPoint(x: raw.x / z, y: raw.y / z)
+        return CGPoint(x: raw.x / z, y: raw.y / z)
+    }
+
+    @objc private func handlePress(_ g: UILongPressGestureRecognizer) {
+        let point = drawingPoint(g)
+
+        if g.numberOfTouches > 1 {
+            abandonDrag()
+            return
+        }
 
         switch g.state {
         case .began:
-            // Use where the finger/pen first touched, not where the pan was recognized.
-            let t = g.translation(in: canvasView)
-            let origin = CGPoint(x: (raw.x - t.x) / z, y: (raw.y - t.y) / z)
-            if let rect = selectionRect, rect.insetBy(dx: -12, dy: -12).contains(origin) {
-                beginMove(at: origin, rect: rect)
-            } else {
-                clear()
-                drag = .marquee(start: origin)
-                updateMarquee(to: point)
-            }
+            drag = .pending(start: point)
         case .changed:
             switch drag {
-            case .marquee: updateMarquee(to: point)
+            case let .pending(start):
+                // About 3 screen points of movement turns a tap into a drag.
+                guard hypot(point.x - start.x, point.y - start.y) * host.zoomScale > 3 else { return }
+                if let rect = selectionRect, rect.insetBy(dx: -12, dy: -12).contains(start) {
+                    beginMove(at: start, rect: rect)
+                } else {
+                    clear()
+                    drag = .marquee(start: start)
+                }
+                handlePress(g)
+            case .marquee:
+                updateMarquee(to: point)
             case let .move(start, _, _, _, rect):
                 let moved = rect.offsetBy(dx: point.x - start.x, dy: point.y - start.y)
                 place(snapshotView, at: moved)
                 place(frameView, at: moved)
-            case .none: break
+            case .abandoned, nil:
+                break
             }
         case .ended:
             switch drag {
-            case let .marquee(start): finishMarquee(from: start, to: point)
-            case let .move(start, _, _, _, _): finishMove(dx: point.x - start.x, dy: point.y - start.y)
-            case .none: break
+            case .pending:
+                // A tap: tapping off the selection dismisses it.
+                if let rect = selectionRect, rect.contains(point) { break }
+                clear()
+            case let .marquee(start):
+                finishMarquee(from: start, to: point)
+            case let .move(start, _, _, _, _):
+                finishMove(dx: point.x - start.x, dy: point.y - start.y)
+            case .abandoned, nil:
+                break
             }
+            drag = nil
         case .cancelled, .failed:
-            if case .move = drag { finishMove(dx: 0, dy: 0) }
-            marquee.isHidden = true
-            drag = .none
+            abandonDrag()
+            drag = nil
         default:
             break
         }
     }
 
-    @objc private func handleTap(_ g: UITapGestureRecognizer) {
-        let z = host.zoomScale
-        let raw = g.location(in: canvasView)
-        let point = CGPoint(x: raw.x / z, y: raw.y / z)
-        if let rect = selectionRect, rect.contains(point) { return }
-        clear()
+    private func abandonDrag() {
+        if case .move = drag { finishMove(dx: 0, dy: 0) }
+        marquee.isHidden = true
+        drag = .abandoned
     }
 
     // MARK: Marquee
@@ -143,7 +163,7 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
 
     private func finishMarquee(from start: CGPoint, to end: CGPoint) {
         marquee.isHidden = true
-        drag = .none
+        drag = nil
         let box = CGRect(x: min(start.x, end.x), y: min(start.y, end.y),
                          width: abs(end.x - start.x), height: abs(end.y - start.y))
         guard box.width > 2 || box.height > 2 else { return }
@@ -212,7 +232,7 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
 
     private func finishMove(dx: CGFloat, dy: CGFloat) {
         guard case let .move(_, base, rest, moving, rect) = drag else { return }
-        drag = .none
+        drag = nil
         let shift = CGAffineTransform(translationX: dx, y: dy)
         let moved = moving.map { stroke -> PKStroke in
             var s = stroke
@@ -369,7 +389,10 @@ final class SelectionMenuView: UIView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    override var intrinsicContentSize: CGSize { CGSize(width: 232, height: 36) }
+    override var intrinsicContentSize: CGSize {
+        let fitted = stack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
+        return CGSize(width: ceil(fitted.width) + 12, height: 38)
+    }
 
     private func button(_ title: String, icon: String, color: UIColor, action: @escaping () -> Void) -> UIButton {
         var config = UIButton.Configuration.plain()
