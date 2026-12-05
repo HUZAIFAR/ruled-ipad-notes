@@ -27,31 +27,80 @@ Pencil-only drawing is the default on a real iPad, so one finger scrolls and two
 
 It needs iPadOS 17 or later.
 
+With a free Apple ID (a personal team), the app's signature lasts 7 days; after that it won't open until you install it again from the Mac, which renews it for another 7 days. Your notes are kept.
+
 ## Live to Mac (Claude Code reads your page)
 
 Ruled can send the note you're writing to your Mac over Wi‑Fi, so a Claude Code session there (including one you drive from the Claude app with Remote Control) can read your work and help. Each note is shared with **one of your Claude sessions**, picked from the list of sessions on your Mac (your Math session, your CS session, …), or kept **offline**, which is the default.
 
-**On the Mac, once:**
+### Set up the Mac (once)
 
 ```bash
 mac/install.sh
 ```
 
-This copies `mac/ruled_live.py` (it uses only the Python that comes with macOS) to `~/Library/Application Support/RuledLive/` and starts it at login. `mac/uninstall.sh` removes it. To let Claude Code use it, copy `mac/claude-skill/` to `~/.claude/skills/ruled-live/` and allow `Read(~/RuledLive/**)` in `~/.claude/settings.json`.
+This copies `mac/ruled_live.py` (it needs only the Python that comes with macOS) to `~/Library/Application Support/RuledLive/` and runs it at login as the LaunchAgent `app.ruled.live`. Run it again after changing `ruled_live.py`. `mac/uninstall.sh` stops it and removes it from login; your pages in `~/RuledLive` are kept.
 
-**On the iPad:** open a note, tap the radio-waves button in the toolbar, connect your Mac (click **Allow** on the Mac the first time), then pick the Claude session that should see it. A green dot means pages are getting through. The page on screen goes first, and your last stroke goes out when you switch apps, so the copy on the Mac is current by the time you ask.
+So that Claude Code knows where to look and can read the pages without asking each time:
 
-**In Claude:** in that session, ask "check my work". The skill finds the note by the session's own id in `~/RuledLive/sessions.json`; the note is in `~/RuledLive/sessions/<session title> [<id>]/`: `current-page.png`, `page-001.png`…, and `note.json` (which page is on screen, and when it last arrived).
+```bash
+mkdir -p ~/.claude/skills/ruled-live && cp mac/claude-skill/SKILL.md ~/.claude/skills/ruled-live/
+```
 
-The iPad and the Mac need to be on the same Wi‑Fi. The first connection asks for **Local Network** access on the iPad.
+and add `"Read(~/RuledLive/**)"` to `permissions.allow` in `~/.claude/settings.json`.
 
-**Security.** An iPad can only connect with your Mac's **security code**: 6 digits that change every day and after each use. When you tap **Connect** on the iPad, the Mac shows the code; type it on the iPad once and it keeps a key of its own from then on. Five wrong codes lock connecting until the next code. Everything travels encrypted (TLS), and the iPad pins the Mac's certificate, so nothing else on the network can pose as your Mac. Keys, the code and the certificate live in `~/Library/Application Support/RuledLive/state`, outside `~/RuledLive`, the folder Claude reads.
+### Connect the iPad (once)
+
+1. Open a note and tap the radio-waves button in its toolbar. The first time, allow **Local Network** access.
+2. Tap **Connect** next to your Mac. The Mac shows a dialog with its **security code**.
+3. Type the 6 digits on the iPad. That's it: the iPad keeps a key of its own, so you never need the code again on this iPad.
+
+### Share a note
+
+In the same panel, under **Share this note with**, pick a Claude session (the list is your Claude Code sessions on the Mac from the last 30 days, most recently used first; **Show All** lists the rest), or **Off** to keep the note on the iPad. Each note remembers its choice. The dot on the button says how it's going:
+
+- no dot: this note is offline
+- green: up to date
+- blue: sending
+- orange: something needs attention (open the panel to see what)
+
+The page on screen goes first, other changed pages follow, and your last stroke goes out the moment you switch apps, so the copy on the Mac is current by the time you ask. Turning a note **Off** marks the Mac's copy as the last one.
+
+### Ask Claude
+
+In that session, ask "check my work". The `ruled-live` skill finds the note by the session's own id in `~/RuledLive/sessions.json`. The note itself is in `~/RuledLive/sessions/<session title> [<id>]/`:
+
+- `current-page.png`: the page on screen
+- `page-001.png`, `page-002.png`, …: every page
+- `note.json`: title, which page is on screen, when it last arrived (`receivedAt`), and whether Ruled is open (`ipadState`)
+
+### Security
+
+- **Security code.** An iPad can only connect with the Mac's 6-digit code, which changes every day and after each use. The Mac shows it when an iPad asks. Five wrong codes lock connecting until the next code.
+- **Encrypted, and only your Mac.** Everything travels over TLS. The iPad pins the Mac's certificate when it connects, and refuses anything else that claims to be your Mac, so it never hands its key to an impostor.
+- **Kept away from Claude.** Keys, the code and the certificate live in `~/Library/Application Support/RuledLive/state`, outside `~/RuledLive` (the only folder Claude reads).
+- **Only from your Wi‑Fi.** The Mac only takes security-code requests (new iPads) from its own local network.
+
+On the Mac:
 
 ```bash
 /usr/bin/python3 ~/Library/Application\ Support/RuledLive/ruled_live.py --code
 ```
 
-shows today's code. `--new-code` makes a new one now (and unlocks connecting after wrong codes), and `--forget-devices` disconnects every iPad.
+shows today's code. `--new-code` makes a new one now (and unlocks connecting after wrong codes), and `--forget-devices` disconnects every iPad straight away.
+
+### If something's off
+
+- **"Looking for <Mac>…"**: the Mac is asleep, on a different Wi‑Fi, or Ruled Live isn't running. Check with `launchctl print gui/$(id -u)/app.ruled.live | grep state`; the log is `~/Library/Logs/RuledLive.log`.
+- **"<Mac> didn't prove it's the Mac you connected"**: the Mac's certificate changed, usually because Ruled Live was uninstalled and installed again (that makes a new one). Choose **Forget This Mac** under ••• in the panel, then connect again with the code.
+- **"Ruled isn't allowed on the local network"**: turn on **Settings › Ruled › Local Network** on the iPad.
+- **Too many wrong codes**: run the command above with `--new-code`.
+- **"<Mac> needs its security code again"**: the Mac forgot this iPad (`--forget-devices`, or it was reinstalled). Tap **Connect** and type the code.
+
+### Development
+
+- Test the receiver without touching the real one: `/usr/bin/python3 mac/ruled_live.py --dir /tmp/somewhere --test-mode`. A test receiver writes its codes to its log instead of showing a dialog, and advertises `_ruledlive-dev._tcp`, which only the **simulator** build looks for; real iPads only look for `_ruledlive._tcp`.
+- Protocol (version 2): TLS; each message is `[u32 header length][u32 payload length][JSON header][payload]`. `pair` (no code: the Mac shows its code; with `code`: returns a key), then `hello` (key, note, Claude session), `page` (one PNG), `commit` (title, pages, page on screen, `ipadState`), and `sessions` (the Mac's Claude Code sessions, from `~/.claude/projects`).
 
 ## Project layout
 
@@ -62,11 +111,16 @@ Ruled/
   Library/                    folder grid, cards, move sheet
   Editor/                     canvas, paper, toolbar, box selection
   Export/NoteExporter.swift   PDF and PNG rendering
-  Live/                       Live to Mac: discovery, pairing, page sync, panel
+  Live/                       Live to Mac
+    LiveShareService.swift    finding Macs, the security code, which session each note goes to, sending
+    LiveConnection.swift      TLS connection (pinned certificate), message framing, Keychain key
+    LivePages.swift           page fingerprints, so only changed pages are sent
+    LiveViews.swift           toolbar button and the Live panel
 mac/
   ruled_live.py               the Mac receiver (system Python, no packages)
   install.sh, uninstall.sh    start/stop it at login
   claude-skill/SKILL.md       tells Claude Code where to look
+Ruled-Info.plist              Local Network usage text and the Bonjour service types
 ```
 
 Notes are stored in the app's Documents folder under `RuledLibrary/`: one `library.json` for folders and metadata, and one PencilKit `.drawing` file per note.
