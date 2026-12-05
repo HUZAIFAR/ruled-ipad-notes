@@ -197,6 +197,8 @@ struct EditorToolbar: View {
             }
             .accessibilityLabel("More")
 
+            LiveButton()
+
             Menu {
                 Section("Share whole note") {
                     Button { model.canvas?.share(.pdf) } label: { Label("PDF", systemImage: "doc.richtext") }

@@ -155,6 +155,20 @@ enum NoteExporter {
         return destination
     }
 
+    /// One page as a PNG, exactly as the PNG export draws it (used by Live).
+    static func pagePNG(_ index: Int, of drawing: PKDrawing, style: PaperStyle, scale: CGFloat = pngScale) -> Data {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        format.opaque = true
+        format.preferredRange = .standard
+        let renderer = UIGraphicsImageRenderer(size: PageLayout.pageSize, format: format)
+        let rect = PageLayout.pageRect(index)
+        let inked: Set<Int> = drawing.strokes.contains { $0.renderBounds.intersects(rect) } ? [index] : []
+        return renderer.pngData { ctx in
+            drawPage(index, of: drawing, style: style, inked: inked, in: ctx.cgContext, inkScale: scale)
+        }
+    }
+
     // MARK: Drawing
 
     /// Paper first, then the page's ink, in page-local coordinates.

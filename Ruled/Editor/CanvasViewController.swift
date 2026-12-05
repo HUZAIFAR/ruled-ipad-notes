@@ -17,6 +17,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private var hasUnsavedChanges = false
     private var saveWork: DispatchWorkItem?
     private var lastPencilTap = Date.distantPast
+    /// When the ink last changed, reported to the Mac by Live.
+    private var lastEdit = Date()
 
     init(model: NoteEditorModel) {
         self.model = model
@@ -46,6 +48,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         canvasView.bouncesZoom = true
         canvasView.drawing = model.initialDrawing
         canvasView.delegate = self
+        lastEdit = model.store.note(model.noteID)?.modified ?? Date()
         // The paper sits behind the transparent canvas, not inside it (see PaperBackgroundView).
         paperView.frame = view.bounds
         paperView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -77,9 +80,15 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         refreshPaper()
     }
 
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        LiveShareService.shared.attach(self)
+    }
+
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         flushSave()
+        LiveShareService.shared.detach(self)
     }
 
     /// Fit the page width to the screen. On rotation keep the same relative
@@ -138,7 +147,10 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
         let centerY = (canvasView.bounds.midY) / max(canvasView.zoomScale, 0.01)
         let page = min(model.pageCount, PageLayout.pageIndex(atY: centerY) + 1)
-        if page != model.currentPage { model.currentPage = page }
+        if page != model.currentPage {
+            model.currentPage = page
+            LiveShareService.shared.noteDidChange()
+        }
     }
 
     // MARK: Tools
@@ -157,6 +169,11 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         Publishers.MergeMany(changes)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.applyTool() }
+            .store(in: &cancellables)
+
+        model.$title.dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { _ in LiveShareService.shared.noteDidChange() }
             .store(in: &cancellables)
     }
 
@@ -219,6 +236,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         }
         growPagesIfNeeded()
         scheduleSave()
+        lastEdit = Date()
+        LiveShareService.shared.noteDidChange()
         DispatchQueue.main.async { [weak self] in self?.updateUndoState() }
     }
 
@@ -246,6 +265,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         refreshPaper()
         scheduleSave()
         updateUndoState()
+        lastEdit = Date()
+        LiveShareService.shared.noteDidChange()
     }
 
     // MARK: Commands from the toolbar
@@ -266,6 +287,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     func paperStyleDidChange() {
         refreshPaper()
         scheduleSave()
+        LiveShareService.shared.noteDidChange()
     }
 
     func addPage() {
@@ -275,6 +297,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         refreshPaper()
         scrollToPage(model.pageCount - 1, animated: true)
         scheduleSave()
+        LiveShareService.shared.noteDidChange()
     }
 
     func scrollToPage(_ index: Int, animated: Bool) {
@@ -403,5 +426,18 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         let alert = UIAlertController(title: title, message: error.localizedDescription, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "OK", style: .default))
         present(alert, animated: true)
+    }
+}
+
+// MARK: - Live
+
+extension CanvasViewController: LiveNoteSource {
+    func liveSnapshot() -> LiveSnapshot? {
+        // Mid-drag, the moving strokes are out of the drawing (shown as a picture).
+        guard !selection.isDragging else { return nil }
+        return LiveSnapshot(noteID: model.noteID, title: model.title, style: model.paperStyle,
+                            drawing: canvasView.drawing, pageCount: model.pageCount,
+                            currentPage: max(1, min(model.currentPage, model.pageCount)),
+                            editedAt: lastEdit)
     }
 }
