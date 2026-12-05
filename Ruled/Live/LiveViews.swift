@@ -38,7 +38,7 @@ struct LiveButton: View {
     }
 
     private var accessibilityStatus: String {
-        guard let session = live.currentSession else { return "Offline" }
+        guard let session = live.currentSession?.title else { return "Offline" }
         switch live.indicator {
         case .off, .upToDate: return "Shared with \(session), up to date"
         case .sending: return "Shared with \(session), sending"
@@ -52,8 +52,8 @@ struct LiveButton: View {
 struct LivePanel: View {
     @ObservedObject private var live = LiveShareService.shared
     @Environment(\.openURL) private var openURL
-    @State private var naming = false
-    @State private var newName = ""
+    @State private var showAll = false
+    private static let shortList = 6
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -69,15 +69,9 @@ struct LivePanel: View {
             content
         }
         .padding(20)
-        .frame(width: 360)
-        .onAppear { live.startBrowsing() }
-        .alert("New Session", isPresented: $naming) {
-            TextField("Math, CS…", text: $newName)
-            Button("Cancel", role: .cancel) {}
-            Button("Share") { live.addSession(named: newName) }
-        } message: {
-            Text("Name it after the Claude session that should see this note.")
-        }
+        .frame(width: 380)
+        .onAppear { live.panelDidAppear() }
+        .onDisappear { live.panelDidDisappear() }
     }
 
     @ViewBuilder
@@ -124,6 +118,15 @@ struct LivePanel: View {
 
     // MARK: Sessions
 
+    /// The current session first if it's an older one the Mac didn't list.
+    private var sessions: [ClaudeSession] {
+        var list = live.claudeSessions
+        if let current = live.currentSession, !list.contains(where: { $0.id == current.id }) {
+            list.insert(current, at: 0)
+        }
+        return list
+    }
+
     private var sessionPicker: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Share this note with")
@@ -134,22 +137,73 @@ struct LivePanel: View {
                 row("Off", detail: "Stays on this iPad", selected: live.currentSession == nil) {
                     live.share(with: nil)
                 }
-                ForEach(live.sessions, id: \.self) { name in
-                    Divider().padding(.leading, 14)
-                    row(name, detail: nil, selected: live.currentSession == name) {
-                        live.share(with: name)
+                let all = sessions
+                let shown = showAll ? all : Array(all.prefix(Self.shortList))
+                if showAll && all.count > Self.shortList {
+                    ScrollView {
+                        VStack(spacing: 0) { sessionRows(shown) }
                     }
-                    .contextMenu {
-                        Button("Remove from List", role: .destructive) { live.removeSession(name) }
-                            .disabled(live.currentSession == name)
-                    }
+                    .frame(height: 300)
+                } else {
+                    sessionRows(shown)
                 }
+                sessionListFooter(total: all.count)
+            }
+            .background(RoundedRectangle(cornerRadius: 12).fill(Color(uiColor: .secondarySystemBackground)))
+        }
+    }
+
+    @ViewBuilder
+    private func sessionRows(_ list: [ClaudeSession]) -> some View {
+        ForEach(list) { session in
+            Divider().padding(.leading, 14)
+            row(session.title, detail: detail(for: session), selected: live.currentSession?.id == session.id) {
+                live.share(with: session)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sessionListFooter(total: Int) -> some View {
+        switch live.sessionList {
+        case .loading, .idle:
+            Divider().padding(.leading, 14)
+            HStack(spacing: 10) {
+                ProgressView()
+                Text("Loading your Claude sessions…")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        case .failed(let message):
+            Divider().padding(.leading, 14)
+            HStack(spacing: 10) {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Button("Try Again") { live.refreshSessions() }
+                    .font(.footnote.weight(.semibold))
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+        case .loaded:
+            if total == 0 {
+                Divider().padding(.leading, 14)
+                Text("No Claude Code sessions from the last 30 days on this Mac. Start one, then open this again.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+            } else if total > Self.shortList {
                 Divider().padding(.leading, 14)
                 Button {
-                    newName = ""
-                    naming = true
+                    withAnimation(.easeInOut(duration: 0.2)) { showAll.toggle() }
                 } label: {
-                    Label("New Session…", systemImage: "plus")
+                    Text(showAll ? "Show Fewer" : "Show All \(total) Sessions")
                         .font(.subheadline)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 14)
@@ -159,9 +213,23 @@ struct LivePanel: View {
                 .buttonStyle(.plain)
                 .foregroundStyle(Color.accentColor)
             }
-            .background(RoundedRectangle(cornerRadius: 12).fill(Color(uiColor: .secondarySystemBackground)))
         }
     }
+
+    private func detail(for session: ClaudeSession) -> String {
+        var parts: [String] = []
+        if !session.project.isEmpty, session.project != session.title { parts.append(session.project) }
+        if let date = session.lastActive {
+            parts.append(Self.relative.localizedString(for: date, relativeTo: Date()))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private static let relative: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .short
+        return formatter
+    }()
 
     private func row(_ title: String, detail: String?, selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -170,10 +238,12 @@ struct LivePanel: View {
                     Text(title)
                         .font(.subheadline.weight(selected ? .semibold : .regular))
                         .foregroundStyle(.primary)
-                    if let detail {
+                        .lineLimit(1)
+                    if let detail, !detail.isEmpty {
                         Text(detail)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                 }
                 Spacer(minLength: 8)
@@ -184,7 +254,7 @@ struct LivePanel: View {
                 }
             }
             .padding(.horizontal, 14)
-            .frame(minHeight: 44)
+            .frame(minHeight: 48)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -217,7 +287,7 @@ struct LivePanel: View {
                 }
                 .font(.footnote)
                 .fixedSize(horizontal: false, vertical: true)
-                Text("In your \(session) session, ask Claude to “check my work”.")
+                Text("In “\(session.title)” in Claude, ask “check my work”.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

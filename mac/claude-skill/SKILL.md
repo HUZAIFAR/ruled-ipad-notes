@@ -1,32 +1,33 @@
 ---
 name: ruled-live
 description: See the handwritten work the user is doing right now in the Ruled notes app on their iPad. Use when they ask you to check, look at, mark or help with their work, working, notes, solution or "what I wrote", or say they're stuck on a problem they're writing out on the iPad.
-argument-hint: "[session name, e.g. Math]"
 ---
 
 # Ruled Live: the user's iPad, live
 
-The Ruled app on the user's iPad sends notes to this Mac as they write. Each note is
-shared with a *session*: a name the user picks, such as Math or CS, that stands for one
-Claude Code session. Notes they keep offline never reach the Mac.
+The Ruled app on the user's iPad sends notes to this Mac as they write. In Ruled, each
+note is shared with one Claude Code session, picked from a list of their sessions on
+this Mac, or kept offline (never sent).
 
-## 1. Find this session's notes
+This session's id is `${CLAUDE_SESSION_ID}`.
 
-`~/RuledLive/sessions.json` lists every session with its latest note (`note`),
-`currentPage`, `ipadState` and `receivedAt`. Pick the one this conversation follows:
+## 1. Find the note shared with this session
 
-1. A session the user named, when invoking this skill (`/ruled-live Math`) or anywhere
-   in this conversation.
-2. Otherwise the session whose name matches what this conversation is about (math
-   problems: Math) or this project's folder name.
-3. If there is only one session, that one.
-4. If it's still unclear, ask once which session to read, then stick with it.
+Read `~/RuledLive/sessions.json`. Its `sessions` object is keyed by Claude session id.
 
-Say which session and note you're reading.
+- The entry under this session's id is the note shared with this session: `folder`
+  (relative to `~/RuledLive`), `note` (its title), `currentPage`, `ipadState` and
+  `receivedAt`.
+- No entry under this id means no note is shared with this session yet. Tell the
+  user: in Ruled, open the note, tap the radio-waves button in its toolbar, and pick
+  this session from the list. If they mean a note shared with another session ("my
+  CS notes"), read that entry instead; each one has the session's `title`.
+
+Say which note you're reading.
 
 ## 2. Read the page
 
-The session's folder is `~/RuledLive/sessions/<name>/`:
+`~/RuledLive/<folder>/` holds:
 
 - `note.json`: `title`, `currentPage` (the page on screen), `pageCount`, `pages`,
   `ipadState`, `receivedAt`.

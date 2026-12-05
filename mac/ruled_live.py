@@ -7,16 +7,16 @@ with macOS:
 
     /usr/bin/python3 ruled_live.py
 
-In Ruled you share each note with a session (a name such as Math or CS, one
-per Claude Code session) or keep it offline. The latest note shared with a
-session is in ~/RuledLive/sessions/<name>/:
+In Ruled you share each note with one of your Claude Code sessions on this
+Mac, or keep it offline. The note shared with a session is in
+~/RuledLive/sessions/<session title> [<id>]/:
 
     current-page.png   the page on screen
     page-001.png ...   every page of the note
     note.json          title, page count, the page on screen, when it arrived
 
-~/RuledLive/sessions.json lists the sessions, ~/RuledLive/live is the note
-used most recently, and every shared note keeps a folder in ~/RuledLive/notes/.
+~/RuledLive/sessions.json maps each Claude session's id to its folder, and
+every shared note keeps a folder in ~/RuledLive/notes/.
 The first time an iPad connects, this Mac asks you to allow it.
 """
 
@@ -69,11 +69,12 @@ Pages from the Ruled app on the iPad, sent to this Mac while they are being writ
 
 ## Where to look
 
-In Ruled each note is shared with a session, a name such as Math or CS that stands
-for one Claude Code session, or kept offline (never sent).
+In Ruled each note is shared with one Claude Code session on this Mac, or kept
+offline (never sent).
 
-- `sessions.json` lists each session with its latest note, page and freshness.
-- `sessions/<name>/` is the latest note shared with that session (a link into `notes/`):
+- `sessions.json` lists, by Claude session id, the note shared with each session:
+  its `folder`, `note` title, `currentPage`, `ipadState` and `receivedAt`.
+- `sessions/<session title> [<id>]/` is that note (a link into `notes/`):
   - `current-page.png` is the page on screen. Start here.
   - `page-001.png`, `page-002.png`, ... are every page of the note.
   - `note.json` has the title, `session`, `pageCount`, `currentPage`, `pages` (with
@@ -135,11 +136,6 @@ def clean_name(value, limit):
     return " ".join("".join(kept).split())[:limit].strip()
 
 
-def clean_session(value):
-    """A session name, used as a folder name: never hidden, never "." or ".."."""
-    return clean_name(value, 40).lstrip(". ") or "General"
-
-
 def clean_title(value):
     """The note's title as written, minus control characters."""
     if not isinstance(value, str):
@@ -177,6 +173,98 @@ def computer_name():
     except (OSError, subprocess.SubprocessError):
         pass
     return socket.gethostname().split(".")[0]
+
+
+# ---------------------------------------------------------------------------
+# Claude Code sessions on this Mac, for the iPad's "Share this note with" list
+
+CLAUDE_PROJECTS = os.path.expanduser("~/.claude/projects")
+TEMP_FOLDERS = ("/private/tmp/", "/tmp/", "/private/var/folders/", "/var/folders/")
+
+
+def _tail_lines(path, max_bytes):
+    """Whole lines from the end of a file, newest first, and whether that was all of it."""
+    with open(path, "rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        size = handle.tell()
+        start = max(0, size - max_bytes)
+        handle.seek(start)
+        data = handle.read()
+    lines = data.split(b"\n")
+    if start > 0:
+        lines = lines[1:]  # cut off mid-line
+    return reversed(lines), start == 0
+
+
+def _session_details(path):
+    """A transcript's latest title and its working folder, read from its end."""
+    title = cwd = None
+    for max_bytes in (256 * 1024, 4 * 1024 * 1024):
+        lines, whole = _tail_lines(path, max_bytes)
+        for raw in lines:
+            if not raw.strip() or (cwd is not None and b'"custom-title"' not in raw):
+                continue
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            if cwd is None and isinstance(entry.get("cwd"), str):
+                cwd = entry["cwd"]
+            if title is None and entry.get("type") == "custom-title" and isinstance(entry.get("customTitle"), str):
+                title = entry["customTitle"]
+            if title is not None and cwd is not None:
+                return title, cwd
+        if whole:
+            break
+    return title, cwd
+
+
+def recent_claude_sessions(limit=25, days=30):
+    """The user's Claude Code sessions, most recently active first."""
+    cutoff = time.time() - days * 86400
+    found = []
+    try:
+        projects = os.listdir(CLAUDE_PROJECTS)
+    except OSError:
+        return []
+    for project in projects:
+        folder = os.path.join(CLAUDE_PROJECTS, project)
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        for name in names:
+            session_id = canonical_uuid(name[:-6]) if name.endswith(".jsonl") else None
+            if session_id is None:
+                continue
+            path = os.path.join(folder, name)
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                continue
+            if mtime >= cutoff:
+                found.append((mtime, session_id, path))
+    found.sort(reverse=True)
+    sessions = []
+    for mtime, session_id, path in found:
+        try:
+            title, cwd = _session_details(path)
+        except OSError:
+            continue
+        if cwd and cwd.startswith(TEMP_FOLDERS):
+            continue  # throwaway sessions
+        project = os.path.basename(cwd.rstrip("/")) if cwd else ""
+        sessions.append({
+            "id": session_id,
+            "title": (clean_title(title) if title else project or "Untitled session")[:80],
+            "project": project[:60],
+            "lastActive": datetime.datetime.fromtimestamp(mtime).astimezone().isoformat(timespec="seconds"),
+        })
+        if len(sessions) >= limit:
+            break
+    return sessions
 
 
 # ---------------------------------------------------------------------------
@@ -236,13 +324,12 @@ class Library:
                 data = json.load(handle)
             pages = data.get("pages")
             if isinstance(pages, dict):
-                session = data.get("session")
                 return {"pages": {key: value for key, value in pages.items()
                                   if key.isdigit() and isinstance(value, dict)},
-                        "session": session if isinstance(session, str) else None}
+                        "sessionId": canonical_uuid(data.get("sessionId"))}
         except (OSError, ValueError, AttributeError):
             pass
-        return {"pages": {}, "session": None}
+        return {"pages": {}, "sessionId": None}
 
     def _save_state(self, note_id, state):
         os.makedirs(self.states, exist_ok=True)
@@ -275,15 +362,16 @@ class Library:
             folder = os.path.join(self.notes, name)
             state = self._load_state(note_id)
             count = note["pageCount"]
-            session = self._session_name(note["session"])
+            session_id = note["sessionId"]
+            link_name = self._session_link(session_id, note["sessionTitle"])
 
             # Moved to another session: the old one stops showing this note.
-            previous = state.get("session")
-            if previous and previous.lower() != session.lower():
-                old_link = os.path.join(self.sessions, previous)
-                if self._link_target(old_link) == name:
-                    os.unlink(old_link)
-            state["session"] = session
+            previous = state.get("sessionId")
+            if previous and previous != session_id:
+                old = self._find_session_link(previous)
+                if old and self._link_target(os.path.join(self.sessions, old)) == name:
+                    os.unlink(os.path.join(self.sessions, old))
+            state["sessionId"] = session_id
 
             # Pages the note no longer has.
             for key in [key for key in state["pages"] if int(key) > count]:
@@ -313,7 +401,8 @@ class Library:
 
             document = {
                 "title": note["title"],
-                "session": session,
+                "session": {"id": session_id, "title": note["sessionTitle"],
+                            "folder": "sessions/" + link_name},
                 "currentPage": current,
                 "currentPageFile": "current-page.png" if os.path.exists(current_copy) else None,
                 "pageCount": count,
@@ -329,20 +418,31 @@ class Library:
             write_atomic(os.path.join(folder, "note.json"),
                          (json.dumps(document, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
             self._save_state(note_id, state)
-            self._point(os.path.join(self.sessions, session), name)
+            self._point(os.path.join(self.sessions, link_name), name)
             self._point(os.path.join(self.root, "live"), name)
             self._write_index()
-            return session, missing
+            return missing
 
     # sessions/<name> and live are links to note folders.
 
-    def _session_name(self, wanted):
-        """APFS ignores case, so "math" and "Math" are one session: keep the first spelling."""
+    def _find_session_link(self, session_id):
+        suffix = " [%s]" % session_id[:8]
         os.makedirs(self.sessions, exist_ok=True)
-        for entry in os.listdir(self.sessions):
-            if entry.lower() == wanted.lower():
+        for entry in sorted(os.listdir(self.sessions)):
+            if entry.endswith(suffix):
                 return entry
-        return wanted
+        return None
+
+    def _session_link(self, session_id, title):
+        """sessions/<session title> [<first 8 of its id>], renamed when the title changes."""
+        wanted = "%s [%s]" % (clean_name(title, 50).lstrip(". ") or "Session", session_id[:8])
+        current = self._find_session_link(session_id)
+        if current is None or current == wanted:
+            return wanted
+        if current.lower() == wanted.lower() or not os.path.lexists(os.path.join(self.sessions, wanted)):
+            os.rename(os.path.join(self.sessions, current), os.path.join(self.sessions, wanted))
+            return wanted
+        return current
 
     def _links(self):
         os.makedirs(self.sessions, exist_ok=True)
@@ -373,7 +473,7 @@ class Library:
         os.replace(temp, link)
 
     def _write_index(self):
-        """sessions.json: each session's latest note, so Claude can find its own."""
+        """sessions.json: the note shared with each Claude session, by session id."""
         sessions = {}
         for link in self._links()[1:]:
             if not os.path.islink(link):
@@ -383,9 +483,12 @@ class Library:
                     note = json.load(handle)
             except (OSError, ValueError):
                 continue
-            name = os.path.basename(link)
-            sessions[name] = {
-                "folder": "sessions/" + name,
+            session = note.get("session")
+            if not isinstance(session, dict) or not canonical_uuid(session.get("id")):
+                continue
+            sessions[session["id"]] = {
+                "title": session.get("title"),
+                "folder": "sessions/" + os.path.basename(link),
                 "note": note.get("title"),
                 "currentPage": note.get("currentPage"),
                 "pageCount": note.get("pageCount"),
@@ -529,7 +632,8 @@ class Connection:
         self.device = None
         self.note_id = None
         self.title = "Untitled"
-        self.session = "General"
+        self.session_id = None
+        self.session_title = "Claude session"
         self.pages_sent = 0
 
 
@@ -552,6 +656,8 @@ class Receiver:
             return self.pair(conn, header)
         if kind == "hello":
             return self.hello(conn, header)
+        if kind == "sessions":
+            return self.list_sessions(conn, header)
         if conn.device is None:
             return {"type": "unauthorized"}, False
         if kind == "page":
@@ -603,10 +709,22 @@ class Receiver:
             return {"type": "error", "message": "Bad request."}, False
         conn.device = device
         conn.note_id = note_id
+        session_id = canonical_uuid(header.get("sessionId"))
+        if session_id is None:
+            return {"type": "error", "message": "Pick a Claude session for this note."}, False
         conn.title = clean_title(header.get("title"))
-        conn.session = clean_session(header.get("session"))
+        conn.session_id = session_id
+        conn.session_title = clean_title(header.get("sessionTitle"))
         pages = self.library.stored_pages(note_id, conn.title)
         return {"type": "ready", "pages": pages, "receiverName": self.name}, True
+
+    def list_sessions(self, conn, header):
+        """The Claude Code sessions on this Mac, for the iPad to pick from."""
+        if not self._protocol_ok(header):
+            return {"type": "error", "message": "Update Ruled Live on the Mac."}, False
+        if self.devices.find(header.get("token")) is None:
+            return {"type": "unauthorized"}, False
+        return {"type": "sessions", "sessions": recent_claude_sessions()}, False
 
     def page(self, conn, header, payload):
         index = header.get("index")
@@ -630,8 +748,13 @@ class Receiver:
         if not (is_int(count) and 1 <= count <= MAX_PAGES and is_int(current) and 1 <= current <= count):
             return {"type": "error", "message": "Bad page count."}, False
         conn.title = clean_title(header.get("title", conn.title))
-        if "session" in header:
-            conn.session = clean_session(header.get("session"))
+        if "sessionId" in header:
+            session_id = canonical_uuid(header.get("sessionId"))
+            if session_id is None:
+                return {"type": "error", "message": "Bad session."}, False
+            conn.session_id = session_id
+        if "sessionTitle" in header:
+            conn.session_title = clean_title(header.get("sessionTitle"))
         style = header.get("paperStyle")
         state = header.get("state")
         edited = header.get("editedAt")
@@ -643,15 +766,16 @@ class Receiver:
             "state": state if state in IPAD_STATES else "writing",
             "editedAt": edited if isinstance(edited, str) and TIMESTAMP.match(edited) else None,
             "device": conn.device.get("name", "iPad"),
-            "session": conn.session,
+            "sessionId": conn.session_id,
+            "sessionTitle": conn.session_title,
         }
-        session, missing = self.library.commit(conn.note_id, note)
+        missing = self.library.commit(conn.note_id, note)
         previous = self.last_state.get(conn.note_id)
-        self.last_state[conn.note_id] = (note["state"], current, count, session)
+        self.last_state[conn.note_id] = (note["state"], current, count, conn.session_id)
         if conn.pages_sent or previous != self.last_state[conn.note_id]:
             sent = conn.pages_sent
             log("%s ← “%s”: page %d of %d on screen, %s%s%s" % (
-                session, conn.title, current, count,
+                conn.session_title, conn.title, current, count,
                 "%d page%s received" % (sent, "" if sent == 1 else "s") if sent else "no new pages",
                 ", %d still to come" % len(missing) if missing else "",
                 {"away": ", Ruled is in the background", "closed": ", note closed",

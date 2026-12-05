@@ -24,6 +24,25 @@ protocol LiveNoteSource: AnyObject {
     func liveSnapshot() -> LiveSnapshot?
 }
 
+/// A Claude Code session on the Mac, as the Mac lists it.
+struct ClaudeSession: Codable, Identifiable, Equatable, Hashable {
+    let id: String
+    var title: String
+    var project: String
+    var lastActive: Date?
+}
+
+extension ClaudeSession {
+    init?(fields: [String: Any]) {
+        guard let id = fields["id"] as? String, UUID(uuidString: id) != nil,
+              let title = fields["title"] as? String else { return nil }
+        self.id = id
+        self.title = title
+        project = fields["project"] as? String ?? ""
+        lastActive = (fields["lastActive"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) }
+    }
+}
+
 /// What the Mac's note.json reports about the iPad.
 enum LiveState: String {
     /// Ruled is open on this note.
@@ -36,10 +55,10 @@ enum LiveState: String {
     case stopped
 }
 
-/// Sends a note to Ruled Live on a Mac on the same network, so a Claude Code
-/// session there can read it while you write. Each note is shared with a
-/// session (a name like Math or CS, one per Claude session) or stays offline.
-/// The page on screen goes first, then any other page that changed.
+/// Sends a note to Ruled Live on a Mac on the same network, so one of your
+/// Claude Code sessions there can read it while you write. Each note is shared
+/// with a Claude session or stays offline. The page on screen goes first, then
+/// any other page that changed.
 @MainActor
 final class LiveShareService: ObservableObject {
     static let shared = LiveShareService()
@@ -59,10 +78,16 @@ final class LiveShareService: ObservableObject {
 
     enum Indicator { case off, upToDate, sending, problem }
 
-    /// Session names used so far, most recent first.
-    @Published private(set) var sessions: [String]
-    /// Where the open note is shared, or nil when it stays on this iPad.
-    @Published private(set) var currentSession: String?
+    enum SessionList: Equatable {
+        case idle, loading, loaded
+        case failed(String)
+    }
+
+    /// The Claude Code sessions on the Mac, most recently active first.
+    @Published private(set) var claudeSessions: [ClaudeSession] = []
+    @Published private(set) var sessionList: SessionList = .idle
+    /// The Claude session the open note is shared with, or nil when it stays on this iPad.
+    @Published private(set) var currentSession: ClaudeSession?
     @Published private(set) var paired: PairedMac?
     @Published private(set) var macs: [Mac] = []
     @Published private(set) var localNetworkDenied = false
@@ -74,7 +99,10 @@ final class LiveShareService: ObservableObject {
     @Published private(set) var lastError: String?
 
     private weak var source: LiveNoteSource?
-    private var noteSessions: [String: String]
+    private var noteSessions: [String: ClaudeSession]
+    private var sessionsTask: Task<Void, Never>?
+    /// The Live panel is open, so keep the session list fresh.
+    private var panelOpen = false
     private var browser: NWBrowser?
     private var syncTask: Task<Void, Never>?
     private var pairingTask: Task<Void, Never>?
@@ -91,13 +119,12 @@ final class LiveShareService: ObservableObject {
 
     private struct Job {
         let snapshot: LiveSnapshot
-        let session: String
+        let session: ClaudeSession
         let state: LiveState
     }
 
     private enum Keys {
-        static let sessions = "live.sessions"
-        static let noteSessions = "live.noteSessions"
+        static let noteSessions = "live.noteClaudeSessions"
         static let paired = "live.pairedMac"
         static let deviceID = "live.deviceID"
     }
@@ -109,8 +136,8 @@ final class LiveShareService: ObservableObject {
     }()
 
     private init() {
-        sessions = defaults.stringArray(forKey: Keys.sessions) ?? []
-        noteSessions = defaults.dictionary(forKey: Keys.noteSessions) as? [String: String] ?? [:]
+        noteSessions = defaults.data(forKey: Keys.noteSessions)
+            .flatMap { try? JSONDecoder().decode([String: ClaudeSession].self, from: $0) } ?? [:]
         if let data = defaults.data(forKey: Keys.paired),
            let mac = try? JSONDecoder().decode(PairedMac.self, from: data),
            LiveKeychain.token(for: mac.id) != nil {
@@ -145,8 +172,7 @@ final class LiveShareService: ObservableObject {
         lastSent = nil
         lastError = nil
         retryDelay = 2
-        guard let session = currentSession else { return }
-        remember(session)
+        guard currentSession != nil else { return }
         startBrowsing()
         startHeartbeat()
         requestSync()
@@ -165,23 +191,22 @@ final class LiveShareService: ObservableObject {
         pump()
     }
 
-    /// Shares the open note with `session`, or keeps it on this iPad (nil).
-    func share(with session: String?) {
+    /// Shares the open note with a Claude session, or keeps it on this iPad (nil).
+    func share(with session: ClaudeSession?) {
         guard let source else { return }
         let previous = currentSession
-        guard session != previous else { return }
+        guard session?.id != previous?.id else { return }
         if let previous, session == nil, paired != nil, let snapshot = source.liveSnapshot() {
             // Mark the Mac's copy as the last one, so Claude doesn't take it as live.
             finalJobs.append(Job(snapshot: snapshot, session: previous, state: .stopped))
         }
         currentSession = session
         noteSessions[source.liveNoteID.uuidString] = session
-        defaults.set(noteSessions, forKey: Keys.noteSessions)
+        saveNoteSessions()
         lastSent = nil
         lastError = nil
         retryDelay = 2
-        if let session {
-            remember(session)
+        if session != nil {
             startBrowsing()
             startHeartbeat()
             requestSync()
@@ -193,23 +218,72 @@ final class LiveShareService: ObservableObject {
         }
     }
 
-    /// Adds a session by name (reusing one that differs only in case) and shares the open note with it.
-    func addSession(named name: String) {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let existing = sessions.first { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
-        share(with: existing ?? String(trimmed.prefix(40)))
+    private func saveNoteSessions() {
+        if let data = try? JSONEncoder().encode(noteSessions) {
+            defaults.set(data, forKey: Keys.noteSessions)
+        }
     }
 
-    func removeSession(_ name: String) {
-        sessions.removeAll { $0 == name }
-        defaults.set(sessions, forKey: Keys.sessions)
+    // MARK: The Mac's Claude sessions
+
+    func panelDidAppear() {
+        panelOpen = true
+        startBrowsing()
+        refreshSessions()
     }
 
-    private func remember(_ session: String) {
-        sessions.removeAll { $0 == session }
-        sessions.insert(session, at: 0)
-        defaults.set(sessions, forKey: Keys.sessions)
+    func panelDidDisappear() {
+        panelOpen = false
+    }
+
+    /// Asks the Mac for its Claude Code sessions.
+    func refreshSessions() {
+        guard let paired, let token = LiveKeychain.token(for: paired.id) else { return }
+        guard let mac = macs.first(where: { $0.id == paired.id }) else {
+            if claudeSessions.isEmpty { sessionList = .failed("Looking for \(paired.name)…") }
+            return
+        }
+        guard sessionsTask == nil else { return }
+        if claudeSessions.isEmpty { sessionList = .loading }
+        sessionsTask = Task { [weak self] in
+            let connection = LiveConnection(to: mac.endpoint)
+            defer { connection.close() }
+            do {
+                try await connection.open(timeout: 6)
+                let reply = try await connection.request(
+                    ["type": "sessions", "protocol": Self.protocolVersion, "token": token], timeout: 10)
+                guard let self else { return }
+                switch reply.type {
+                case "sessions":
+                    let list = (reply.fields["sessions"] as? [[String: Any]] ?? []).compactMap(ClaudeSession.init(fields:))
+                    self.claudeSessions = list
+                    self.sessionList = .loaded
+                    self.refreshTitles(from: list)
+                case "unauthorized":
+                    self.forget(message: "\(paired.name) no longer accepts this iPad. Connect again.")
+                default:
+                    self.sessionList = .failed(reply.string("message") ?? "\(mac.name) couldn’t list its sessions.")
+                }
+            } catch {
+                self?.sessionList = .failed("Can’t reach \(mac.name). Check it’s awake and on the same Wi‑Fi.")
+            }
+            self?.sessionsTask = nil
+        }
+    }
+
+    /// A session renamed in Claude shows its new title here too.
+    private func refreshTitles(from list: [ClaudeSession]) {
+        var changed = false
+        for (note, session) in noteSessions {
+            if let fresh = list.first(where: { $0.id == session.id }), fresh.title != session.title {
+                noteSessions[note]?.title = fresh.title
+                changed = true
+            }
+        }
+        if changed { saveNoteSessions() }
+        if let current = currentSession, let fresh = list.first(where: { $0.id == current.id }), fresh != current {
+            currentSession = fresh
+        }
     }
 
     /// Ink, a page, the title or the page style changed. Sends after a short
@@ -291,7 +365,8 @@ final class LiveShareService: ObservableObject {
             try await connection.open(timeout: 6)
             let hello = try await connection.request([
                 "type": "hello", "protocol": Self.protocolVersion, "token": token,
-                "noteId": snapshot.noteID.uuidString, "title": snapshot.title, "session": job.session,
+                "noteId": snapshot.noteID.uuidString, "title": snapshot.title,
+                "sessionId": job.session.id, "sessionTitle": job.session.title,
             ], timeout: 10)
             switch hello.type {
             case "ready":
@@ -357,7 +432,8 @@ final class LiveShareService: ObservableObject {
     private func commit(_ job: Job, over connection: LiveConnection) async throws {
         let snapshot = job.snapshot
         let reply = try await connection.request([
-            "type": "commit", "title": snapshot.title, "session": job.session,
+            "type": "commit", "title": snapshot.title,
+            "sessionId": job.session.id, "sessionTitle": job.session.title,
             "pageCount": snapshot.pageCount, "currentPage": snapshot.currentPage,
             "paperStyle": snapshot.style.rawValue, "state": job.state.rawValue,
             "editedAt": Self.timestamp.string(from: snapshot.editedAt),
@@ -498,6 +574,7 @@ final class LiveShareService: ObservableObject {
             self.paired?.name = mac.name
             savePaired()
         }
+        if panelOpen, sessionList != .loaded { refreshSessions() }
         // The Mac just came back: send what it missed.
         if lastError != nil, syncTask == nil {
             retryDelay = 2
@@ -532,6 +609,7 @@ final class LiveShareService: ObservableObject {
                     self.savePaired()
                     self.lastSent = nil
                     self.lastError = nil
+                    self.refreshSessions()
                     if self.currentSession != nil {
                         self.startHeartbeat()
                         self.requestSync()
@@ -561,6 +639,8 @@ final class LiveShareService: ObservableObject {
 
     private func forget(message: String?) {
         if let paired { LiveKeychain.delete(paired.id) }
+        claudeSessions = []
+        sessionList = .idle
         paired = nil
         savePaired()
         lastSent = nil

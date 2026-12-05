@@ -13,7 +13,7 @@ A lined-paper handwriting notes app for iPad mini, inspired by Colla-style note 
 - **Box select**: drag a box around ink, drag inside it to move, or use Duplicate / Delete. Everything is undoable.
 - **Share a note** as one **PDF** or **PNG images** (one per page) from the share button in the note, or as a PDF from the library (long-press it).
 - **Share a whole folder** (share button in the folder, or long-press a folder card) as a **folder of PDFs** that keeps its subfolders, or as a single **ZIP file**. At the top level this shares all your notes.
-- **Live to Mac**: share a note with a Claude Code session on your Mac (Math, CS, …) as you write, or keep it offline. See below.
+- **Live to Mac**: share a note with one of your Claude Code sessions on your Mac as you write, or keep it offline. See below.
 - Autosaves about a second after you stop writing, and whenever you leave the note or the app.
 
 Pencil-only drawing is the default on a real iPad, so one finger scrolls and two fingers zoom. You can turn on **Draw with Finger** in the ••• menu.
@@ -29,7 +29,7 @@ It needs iPadOS 17 or later.
 
 ## Live to Mac (Claude Code reads your page)
 
-Ruled can send the note you're writing to your Mac over Wi‑Fi, so a Claude Code session there (including one you drive from the Claude app with Remote Control) can read your work and help. Each note is shared with a **session**, a name like *Math* or *CS*, or kept **offline**, which is the default.
+Ruled can send the note you're writing to your Mac over Wi‑Fi, so a Claude Code session there (including one you drive from the Claude app with Remote Control) can read your work and help. Each note is shared with **one of your Claude sessions**, picked from the list of sessions on your Mac (your Math session, your CS session, …), or kept **offline**, which is the default.
 
 **On the Mac, once:**
 
@@ -39,9 +39,9 @@ mac/install.sh
 
 This copies `mac/ruled_live.py` (it uses only the Python that comes with macOS) to `~/Library/Application Support/RuledLive/` and starts it at login. `mac/uninstall.sh` removes it. To let Claude Code use it, copy `mac/claude-skill/` to `~/.claude/skills/ruled-live/` and allow `Read(~/RuledLive/**)` in `~/.claude/settings.json`.
 
-**On the iPad:** open a note, tap the radio-waves button in the toolbar, connect your Mac (click **Allow** on the Mac the first time), then pick a session or make a new one. A green dot means pages are getting through. The page on screen goes first, and your last stroke goes out when you switch apps, so the copy on the Mac is current by the time you ask.
+**On the iPad:** open a note, tap the radio-waves button in the toolbar, connect your Mac (click **Allow** on the Mac the first time), then pick the Claude session that should see it. A green dot means pages are getting through. The page on screen goes first, and your last stroke goes out when you switch apps, so the copy on the Mac is current by the time you ask.
 
-**In Claude:** in that session, ask "check my work". The note is in `~/RuledLive/sessions/<session>/`: `current-page.png`, `page-001.png`…, and `note.json` (which page is on screen, and when it last arrived). `~/RuledLive/sessions.json` lists every session.
+**In Claude:** in that session, ask "check my work". The skill finds the note by the session's own id in `~/RuledLive/sessions.json`; the note is in `~/RuledLive/sessions/<session title> [<id>]/`: `current-page.png`, `page-001.png`…, and `note.json` (which page is on screen, and when it last arrived).
 
 The iPad and the Mac need to be on the same Wi‑Fi. The first connection asks for **Local Network** access on the iPad. Only iPads you allow on the Mac can send, and each needs the token the Mac gave it.
 
