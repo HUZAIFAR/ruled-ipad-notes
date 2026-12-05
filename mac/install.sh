@@ -45,6 +45,11 @@ EOF
 plutil -lint "$agent" >/dev/null
 
 launchctl bootout "$domain/$label" 2>/dev/null || true
+# bootout returns before the old copy has exited; bootstrap fails until it has.
+for _ in $(seq 1 100); do
+    launchctl print "$domain/$label" >/dev/null 2>&1 || break
+    sleep 0.1
+done
 launchctl bootstrap "$domain" "$agent"
 launchctl kickstart -k "$domain/$label"
 
