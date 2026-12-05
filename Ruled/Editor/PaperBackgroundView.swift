@@ -7,6 +7,7 @@ import UIKit
 final class PaperBackgroundView: UIView {
     var zoomScale: CGFloat = 1
     var pageCount: Int = 1
+    var style: PaperStyle = .lined
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -20,9 +21,10 @@ final class PaperBackgroundView: UIView {
 
     /// Follows the scroll view's visible bounds (its frame origin is the
     /// content offset) and redraws.
-    func update(viewport: CGRect, zoomScale: CGFloat, pageCount: Int) {
+    func update(viewport: CGRect, zoomScale: CGFloat, pageCount: Int, style: PaperStyle) {
         self.zoomScale = zoomScale
         self.pageCount = pageCount
+        self.style = style
         if frame != viewport { frame = viewport }
         setNeedsDisplay()
     }
@@ -56,7 +58,7 @@ final class PaperBackgroundView: UIView {
             ctx.clip(to: onScreen)
             ctx.translateBy(x: onScreen.minX, y: onScreen.minY)
             ctx.scaleBy(x: z, y: z)
-            PaperRenderer.drawPaper(in: ctx, lineWidth: max(0.6 / z, 1))
+            PaperRenderer.drawPaper(in: ctx, style: style, lineWidth: max(0.6 / z, 1))
             ctx.restoreGState()
         }
     }

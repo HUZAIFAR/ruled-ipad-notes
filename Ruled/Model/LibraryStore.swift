@@ -35,9 +35,21 @@ final class LibraryStore: ObservableObject {
     // MARK: Persistence
 
     private func load() {
-        guard let data = try? Data(contentsOf: indexURL),
-              let decoded = try? JSONDecoder().decode(LibraryIndex.self, from: data) else { return }
-        index = decoded
+        guard let data = try? Data(contentsOf: indexURL) else { return } // first launch
+        do {
+            index = try JSONDecoder().decode(LibraryIndex.self, from: data)
+        } catch {
+            // Never write over a library we couldn't read: keep a copy beside it.
+            let stamp = Int(Date().timeIntervalSince1970)
+            let backup = rootURL.appendingPathComponent("library-unreadable-\(stamp).json")
+            try? FileManager.default.copyItem(at: indexURL, to: backup)
+            NSLog("Ruled: library.json could not be read (\(error)); saved a copy to \(backup.lastPathComponent)")
+        }
+    }
+
+    /// Blocks until queued saves have reached disk. Call off the main thread.
+    func waitForPendingWrites() {
+        ioQueue.sync {}
     }
 
     private func persist() {
@@ -157,8 +169,8 @@ final class LibraryStore: ObservableObject {
     // MARK: Notes
 
     @discardableResult
-    func createNote(title: String = "Untitled", in folderID: UUID?) -> NoteMeta {
-        let note = NoteMeta(title: cleaned(title, fallback: "Untitled"), folderID: folderID, pageCount: 1)
+    func createNote(title: String = "Untitled", in folderID: UUID?, style: PaperStyle = .lined) -> NoteMeta {
+        let note = NoteMeta(title: cleaned(title, fallback: "Untitled"), folderID: folderID, pageCount: 1, paperStyle: style)
         index.notes.append(note)
         touchFolder(folderID)
         persist()
@@ -168,6 +180,13 @@ final class LibraryStore: ObservableObject {
     func renameNote(_ id: UUID, to title: String) {
         guard let i = index.notes.firstIndex(where: { $0.id == id }) else { return }
         index.notes[i].title = cleaned(title, fallback: index.notes[i].title)
+        index.notes[i].modified = Date()
+        persist()
+    }
+
+    func setPaperStyle(_ style: PaperStyle, for id: UUID) {
+        guard let i = index.notes.firstIndex(where: { $0.id == id }), index.notes[i].paperStyle != style else { return }
+        index.notes[i].paperStyle = style
         index.notes[i].modified = Date()
         persist()
     }
@@ -188,7 +207,10 @@ final class LibraryStore: ObservableObject {
     @discardableResult
     func duplicateNote(_ id: UUID) -> NoteMeta? {
         guard let original = note(id) else { return nil }
-        var copy = NoteMeta(title: original.title + " copy", folderID: original.folderID, pageCount: original.pageCount)
+        var copy = original // keeps page style, page count and folder
+        copy.id = UUID()
+        copy.title = original.title + " copy"
+        copy.created = Date()
         copy.modified = Date()
         index.notes.append(copy)
         persist()
@@ -214,6 +236,7 @@ final class LibraryStore: ObservableObject {
 
     /// Saves ink off the main thread, updates metadata and refreshes the thumbnail.
     func saveDrawing(_ drawing: PKDrawing, pageCount: Int, for id: UUID) {
+        let style = note(id)?.paperStyle ?? .lined
         if let i = index.notes.firstIndex(where: { $0.id == id }) {
             index.notes[i].modified = Date()
             index.notes[i].pageCount = pageCount
@@ -224,7 +247,7 @@ final class LibraryStore: ObservableObject {
         let thumbURL = thumbnailURL(for: id)
         ioQueue.async { [weak self] in
             try? drawing.dataRepresentation().write(to: drawingURL, options: .atomic)
-            if let png = Self.renderThumbnail(for: drawing).pngData() {
+            if let png = Self.renderThumbnail(for: drawing, style: style).pngData() {
                 try? png.write(to: thumbURL, options: .atomic)
             }
             DispatchQueue.main.async {
@@ -235,7 +258,7 @@ final class LibraryStore: ObservableObject {
     }
 
     /// First page, paper and ink, about 280pt wide.
-    static func renderThumbnail(for drawing: PKDrawing) -> UIImage {
+    static func renderThumbnail(for drawing: PKDrawing, style: PaperStyle) -> UIImage {
         let width: CGFloat = 280
         let scale = width / PageLayout.pageSize.width
         let size = CGSize(width: width, height: PageLayout.pageSize.height * scale)
@@ -249,7 +272,7 @@ final class LibraryStore: ObservableObject {
         }
         return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
             ctx.cgContext.scaleBy(x: scale, y: scale)
-            PaperRenderer.drawPaper(in: ctx.cgContext, lineWidth: 1.5)
+            PaperRenderer.drawPaper(in: ctx.cgContext, style: style, lineWidth: 1.5)
             ink?.draw(in: CGRect(origin: .zero, size: PageLayout.pageSize))
         }
     }

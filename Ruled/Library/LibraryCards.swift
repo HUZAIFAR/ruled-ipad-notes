@@ -73,7 +73,7 @@ struct NoteCard: View {
                         .resizable()
                         .scaledToFill()
                 } else {
-                    BlankPagePreview()
+                    PaperPreview(style: note.paperStyle)
                 }
             }
             .aspectRatio(cardAspect, contentMode: .fit)
@@ -95,24 +95,17 @@ struct NoteCard: View {
     }
 }
 
-private struct BlankPagePreview: View {
+/// A page of the given style, drawn by the same code as the real paper.
+struct PaperPreview: View {
+    let style: PaperStyle
+
     var body: some View {
-        GeometryReader { geo in
-            let scale = geo.size.width / PageLayout.pageSize.width
-            Path { path in
-                var y = PageLayout.firstLineY
-                while y <= PageLayout.pageSize.height - PageLayout.bottomPadding {
-                    path.move(to: CGPoint(x: 0, y: y * scale))
-                    path.addLine(to: CGPoint(x: geo.size.width, y: y * scale))
-                    y += PageLayout.lineSpacing
-                }
+        Canvas { context, size in
+            let scale = size.width / PageLayout.pageSize.width
+            context.withCGContext { cg in
+                cg.scaleBy(x: scale, y: scale)
+                PaperRenderer.drawPaper(in: cg, style: style, lineWidth: max(1, 0.6 / scale))
             }
-            .stroke(Color(uiColor: PaperRenderer.ruleColor), lineWidth: 0.75)
-            Path { path in
-                path.move(to: CGPoint(x: PageLayout.marginLineX * scale, y: 0))
-                path.addLine(to: CGPoint(x: PageLayout.marginLineX * scale, y: geo.size.height))
-            }
-            .stroke(Color(uiColor: PaperRenderer.marginColor), lineWidth: 0.75)
         }
     }
 }

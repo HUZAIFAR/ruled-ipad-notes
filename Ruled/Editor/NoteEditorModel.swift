@@ -6,10 +6,25 @@ enum EditorTool: String {
     case pen, eraser, box
 }
 
+/// Pixel erases only what the eraser passes over; object removes whole strokes.
 enum EraserMode: String, CaseIterable, Identifiable {
-    case stroke, partial
+    case pixel, object
     var id: String { rawValue }
-    var label: String { self == .stroke ? "Whole Stroke" : "Partial" }
+    var label: String { self == .pixel ? "Pixel" : "Object" }
+}
+
+struct EraserSize: Identifiable, Equatable {
+    let id: Int
+    let name: String
+    let points: CGFloat
+    let dot: CGFloat
+
+    static let all: [EraserSize] = [
+        EraserSize(id: 0, name: "Small", points: 8, dot: 7),
+        EraserSize(id: 1, name: "Medium", points: 18, dot: 11),
+        EraserSize(id: 2, name: "Large", points: 34, dot: 15),
+        EraserSize(id: 3, name: "Extra Large", points: 60, dot: 19),
+    ]
 }
 
 enum ExportFormat {
@@ -41,6 +56,7 @@ struct PenWidth: Identifiable, Equatable {
         PenWidth(id: 0, name: "Fine", points: 1.6, dot: 4),
         PenWidth(id: 1, name: "Medium", points: 3.2, dot: 7),
         PenWidth(id: 2, name: "Bold", points: 6.0, dot: 11),
+        PenWidth(id: 3, name: "Heavy", points: 10.5, dot: 15),
     ]
 }
 
@@ -54,7 +70,15 @@ final class NoteEditorModel: ObservableObject {
     @Published var tool: EditorTool = .pen
     @Published var colorIndex: Int { didSet { defaults.set(colorIndex, forKey: Keys.color) } }
     @Published var widthIndex: Int { didSet { defaults.set(widthIndex, forKey: Keys.width) } }
-    @Published var eraserMode: EraserMode { didSet { defaults.set(eraserMode.rawValue, forKey: Keys.eraser) } }
+    @Published var eraserMode: EraserMode { didSet { defaults.set(eraserMode.rawValue, forKey: Keys.eraserMode) } }
+    @Published var eraserSizeIndex: Int { didSet { defaults.set(eraserSizeIndex, forKey: Keys.eraserSize) } }
+    @Published var paperStyle: PaperStyle {
+        didSet {
+            guard paperStyle != oldValue else { return }
+            store.setPaperStyle(paperStyle, for: noteID)
+            canvas?.paperStyleDidChange()
+        }
+    }
     @Published var fingerDrawing: Bool { didSet { defaults.set(fingerDrawing, forKey: Keys.finger) } }
 
     @Published var pageCount: Int
@@ -71,7 +95,9 @@ final class NoteEditorModel: ObservableObject {
     private enum Keys {
         static let color = "pen.color"
         static let width = "pen.width"
-        static let eraser = "eraser.mode"
+        // A fresh key so everyone starts on the pixel eraser.
+        static let eraserMode = "eraser.mode.v2"
+        static let eraserSize = "eraser.size"
         static let finger = "draw.withFinger"
     }
 
@@ -79,13 +105,15 @@ final class NoteEditorModel: ObservableObject {
         noteID = note.id
         self.store = store
         title = note.title
+        paperStyle = note.paperStyle
         let drawing = store.loadDrawing(for: note.id)
         initialDrawing = drawing
         pageCount = max(note.pageCount, PageLayout.pagesNeeded(for: drawing.bounds))
 
         colorIndex = min(defaults.integer(forKey: Keys.color), PenColor.palette.count - 1)
-        widthIndex = defaults.object(forKey: Keys.width) as? Int ?? 1
-        eraserMode = EraserMode(rawValue: defaults.string(forKey: Keys.eraser) ?? "") ?? .stroke
+        widthIndex = min(defaults.object(forKey: Keys.width) as? Int ?? 1, PenWidth.all.count - 1)
+        eraserMode = EraserMode(rawValue: defaults.string(forKey: Keys.eraserMode) ?? "") ?? .pixel
+        eraserSizeIndex = min(defaults.object(forKey: Keys.eraserSize) as? Int ?? 1, EraserSize.all.count - 1)
         #if targetEnvironment(simulator)
         let fingerDefault = true // the simulator has no Pencil
         #else
@@ -96,6 +124,7 @@ final class NoteEditorModel: ObservableObject {
 
     var penColor: PenColor { PenColor.palette[colorIndex] }
     var penWidth: PenWidth { PenWidth.all[widthIndex] }
+    var eraserSize: EraserSize { EraserSize.all[eraserSizeIndex] }
 
     func select(color index: Int) {
         colorIndex = index
@@ -105,6 +134,16 @@ final class NoteEditorModel: ObservableObject {
     func select(width index: Int) {
         widthIndex = index
         tool = .pen
+    }
+
+    func select(eraserSize index: Int) {
+        eraserSizeIndex = index
+        tool = .eraser
+    }
+
+    func select(eraserMode mode: EraserMode) {
+        eraserMode = mode
+        tool = .eraser
     }
 
     /// Apple Pencil double-tap: flip between pen and eraser.

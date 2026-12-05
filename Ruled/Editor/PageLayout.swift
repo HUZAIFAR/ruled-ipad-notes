@@ -53,6 +53,8 @@ enum PageLayout {
     static let lineSpacing: CGFloat = 32
     static let bottomPadding: CGFloat = 48
     static let marginLineX: CGFloat = 76
+    /// Grid squares: 24 units is about 6.8 mm on an A4 page.
+    static let gridSpacing: CGFloat = 24
 }
 
 /// Draws the paper. Shared by the on-screen background and the PDF/PNG
@@ -62,29 +64,57 @@ enum PaperRenderer {
     static let paperColor = UIColor.white
     static let ruleColor = UIColor(red: 0.776, green: 0.843, blue: 0.925, alpha: 1)
     static let marginColor = UIColor(red: 0.949, green: 0.690, blue: 0.690, alpha: 1)
+    static let gridColor = UIColor(red: 0.765, green: 0.835, blue: 0.925, alpha: 1)
     static let edgeColor = UIColor(white: 0, alpha: 0.10)
 
     /// Draws one page in page-local coordinates: (0, 0) is the page's top-left
     /// corner and one unit is one `PageLayout` point.
-    static func drawPaper(in ctx: CGContext, lineWidth: CGFloat = 1) {
+    static func drawPaper(in ctx: CGContext, style: PaperStyle, lineWidth: CGFloat = 1) {
         let size = PageLayout.pageSize
         ctx.setFillColor(paperColor.cgColor)
         ctx.fill(CGRect(origin: .zero, size: size))
 
-        ctx.setLineWidth(lineWidth)
-        ctx.setStrokeColor(ruleColor.cgColor)
-        var y = PageLayout.firstLineY
-        let lastY = size.height - PageLayout.bottomPadding
-        while y <= lastY {
-            ctx.move(to: CGPoint(x: 0, y: y))
-            ctx.addLine(to: CGPoint(x: size.width, y: y))
-            y += PageLayout.lineSpacing
-        }
-        ctx.strokePath()
+        switch style {
+        case .blank:
+            break
 
-        ctx.setStrokeColor(marginColor.cgColor)
-        ctx.move(to: CGPoint(x: PageLayout.marginLineX, y: 0))
-        ctx.addLine(to: CGPoint(x: PageLayout.marginLineX, y: size.height))
-        ctx.strokePath()
+        case .lined:
+            ctx.setLineWidth(lineWidth)
+            ctx.setStrokeColor(ruleColor.cgColor)
+            var y = PageLayout.firstLineY
+            let lastY = size.height - PageLayout.bottomPadding
+            while y <= lastY {
+                ctx.move(to: CGPoint(x: 0, y: y))
+                ctx.addLine(to: CGPoint(x: size.width, y: y))
+                y += PageLayout.lineSpacing
+            }
+            ctx.strokePath()
+
+            ctx.setStrokeColor(marginColor.cgColor)
+            ctx.move(to: CGPoint(x: PageLayout.marginLineX, y: 0))
+            ctx.addLine(to: CGPoint(x: PageLayout.marginLineX, y: size.height))
+            ctx.strokePath()
+
+        case .grid:
+            let step = PageLayout.gridSpacing
+            // Centre the grid so the leftover space is split evenly at the edges.
+            let startX = (size.width - (size.width / step).rounded(.down) * step) / 2
+            let startY = (size.height - (size.height / step).rounded(.down) * step) / 2
+            ctx.setLineWidth(lineWidth * 0.8)
+            ctx.setStrokeColor(gridColor.cgColor)
+            var x = startX == 0 ? step : startX
+            while x < size.width {
+                ctx.move(to: CGPoint(x: x, y: 0))
+                ctx.addLine(to: CGPoint(x: x, y: size.height))
+                x += step
+            }
+            var y = startY == 0 ? step : startY
+            while y < size.height {
+                ctx.move(to: CGPoint(x: 0, y: y))
+                ctx.addLine(to: CGPoint(x: size.width, y: y))
+                y += step
+            }
+            ctx.strokePath()
+        }
     }
 }

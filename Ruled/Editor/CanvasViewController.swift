@@ -113,7 +113,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     }
 
     private func refreshPaper() {
-        paperView.update(viewport: canvasView.bounds, zoomScale: canvasView.zoomScale, pageCount: model.pageCount)
+        paperView.update(viewport: canvasView.bounds, zoomScale: canvasView.zoomScale,
+                         pageCount: model.pageCount, style: model.paperStyle)
         canvasView.sendSubviewToBack(paperView)
         selection.layout()
 
@@ -125,26 +126,40 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     // MARK: Tools
 
     private func bindModel() {
-        Publishers.CombineLatest4(model.$tool, model.$colorIndex, model.$widthIndex, model.$eraserMode)
-            .combineLatest(model.$fingerDrawing)
-            .sink { [weak self] values, finger in
-                let (tool, color, width, eraser) = values
-                self?.applyTool(tool, color: PenColor.palette[color], width: PenWidth.all[width], eraser: eraser, finger: finger)
-            }
+        // @Published fires before the value changes, so apply on the next pass
+        // of the main queue and read the settled values from the model.
+        let changes: [AnyPublisher<Void, Never>] = [
+            model.$tool.map { _ in () }.eraseToAnyPublisher(),
+            model.$colorIndex.map { _ in () }.eraseToAnyPublisher(),
+            model.$widthIndex.map { _ in () }.eraseToAnyPublisher(),
+            model.$eraserMode.map { _ in () }.eraseToAnyPublisher(),
+            model.$eraserSizeIndex.map { _ in () }.eraseToAnyPublisher(),
+            model.$fingerDrawing.map { _ in () }.eraseToAnyPublisher(),
+        ]
+        Publishers.MergeMany(changes)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.applyTool() }
             .store(in: &cancellables)
     }
 
-    private func applyTool(_ tool: EditorTool, color: PenColor, width: PenWidth, eraser: EraserMode, finger: Bool) {
-        canvasView.drawingPolicy = finger ? .anyInput : .pencilOnly
+    private func applyTool() {
+        let tool = model.tool
+        canvasView.drawingPolicy = model.fingerDrawing ? .anyInput : .pencilOnly
         switch tool {
         case .pen:
-            canvasView.tool = PKInkingTool(.pen, color: color.uiColor, width: width.points)
+            canvasView.tool = PKInkingTool(.pen, color: model.penColor.uiColor, width: model.penWidth.points)
         case .eraser:
-            canvasView.tool = eraser == .stroke ? PKEraserTool(.vector) : PKEraserTool(.bitmap, width: 18)
+            let type: PKEraserTool.EraserType = model.eraserMode == .pixel ? .bitmap : .vector
+            canvasView.tool = PKEraserTool(type, width: Self.clamp(model.eraserSize.points, to: type.validWidthRange))
         case .box:
             break
         }
-        setBoxMode(tool == .box, finger: finger)
+        setBoxMode(tool == .box, finger: model.fingerDrawing)
+    }
+
+    private static func clamp(_ value: CGFloat, to range: ClosedRange<CGFloat>) -> CGFloat {
+        guard range.upperBound > range.lowerBound else { return value }
+        return min(max(value, range.lowerBound), range.upperBound)
     }
 
     /// In box mode PencilKit stops drawing and the box gesture takes the Pencil
@@ -227,6 +242,12 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         selection.clear()
         noteUndoManager.redo()
         updateUndoState()
+    }
+
+    /// Redraws the paper and re-saves so the library thumbnail picks up the new style.
+    func paperStyleDidChange() {
+        refreshPaper()
+        scheduleSave()
     }
 
     func addPage() {
@@ -318,7 +339,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         flushSave()
         let drawing = canvasView.drawing
         let title = model.title
-        let pageCount = model.pageCount
+        let style = model.paperStyle
         model.exportProgress = 0
         let model = self.model
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -328,8 +349,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             let urls: [URL]
             do {
                 switch format {
-                case .pdf: urls = [try NoteExporter.makePDF(drawing: drawing, title: title, pageCount: pageCount, progress: progress)]
-                case .png: urls = try NoteExporter.makePNGs(drawing: drawing, title: title, pageCount: pageCount, progress: progress)
+                case .pdf: urls = [try NoteExporter.makePDF(drawing: drawing, title: title, style: style, progress: progress)]
+                case .png: urls = try NoteExporter.makePNGs(drawing: drawing, title: title, style: style, progress: progress)
                 }
             } catch {
                 DispatchQueue.main.async {

@@ -5,7 +5,6 @@ struct EditorToolbar: View {
     let onClose: () -> Void
     let onRename: () -> Void
     let onDeletePage: () -> Void
-    @State private var showEraserOptions = false
 
     var body: some View {
         // One row when it fits (landscape), two rows on a portrait iPad mini.
@@ -66,11 +65,23 @@ struct EditorToolbar: View {
     private var tools: some View {
         HStack(spacing: 6) {
             toolButton(.pen, icon: "pencil.tip", label: "Pen")
-            eraserButton
+            toolButton(.eraser, icon: "eraser", label: "Eraser")
             toolButton(.box, icon: "rectangle.dashed", label: "Box select")
 
             divider
 
+            // Each tool shows its own options. All three share one footprint, so
+            // the toolbar keeps its width (and its row layout) when the tool changes.
+            ZStack(alignment: .leading) {
+                penOptions.shown(model.tool == .pen)
+                eraserOptions.shown(model.tool == .eraser)
+                boxOptions.shown(model.tool == .box)
+            }
+        }
+    }
+
+    private var penOptions: some View {
+        HStack(spacing: 6) {
             ForEach(Array(PenColor.palette.enumerated()), id: \.element.id) { index, pen in
                 Button { model.select(color: index) } label: {
                     ZStack {
@@ -85,7 +96,6 @@ struct EditorToolbar: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .opacity(model.tool == .pen || model.colorIndex == index ? 1 : 0.55)
                 .accessibilityLabel(pen.name)
             }
 
@@ -97,16 +107,60 @@ struct EditorToolbar: View {
                         .fill(model.penColor.color)
                         .frame(width: width.dot, height: width.dot)
                         .frame(width: 32, height: 32)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8)
-                                .fill(model.widthIndex == width.id ? Color.accentColor.opacity(0.14) : .clear)
-                        )
+                        .background(selection(model.widthIndex == width.id))
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(width.name)
+                .accessibilityLabel("\(width.name) pen")
             }
         }
+    }
+
+    private var eraserOptions: some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 2) {
+                ForEach(EraserMode.allCases) { mode in
+                    let selected = model.eraserMode == mode
+                    Button { model.select(eraserMode: mode) } label: {
+                        Text(mode.label)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(selected ? Color.white : Color.primary)
+                            .padding(.horizontal, 14)
+                            .frame(height: 30)
+                            .background(Capsule().fill(selected ? Color.accentColor : Color.clear))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Erase by \(mode.label.lowercased())")
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .padding(3)
+            .background(Capsule().fill(Color.black.opacity(0.06)))
+
+            divider
+
+            ForEach(EraserSize.all) { size in
+                Button { model.select(eraserSize: size.id) } label: {
+                    Circle()
+                        .strokeBorder(Color.primary.opacity(0.75), lineWidth: 1.5)
+                        .frame(width: size.dot, height: size.dot)
+                        .frame(width: 32, height: 32)
+                        .background(selection(model.eraserSizeIndex == size.id))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(size.name) eraser")
+            }
+        }
+    }
+
+    private var boxOptions: some View {
+        Text("Draw a box around writing, then drag it to move")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
     }
 
     private var actions: some View {
@@ -117,6 +171,15 @@ struct EditorToolbar: View {
                        disabled: model.pageCount >= PageLayout.maxPages) { model.canvas?.addPage() }
 
             Menu {
+                Picker(selection: $model.paperStyle) {
+                    ForEach(PaperStyle.allCases) { style in
+                        Label(style.label, systemImage: style.symbol).tag(style)
+                    }
+                } label: {
+                    Label("Page Style", systemImage: "doc.text")
+                }
+                .pickerStyle(.menu)
+
                 Toggle(isOn: $model.fingerDrawing) {
                     Label("Draw with Finger", systemImage: "hand.draw")
                 }
@@ -162,50 +225,27 @@ struct EditorToolbar: View {
             .padding(.horizontal, 6)
     }
 
-    private var eraserButton: some View {
-        Button {
-            if model.tool == .eraser { showEraserOptions = true } else { model.tool = .eraser }
-        } label: {
-            toolLabel(icon: "eraser", selected: model.tool == .eraser)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Eraser")
-        .popover(isPresented: $showEraserOptions, arrowEdge: .bottom) {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Eraser").font(.headline)
-                Picker("Eraser", selection: $model.eraserMode) {
-                    ForEach(EraserMode.allCases) { Text($0.label).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                Text("Tip: double-tap your Apple Pencil to switch between pen and eraser.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(18)
-            .frame(width: 300)
-            .presentationCompactAdaptation(.popover)
-        }
+    private func selection(_ selected: Bool) -> some View {
+        RoundedRectangle(cornerRadius: 8)
+            .fill(selected ? Color.accentColor.opacity(0.14) : .clear)
     }
 
     private func toolButton(_ tool: EditorTool, icon: String, label: String) -> some View {
-        Button { model.tool = tool } label: {
-            toolLabel(icon: icon, selected: model.tool == tool)
+        let selected = model.tool == tool
+        return Button { model.tool = tool } label: {
+            Image(systemName: icon)
+                .font(.system(size: 19, weight: selected ? .semibold : .regular))
+                .foregroundStyle(selected ? Color.white : Color.primary)
+                .frame(width: 40, height: 36)
+                .background(
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(selected ? Color.accentColor : Color.clear)
+                )
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
-    }
-
-    private func toolLabel(icon: String, selected: Bool) -> some View {
-        Image(systemName: icon)
-            .font(.system(size: 19, weight: selected ? .semibold : .regular))
-            .foregroundStyle(selected ? Color.white : Color.primary)
-            .frame(width: 40, height: 36)
-            .background(
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(selected ? Color.accentColor : Color.clear)
-            )
-            .contentShape(Rectangle())
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func iconButton(_ icon: String, label: String, disabled: Bool, action: @escaping () -> Void) -> some View {
@@ -216,5 +256,14 @@ struct EditorToolbar: View {
         }
         .disabled(disabled)
         .accessibilityLabel(label)
+    }
+}
+
+private extension View {
+    /// Keeps a view's size in the layout but hides it and its controls.
+    func shown(_ visible: Bool) -> some View {
+        opacity(visible ? 1 : 0)
+            .allowsHitTesting(visible)
+            .accessibilityHidden(!visible)
     }
 }

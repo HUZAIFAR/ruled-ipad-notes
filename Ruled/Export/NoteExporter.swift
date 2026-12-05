@@ -1,7 +1,7 @@
 import PencilKit
 import UIKit
 
-/// Turns a note into a multi-page PDF or one PNG per page.
+/// Turns notes into PDFs or PNGs, and whole folders into a folder of PDFs (or a ZIP).
 /// Pages are rendered one at a time so even a 500-page note stays light on memory.
 enum NoteExporter {
     /// A4 width in PDF points; the page height follows the note's A4 proportions.
@@ -9,9 +9,14 @@ enum NoteExporter {
     static let inkScale: CGFloat = 3 // ~270 dpi ink in the PDF
     static let pngScale: CGFloat = 2 // 1488 × 2104 px per page
 
+    struct ExportError: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
     /// Every page up to the last one with ink (blank pages in between are kept;
     /// the spare blank page at the end is dropped). Always at least one page.
-    static func exportPageCount(for drawing: PKDrawing, pageCount: Int) -> Int {
+    static func exportPageCount(for drawing: PKDrawing) -> Int {
         var lastInk = -1
         for stroke in drawing.strokes {
             lastInk = max(lastInk, PageLayout.pageIndex(atY: stroke.renderBounds.maxY))
@@ -19,13 +24,50 @@ enum NoteExporter {
         return min(PageLayout.maxPages, max(1, lastInk + 1))
     }
 
-    static func makePDF(drawing: PKDrawing, title: String, pageCount: Int,
+    // MARK: Single note
+
+    /// Writes the note as a PDF into a fresh export folder and returns its URL.
+    static func makePDF(drawing: PKDrawing, title: String, style: PaperStyle,
                         progress: (Double) -> Void) throws -> URL {
-        let count = exportPageCount(for: drawing, pageCount: pageCount)
+        let url = try freshExportFolder().appendingPathComponent(fileName(title) + ".pdf")
+        try writePDF(drawing: drawing, title: title, style: style, to: url, progress: progress)
+        return url
+    }
+
+    /// Writes one PNG per page into a fresh export folder.
+    static func makePNGs(drawing: PKDrawing, title: String, style: PaperStyle,
+                         progress: (Double) -> Void) throws -> [URL] {
+        let count = exportPageCount(for: drawing)
+        let inked = inkedPages(drawing)
+        let folder = try freshExportFolder()
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = pngScale
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: PageLayout.pageSize, format: format)
+        let base = fileName(title)
+        var urls: [URL] = []
+        for index in 0..<count {
+            try autoreleasepool {
+                let data = renderer.pngData { ctx in
+                    drawPage(index, of: drawing, style: style, inked: inked, in: ctx.cgContext, inkScale: pngScale)
+                }
+                let name = count == 1 ? base : "\(base) - Page \(index + 1)"
+                let url = folder.appendingPathComponent(name + ".png")
+                try data.write(to: url, options: .atomic)
+                urls.append(url)
+            }
+            progress(Double(index + 1) / Double(count))
+        }
+        return urls
+    }
+
+    /// Renders a note to a PDF file at `url`.
+    static func writePDF(drawing: PKDrawing, title: String, style: PaperStyle, to url: URL,
+                         progress: (Double) -> Void = { _ in }) throws {
+        let count = exportPageCount(for: drawing)
         let inked = inkedPages(drawing)
         let scale = pdfPageWidth / PageLayout.pageSize.width
         let pdfSize = CGSize(width: pdfPageWidth, height: PageLayout.pageSize.height * scale)
-        let url = try exportFolder().appendingPathComponent(fileName(title) + ".pdf")
 
         let format = UIGraphicsPDFRendererFormat()
         format.documentInfo = [
@@ -40,45 +82,85 @@ enum NoteExporter {
                     let cg = ctx.cgContext
                     cg.saveGState()
                     cg.scaleBy(x: scale, y: scale)
-                    drawPage(index, of: drawing, inked: inked, in: cg, inkScale: inkScale)
+                    drawPage(index, of: drawing, style: style, inked: inked, in: cg, inkScale: inkScale)
                     cg.restoreGState()
                 }
                 progress(Double(index + 1) / Double(count))
             }
         }
-        return url
     }
 
-    static func makePNGs(drawing: PKDrawing, title: String, pageCount: Int,
-                         progress: (Double) -> Void) throws -> [URL] {
-        let count = exportPageCount(for: drawing, pageCount: pageCount)
-        let inked = inkedPages(drawing)
-        let folder = try exportFolder()
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = pngScale
-        format.opaque = true
-        let renderer = UIGraphicsImageRenderer(size: PageLayout.pageSize, format: format)
-        let base = fileName(title)
-        var urls: [URL] = []
-        for index in 0..<count {
-            try autoreleasepool {
-                let data = renderer.pngData { ctx in
-                    drawPage(index, of: drawing, inked: inked, in: ctx.cgContext, inkScale: pngScale)
-                }
-                let name = count == 1 ? base : "\(base) - Page \(index + 1)"
-                let url = folder.appendingPathComponent(name + ".png")
-                try data.write(to: url, options: .atomic)
-                urls.append(url)
+    // MARK: Whole folders
+
+    /// Rebuilds a library folder on disk as real folders with one PDF per note,
+    /// subfolders included. `folderID == nil` exports the whole library.
+    /// Returns the top folder's URL.
+    static func exportFolder(_ folderID: UUID?, named name: String, index: LibraryIndex,
+                             loadDrawing: (UUID) -> PKDrawing,
+                             progress: (_ fraction: Double, _ noteTitle: String) -> Void) throws -> URL {
+        let root = try freshExportFolder().appendingPathComponent(fileName(name), isDirectory: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+        // Plan every file first, so progress can count notes.
+        var jobs: [(note: NoteMeta, url: URL)] = []
+        func plan(_ parent: UUID?, into dir: URL) throws {
+            var used = Set<String>()
+            let notes = index.notes.filter { $0.folderID == parent }
+                .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+            for note in notes {
+                let file = uniqueName(fileName(note.title), ext: "pdf", used: &used)
+                jobs.append((note, dir.appendingPathComponent(file)))
             }
-            progress(Double(index + 1) / Double(count))
+            let folders = index.folders.filter { $0.parentID == parent }
+                .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            for folder in folders {
+                let sub = dir.appendingPathComponent(uniqueName(fileName(folder.name), ext: nil, used: &used),
+                                                     isDirectory: true)
+                try fm.createDirectory(at: sub, withIntermediateDirectories: true)
+                try plan(folder.id, into: sub)
+            }
         }
-        return urls
+        try plan(folderID, into: root)
+
+        for (i, job) in jobs.enumerated() {
+            try autoreleasepool {
+                let drawing = loadDrawing(job.note.id)
+                try writePDF(drawing: drawing, title: job.note.title, style: job.note.paperStyle, to: job.url) { pageFraction in
+                    progress((Double(i) + pageFraction) / Double(jobs.count), job.note.title)
+                }
+            }
+        }
+        progress(1, "")
+        return root
     }
+
+    /// Packs a folder into "<name>.zip" next to it, using the system's own zip support.
+    static func zip(_ folder: URL) throws -> URL {
+        let destination = folder.deletingLastPathComponent().appendingPathComponent(folder.lastPathComponent + ".zip")
+        var coordinatorError: NSError?
+        var copyError: Error?
+        NSFileCoordinator().coordinate(readingItemAt: folder, options: [.forUploading], error: &coordinatorError) { zipped in
+            do {
+                try? FileManager.default.removeItem(at: destination)
+                try FileManager.default.copyItem(at: zipped, to: destination)
+            } catch {
+                copyError = error
+            }
+        }
+        if let error = coordinatorError ?? copyError { throw error }
+        guard FileManager.default.fileExists(atPath: destination.path) else {
+            throw ExportError(message: "The ZIP file couldn't be created.")
+        }
+        return destination
+    }
+
+    // MARK: Drawing
 
     /// Paper first, then the page's ink, in page-local coordinates.
-    private static func drawPage(_ index: Int, of drawing: PKDrawing, inked: Set<Int>,
+    private static func drawPage(_ index: Int, of drawing: PKDrawing, style: PaperStyle, inked: Set<Int>,
                                  in ctx: CGContext, inkScale: CGFloat) {
-        PaperRenderer.drawPaper(in: ctx)
+        PaperRenderer.drawPaper(in: ctx, style: style)
         guard inked.contains(index) else { return }
         var ink: UIImage?
         UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
@@ -100,8 +182,10 @@ enum NoteExporter {
         return pages
     }
 
-    /// A fresh temp folder per export; older exports are cleared out.
-    private static func exportFolder() throws -> URL {
+    // MARK: Files
+
+    /// A fresh temp folder per export; earlier exports are cleared out.
+    private static func freshExportFolder() throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("Exports", isDirectory: true)
         try? FileManager.default.removeItem(at: root)
         let folder = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -109,10 +193,25 @@ enum NoteExporter {
         return folder
     }
 
-    private static func fileName(_ title: String) -> String {
+    /// "Untitled", "Untitled 2", … unique within one folder, ignoring case
+    /// (Macs and most drives treat "Notes" and "notes" as the same name).
+    private static func uniqueName(_ base: String, ext: String?, used: inout Set<String>) -> String {
+        func full(_ stem: String) -> String { ext.map { "\(stem).\($0)" } ?? stem }
+        var candidate = full(base)
+        var n = 2
+        while used.contains(candidate.lowercased()) {
+            candidate = full("\(base) \(n)")
+            n += 1
+        }
+        used.insert(candidate.lowercased())
+        return candidate
+    }
+
+    static func fileName(_ title: String) -> String {
         let illegal = CharacterSet(charactersIn: "/\\:?%*|\"<>")
         let cleaned = title.components(separatedBy: illegal).joined(separator: "-")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? "Note" : cleaned
+        let trimmed = cleaned.hasPrefix(".") ? "_" + cleaned.dropFirst() : cleaned
+        return trimmed.isEmpty ? "Untitled" : String(trimmed.prefix(120))
     }
 }

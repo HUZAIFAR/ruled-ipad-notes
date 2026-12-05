@@ -7,6 +7,7 @@ struct OpenNote: Identifiable, Equatable {
 /// Root of the app: a folder browser with notes opened full screen.
 struct LibraryRootView: View {
     @EnvironmentObject private var store: LibraryStore
+    @StateObject private var exporter = LibraryExporter()
     @State private var path: [UUID] = []
     @State private var openNote: OpenNote?
 
@@ -16,6 +17,23 @@ struct LibraryRootView: View {
                 .navigationDestination(for: UUID.self) { id in
                     FolderView(folderID: id, openNote: $openNote)
                 }
+        }
+        .environmentObject(exporter)
+        .overlay {
+            if let job = exporter.job {
+                ZStack {
+                    Color.black.opacity(0.15).ignoresSafeArea()
+                    ExportProgressCard(job: job)
+                }
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: exporter.job == nil)
+        .alert("Couldn't export", isPresented: Binding(get: { exporter.errorMessage != nil },
+                                                      set: { if !$0 { exporter.errorMessage = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(exporter.errorMessage ?? "")
         }
         .fullScreenCover(item: $openNote) { request in
             if let note = store.note(request.id) {
@@ -48,7 +66,12 @@ struct FolderView: View {
     let folderID: UUID?
     @Binding var openNote: OpenNote?
     @EnvironmentObject private var store: LibraryStore
+    @EnvironmentObject private var exporter: LibraryExporter
     @AppStorage("library.sort") private var sort: LibrarySort = .modified
+
+    @State private var showNewNote = false
+    /// Set by the New Note popup; the note opens once the popup has closed.
+    @State private var noteToOpen: UUID?
 
     @State private var newFolderPrompt = false
     @State private var newFolderName = ""
@@ -109,6 +132,14 @@ struct FolderView: View {
                 }
                 .accessibilityLabel("Sort")
 
+                Menu {
+                    shareFolderButtons(folderID)
+                } label: {
+                    Image(systemName: "square.and.arrow.up")
+                }
+                .disabled(!hasNotes(in: folderID))
+                .accessibilityLabel(folderID == nil ? "Share all notes" : "Share this folder")
+
                 Button {
                     newFolderName = ""
                     newFolderPrompt = true
@@ -156,11 +187,37 @@ struct FolderView: View {
         .sheet(item: $moveTarget) { item in
             MoveSheet(item: item)
         }
+        .sheet(isPresented: $showNewNote, onDismiss: {
+            if let id = noteToOpen {
+                noteToOpen = nil
+                openNote = OpenNote(id: id)
+            }
+        }) {
+            NewNoteSheet { style, title in
+                noteToOpen = store.createNote(title: title, in: folderID, style: style).id
+            }
+        }
     }
 
     private func createNote() {
-        let note = store.createNote(in: folderID)
-        openNote = OpenNote(id: note.id)
+        showNewNote = true
+    }
+
+    private func hasNotes(in folderID: UUID?) -> Bool {
+        guard let folderID else { return !store.index.notes.isEmpty }
+        return store.noteCount(inTreeOf: folderID) > 0
+    }
+
+    @ViewBuilder
+    private func shareFolderButtons(_ id: UUID?) -> some View {
+        Section(id == nil ? "Share all notes as PDFs" : "Share folder as PDFs") {
+            Button { exporter.shareFolder(id, format: .folder, store: store) } label: {
+                Label("Folder", systemImage: "folder")
+            }
+            Button { exporter.shareFolder(id, format: .zip, store: store) } label: {
+                Label("ZIP File", systemImage: "doc.zipper")
+            }
+        }
     }
 
     @ViewBuilder
@@ -172,8 +229,17 @@ struct FolderView: View {
 
         Button { moveTarget = item } label: { Label("Move…", systemImage: "folder") }
 
-        if case .note(let n) = item {
+        switch item {
+        case .note(let n):
             Button { store.duplicateNote(n.id) } label: { Label("Duplicate", systemImage: "plus.square.on.square") }
+            Button { exporter.shareNote(n, store: store) } label: { Label("Share PDF", systemImage: "square.and.arrow.up") }
+        case .folder(let f):
+            Menu {
+                shareFolderButtons(f.id)
+            } label: {
+                Label("Share", systemImage: "square.and.arrow.up")
+            }
+            .disabled(!hasNotes(in: f.id))
         }
 
         Divider()
