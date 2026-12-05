@@ -43,7 +43,15 @@ This copies `mac/ruled_live.py` (it uses only the Python that comes with macOS) 
 
 **In Claude:** in that session, ask "check my work". The skill finds the note by the session's own id in `~/RuledLive/sessions.json`; the note is in `~/RuledLive/sessions/<session title> [<id>]/`: `current-page.png`, `page-001.png`…, and `note.json` (which page is on screen, and when it last arrived).
 
-The iPad and the Mac need to be on the same Wi‑Fi. The first connection asks for **Local Network** access on the iPad. Only iPads you allow on the Mac can send, and each needs the token the Mac gave it.
+The iPad and the Mac need to be on the same Wi‑Fi. The first connection asks for **Local Network** access on the iPad.
+
+**Security.** An iPad can only connect with your Mac's **security code**: 6 digits that change every day and after each use. When you tap **Connect** on the iPad, the Mac shows the code; type it on the iPad once and it keeps a key of its own from then on. Five wrong codes lock connecting until the next code. Everything travels encrypted (TLS), and the iPad pins the Mac's certificate, so nothing else on the network can pose as your Mac. Keys, the code and the certificate live in `~/Library/Application Support/RuledLive/state`, outside `~/RuledLive`, the folder Claude reads.
+
+```bash
+/usr/bin/python3 ~/Library/Application\ Support/RuledLive/ruled_live.py --code
+```
+
+shows today's code. `--new-code` makes a new one now (and unlocks connecting after wrong codes), and `--forget-devices` disconnects every iPad.
 
 ## Project layout
 

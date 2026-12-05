@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Network
 import Security
@@ -8,12 +9,15 @@ enum LiveError: LocalizedError {
     case closed
     case badReply
     case refused(String)
+    /// The Mac's certificate isn't the one this iPad pinned.
+    case notThatMac
 
     var errorDescription: String? {
         switch self {
         case .timedOut: return "The Mac took too long to answer."
         case .closed: return "The connection to the Mac closed."
         case .badReply: return "The Mac sent something Ruled doesn't understand."
+        case .notThatMac: return "That isn't the Mac this iPad connected to."
         case .refused(let message): return message
         }
     }
@@ -26,21 +30,55 @@ struct LiveReply {
     func string(_ key: String) -> String? { fields[key] as? String }
 }
 
-/// One TCP connection to Ruled Live on a Mac. Every message, both ways, is
+/// One TLS connection to Ruled Live on a Mac. Every message, both ways, is
 /// [u32 header length][u32 payload length][JSON header][payload], big-endian.
+///
+/// The Mac's certificate is pinned: `pin` is the SHA-256 of the certificate this
+/// iPad saw when it connected to the Mac, and any other certificate is refused,
+/// so nothing else on the network can pose as the Mac and collect the key.
+/// With no pin yet (first contact), the certificate is accepted and recorded.
 final class LiveConnection: @unchecked Sendable {
     private let connection: NWConnection
     private let queue = DispatchQueue(label: "app.ruled.live.connection")
     private let lock = NSLock()
     private var timedOut = false
+    private let seen: Seen
 
-    init(to endpoint: NWEndpoint) {
+    /// The certificate the Mac presented (SHA-256, hex), once the connection is open.
+    var certificate: String? { seen.value }
+
+    init(to endpoint: NWEndpoint, pin: String?) {
+        let tls = NWProtocolTLS.Options()
+        let security = tls.securityProtocolOptions
+        sec_protocol_options_set_min_tls_protocol_version(security, .TLSv12)
+        let seen = Seen()
+        self.seen = seen
+        sec_protocol_options_set_verify_block(security, { _, trust, complete in
+            let serverTrust = sec_trust_copy_ref(trust).takeRetainedValue()
+            guard let chain = SecTrustCopyCertificateChain(serverTrust) as? [SecCertificate],
+                  let leaf = chain.first else {
+                complete(false)
+                return
+            }
+            let fingerprint = SHA256.hash(data: SecCertificateCopyData(leaf) as Data)
+                .map { String(format: "%02x", $0) }.joined()
+            seen.value = fingerprint
+            if let pin, pin != fingerprint {
+                seen.rejected = true
+                seen.onReject?()  // stop now rather than let the connection keep retrying
+                complete(false)
+            } else {
+                complete(true)
+            }
+        }, DispatchQueue(label: "app.ruled.live.tls"))
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         tcp.connectionTimeout = 6
-        let parameters = NWParameters(tls: nil, tcp: tcp)
+        let parameters = NWParameters(tls: tls, tcp: tcp)
         parameters.includePeerToPeer = false
-        connection = NWConnection(to: endpoint, using: parameters)
+        let connection = NWConnection(to: endpoint, using: parameters)
+        self.connection = connection
+        seen.onReject = { [weak connection] in connection?.cancel() }
     }
 
     deinit { connection.cancel() }
@@ -49,6 +87,14 @@ final class LiveConnection: @unchecked Sendable {
 
     /// Connects, failing quickly when the Mac can't be reached.
     func open(timeout: TimeInterval) async throws {
+        do {
+            try await connect(timeout: timeout)
+        } catch {
+            throw seen.rejected ? LiveError.notThatMac : error
+        }
+    }
+
+    private func connect(timeout: TimeInterval) async throws {
         try await withTimeout(timeout) {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 let once = Once(continuation)
@@ -140,6 +186,24 @@ final class LiveConnection: @unchecked Sendable {
                 }
             }
         }
+    }
+}
+
+/// What the TLS handshake saw: the certificate's fingerprint, and whether it was refused.
+private final class Seen: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: String?
+    private var refused = false
+    var onReject: (() -> Void)?
+
+    var value: String? {
+        get { lock.lock(); defer { lock.unlock() }; return stored }
+        set { lock.lock(); stored = newValue; lock.unlock() }
+    }
+
+    var rejected: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return refused }
+        set { lock.lock(); refused = newValue; lock.unlock() }
     }
 }
 

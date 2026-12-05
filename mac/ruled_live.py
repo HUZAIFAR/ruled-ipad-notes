@@ -5,7 +5,10 @@ Lets the Ruled app on your iPad send the note you are writing to this Mac, so
 Claude Code can read it while you work. It needs only the Python that comes
 with macOS:
 
-    /usr/bin/python3 ruled_live.py
+    /usr/bin/python3 ruled_live.py                  run it (install.sh starts it at login)
+    /usr/bin/python3 ruled_live.py --code           show today's security code
+    /usr/bin/python3 ruled_live.py --new-code       make a new code now
+    /usr/bin/python3 ruled_live.py --forget-devices disconnect every iPad
 
 In Ruled you share each note with one of your Claude Code sessions on this
 Mac, or keep it offline. The note shared with a session is in
@@ -17,22 +20,32 @@ Mac, or keep it offline. The note shared with a session is in
 
 ~/RuledLive/sessions.json maps each Claude session's id to its folder, and
 every shared note keeps a folder in ~/RuledLive/notes/.
-The first time an iPad connects, this Mac asks you to allow it.
+
+Security: an iPad can only connect with this Mac's security code, which
+changes every day and after each use; this Mac shows it when an iPad asks.
+The iPad then keeps a key of its own. Everything travels over TLS, and the
+iPad pins this Mac's certificate. Keys, the code and the certificate live in
+~/Library/Application Support/RuledLive/state, outside the folder Claude reads.
 """
 
 import argparse
+import collections
 import ctypes
 import datetime
 import fcntl
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
 import secrets
+import shutil
 import signal
 import socket
 import socketserver
+import ssl
+import stat
 import struct
 import subprocess
 import sys
@@ -43,25 +56,36 @@ import unicodedata
 import uuid
 
 SERVICE_TYPE = "_ruledlive._tcp"
-PROTOCOL = 1
+TEST_SERVICE_TYPE = "_ruledlive-dev._tcp"  # only the simulator build looks for this one
+PROTOCOL = 2  # 2: TLS and security codes
 DEFAULT_DIR = "~/RuledLive"
+DEFAULT_STATE = "~/Library/Application Support/RuledLive/state"
 
 MAX_HEADER = 64 * 1024
+MAX_HEADER_BEFORE_KEY = 4 * 1024
 MAX_PAYLOAD = 25 * 1024 * 1024
 MAX_PAGES = 500
 MAX_CONNECTIONS = 16
-IDLE_TIMEOUT = 60
+MAX_WAITING = 6                 # connections that haven't shown a key yet
+HANDSHAKE_SECONDS = 10
+MESSAGE_SECONDS_BEFORE_KEY = 10  # a whole message, from its first byte
+MESSAGE_SECONDS = 60
+IDLE_SECONDS = 60
 DIALOG_SECONDS = 120
-DENY_COOLDOWN = 30
+DIALOG_GAP = 20                 # at most one code dialog this often
+CODE_TRIES = 5                  # wrong codes before connecting locks until the next code
+LOG_LIMIT = 5 * 1024 * 1024
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 PAPER_STYLES = ("lined", "blank", "grid")
 IPAD_STATES = ("writing", "away", "closed", "stopped")
 HEX = re.compile(r"^[0-9a-f]{1,64}$")
 TOKEN = re.compile(r"^[0-9a-f]{64}$")
+CODE = re.compile(r"^[0-9]{6}$")
 TIMESTAMP = re.compile(r"^[0-9TZ:.+\- ]{10,40}$")
 PAGE_FILE = re.compile(r"^page-(\d{3})\.png$")
 SAFE_PUNCTUATION = set(" -_'’.,()&+#!?")
+UPDATE = "Update Ruled on the iPad and Ruled Live on the Mac."
 
 README = """# Ruled Live
 
@@ -96,14 +120,60 @@ offline (never sent).
 - `pagesStillArriving` lists pages that have not arrived yet.
 """
 
+# ---------------------------------------------------------------------------
+# Logging (stderr is the log file under launchd)
+
 _log_lock = threading.Lock()
+_log_lines = 0
 
 
 def log(message):
+    global _log_lines
     stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with _log_lock:
         sys.stderr.write("%s  %s\n" % (stamp, message))
         sys.stderr.flush()
+        _log_lines += 1
+        if _log_lines % 200 == 0:
+            trim_log()
+
+
+def trim_log():
+    """Starts the log afresh once it gets big, so nothing can fill the disk with it."""
+    try:
+        info = os.fstat(2)
+        if stat.S_ISREG(info.st_mode) and info.st_size > LOG_LIMIT:
+            os.ftruncate(2, 0)
+            os.lseek(2, 0, os.SEEK_SET)
+    except OSError:
+        pass
+
+
+class Quiet:
+    """Logs one kind of message at most once per `seconds`, counting the rest."""
+
+    def __init__(self, seconds):
+        self.seconds = seconds
+        self.lock = threading.Lock()
+        self.next_time = 0.0
+        self.skipped = 0
+
+    def log(self, message):
+        with self.lock:
+            now = time.monotonic()
+            if now < self.next_time:
+                self.skipped += 1
+                return
+            extra = " (and %d more like it)" % self.skipped if self.skipped else ""
+            self.skipped = 0
+            self.next_time = now + self.seconds
+        log(message + extra)
+
+
+_noise = Quiet(30)
+
+# ---------------------------------------------------------------------------
+# Small helpers
 
 
 def now_iso():
@@ -137,19 +207,42 @@ def clean_name(value, limit):
 
 
 def clean_title(value):
-    """The note's title as written, minus control characters."""
+    """A title as written, minus control characters."""
     if not isinstance(value, str):
         return "Untitled"
     text = "".join(ch for ch in value[:200] if unicodedata.category(ch)[0] != "C")
     return " ".join(text.split()) or "Untitled"
 
 
+def safe_folder_name(value):
+    """A folder name read back from our own state: one plain path component."""
+    if isinstance(value, str) and value and "/" not in value and not value.startswith("."):
+        return value
+    return None
+
+
 def display_address(address):
     return address[7:] if address.startswith("::ffff:") else address
 
 
+def on_local_network(peer, local):
+    """Whether `peer` is on this Mac's own network: private, link-local, or the same subnet."""
+    try:
+        peer_ip = ipaddress.ip_address(peer.split("%")[0])
+        local_ip = ipaddress.ip_address(local.split("%")[0])
+    except ValueError:
+        return False
+    if peer_ip.is_loopback or peer_ip.is_link_local or peer_ip.is_private:
+        return True
+    if peer_ip.version != local_ip.version:
+        return False
+    prefix = 24 if peer_ip.version == 4 else 64
+    return (ipaddress.ip_network("%s/%d" % (peer_ip, prefix), strict=False)
+            == ipaddress.ip_network("%s/%d" % (local_ip, prefix), strict=False))
+
+
 def write_atomic(path, data):
-    """Readers see the old file or the new one, never half of one."""
+    """Readers see the old file or the new one, never half of one. Files are private (0600)."""
     fd, temp = tempfile.mkstemp(prefix=".incoming-", dir=os.path.dirname(path))
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -166,13 +259,20 @@ def write_atomic(path, data):
 def computer_name():
     try:
         result = subprocess.run(["/usr/sbin/scutil", "--get", "ComputerName"],
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 universal_newlines=True, timeout=5)
         if result.stdout.strip():
             return result.stdout.strip()
     except (OSError, subprocess.SubprocessError):
         pass
     return socket.gethostname().split(".")[0]
+
+
+def same_place(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return a.lower() == b.lower()  # APFS ignores case
 
 
 # ---------------------------------------------------------------------------
@@ -206,7 +306,7 @@ def _session_details(path):
                 continue
             try:
                 entry = json.loads(raw)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(entry, dict):
                 continue
@@ -268,52 +368,22 @@ def recent_claude_sessions(limit=25, days=30):
 
 
 # ---------------------------------------------------------------------------
-# Where pages are kept
+# Where pages are kept (~/RuledLive, which Claude reads)
 
 
 class Library:
-    """The output folder (default ~/RuledLive)."""
-
-    def __init__(self, root):
+    def __init__(self, root, state_dir):
         self.root = root
         self.notes = os.path.join(root, "notes")
         self.sessions = os.path.join(root, "sessions")
-        self.private = os.path.join(root, ".ruled-live")
-        self.states = os.path.join(self.private, "state")
+        self.states = os.path.join(state_dir, "notes")
         self.lock = threading.RLock()
-        for path in (self.root, self.notes, self.sessions, self.private, self.states):
+        for path in (self.root, self.notes, self.sessions, self.states):
             os.makedirs(path, exist_ok=True)
         os.chmod(self.root, 0o700)
-        os.chmod(self.private, 0o700)
         write_atomic(os.path.join(self.root, "README.md"), README.encode("utf-8"))
 
-    # Note folders are named "<title> [<first 8 characters of the note id>]".
-
-    def _find(self, note_id):
-        suffix = " [%s]" % note_id[:8]
-        os.makedirs(self.notes, exist_ok=True)
-        for name in sorted(os.listdir(self.notes)):
-            if name.endswith(suffix) and os.path.isdir(os.path.join(self.notes, name)):
-                return name
-        return None
-
-    def _folder(self, note_id, title):
-        wanted = "%s [%s]" % (clean_name(title, 60) or "Untitled", note_id[:8])
-        current = self._find(note_id)
-        if current is None:
-            os.makedirs(os.path.join(self.notes, wanted), exist_ok=True)
-            return wanted
-        if current != wanted:
-            target = os.path.join(self.notes, wanted)
-            if current.lower() == wanted.lower() or not os.path.exists(target):
-                os.rename(os.path.join(self.notes, current), target)
-                for link in self._links():
-                    if self._link_target(link) == current:
-                        self._point(link, wanted)
-                return wanted
-        return current
-
-    # Which page images the Mac has, by fingerprint, so the iPad sends only changes.
+    # Per-note state (page fingerprints, folder, session) lives outside ~/RuledLive.
 
     def _state_path(self, note_id):
         return os.path.join(self.states, note_id + ".json")
@@ -322,48 +392,90 @@ class Library:
         try:
             with open(self._state_path(note_id), "rb") as handle:
                 data = json.load(handle)
-            pages = data.get("pages")
-            if isinstance(pages, dict):
-                return {"pages": {key: value for key, value in pages.items()
-                                  if key.isdigit() and isinstance(value, dict)},
-                        "sessionId": canonical_uuid(data.get("sessionId"))}
-        except (OSError, ValueError, AttributeError):
-            pass
-        return {"pages": {}, "sessionId": None}
+        except (OSError, ValueError, RecursionError):
+            data = None
+        if not isinstance(data, dict):
+            data = {}
+        pages = data.get("pages")
+        return {
+            "pages": {key: value for key, value in pages.items() if key.isdigit() and isinstance(value, dict)}
+            if isinstance(pages, dict) else {},
+            "sessionId": canonical_uuid(data.get("sessionId")),
+            "folder": safe_folder_name(data.get("folder")),
+        }
 
     def _save_state(self, note_id, state):
         os.makedirs(self.states, exist_ok=True)
         write_atomic(self._state_path(note_id), json.dumps(state).encode("utf-8"))
 
+    # Note folders are "<title> [<first 8 of the note id>]", recorded in the note's state.
+
+    def _note_folder(self, note_id, title, state):
+        base = clean_name(title, 60).lstrip(". ") or "Untitled"
+        wanted = "%s [%s]" % (base, note_id[:8])
+        current = state.get("folder")
+        if not (current and os.path.isdir(os.path.join(self.notes, current))):
+            current = self._find_note_folder(note_id)
+        if current is None:
+            if os.path.lexists(os.path.join(self.notes, wanted)):
+                wanted = "%s [%s]" % (base, note_id[:13])  # another note has the short name
+            os.makedirs(os.path.join(self.notes, wanted), exist_ok=True)
+            state["folder"] = wanted
+            return wanted
+        if current != wanted:
+            target = os.path.join(self.notes, wanted)
+            if current.lower() == wanted.lower() or not os.path.lexists(target):
+                os.rename(os.path.join(self.notes, current), target)
+                for link in self._links():
+                    if self._link_target(link) == current:
+                        self._point(link, wanted)
+                current = wanted
+        state["folder"] = current
+        return current
+
+    def _find_note_folder(self, note_id):
+        """A folder from before folders were recorded: named with the short id and holding this note."""
+        suffix = " [%s]" % note_id[:8]
+        for name in sorted(os.listdir(self.notes)):
+            if not name.endswith(suffix):
+                continue
+            try:
+                with open(os.path.join(self.notes, name, "note.json"), "rb") as handle:
+                    if json.load(handle).get("noteId") == note_id:
+                        return name
+            except (OSError, ValueError, RecursionError, AttributeError):
+                continue
+        return None
+
     def stored_pages(self, note_id, title):
         with self.lock:
-            folder = os.path.join(self.notes, self._folder(note_id, title))
-            pages = self._load_state(note_id)["pages"]
-            return {key: info.get("fingerprint", "") for key, info in pages.items()
+            state = self._load_state(note_id)
+            folder = os.path.join(self.notes, self._note_folder(note_id, title, state))
+            self._save_state(note_id, state)
+            return {key: info.get("fingerprint", "") for key, info in state["pages"].items()
                     if os.path.exists(os.path.join(folder, page_file(int(key))))}
 
     def save_page(self, note_id, title, index, fingerprint, png):
         with self.lock:
-            folder = os.path.join(self.notes, self._folder(note_id, title))
             state = self._load_state(note_id)
+            folder = os.path.join(self.notes, self._note_folder(note_id, title, state))
             # Forget the old fingerprint before replacing the image, so a crash in
             # between can never pair the old fingerprint with the new picture.
-            if state["pages"].pop(str(index), None) is not None:
-                self._save_state(note_id, state)
+            state["pages"].pop(str(index), None)
+            self._save_state(note_id, state)
             write_atomic(os.path.join(folder, page_file(index)), png)
             state["pages"][str(index)] = {"fingerprint": fingerprint, "receivedAt": now_iso()}
             self._save_state(note_id, state)
 
     def commit(self, note_id, note):
         """Writes note.json and current-page.png, and points the note's session
-        (and `live`) at it. Returns the session name used and the missing pages."""
+        (and `live`) at it. Returns the pages still missing."""
         with self.lock:
-            name = self._folder(note_id, note["title"])
-            folder = os.path.join(self.notes, name)
             state = self._load_state(note_id)
+            name = self._note_folder(note_id, note["title"], state)
+            folder = os.path.join(self.notes, name)
             count = note["pageCount"]
             session_id = note["sessionId"]
-            link_name = self._session_link(session_id, note["sessionTitle"])
 
             # Moved to another session: the old one stops showing this note.
             previous = state.get("sessionId")
@@ -371,6 +483,7 @@ class Library:
                 old = self._find_session_link(previous)
                 if old and self._link_target(os.path.join(self.sessions, old)) == name:
                     os.unlink(os.path.join(self.sessions, old))
+            link_name = self._session_link(session_id, note["sessionTitle"])
             state["sessionId"] = session_id
 
             # Pages the note no longer has.
@@ -423,23 +536,33 @@ class Library:
             self._write_index()
             return missing
 
-    # sessions/<name> and live are links to note folders.
+    # sessions/<title> [<id8>] and live are links to note folders.
 
     def _find_session_link(self, session_id):
-        suffix = " [%s]" % session_id[:8]
-        os.makedirs(self.sessions, exist_ok=True)
-        for entry in sorted(os.listdir(self.sessions)):
-            if entry.endswith(suffix):
-                return entry
+        suffixes = (" [%s]" % session_id[:8], " [%s]" % session_id[:13])
+        for name in sorted(os.listdir(self.sessions)):
+            if not name.endswith(suffixes):
+                continue
+            try:
+                with open(os.path.join(self.sessions, name, "note.json"), "rb") as handle:
+                    session = json.load(handle).get("session")
+                if isinstance(session, dict) and session.get("id") == session_id:
+                    return name
+            except (OSError, ValueError, RecursionError, AttributeError):
+                continue
         return None
 
     def _session_link(self, session_id, title):
         """sessions/<session title> [<first 8 of its id>], renamed when the title changes."""
-        wanted = "%s [%s]" % (clean_name(title, 50).lstrip(". ") or "Session", session_id[:8])
+        base = clean_name(title, 50).lstrip(". ") or "Session"
+        wanted = "%s [%s]" % (base, session_id[:8])
         current = self._find_session_link(session_id)
-        if current is None or current == wanted:
+        if current is None:
+            if os.path.lexists(os.path.join(self.sessions, wanted)):
+                wanted = "%s [%s]" % (base, session_id[:13])  # another session has the short name
             return wanted
-        if current.lower() == wanted.lower() or not os.path.lexists(os.path.join(self.sessions, wanted)):
+        if current != wanted and (current.lower() == wanted.lower()
+                                  or not os.path.lexists(os.path.join(self.sessions, wanted))):
             os.rename(os.path.join(self.sessions, current), os.path.join(self.sessions, wanted))
             return wanted
         return current
@@ -481,7 +604,7 @@ class Library:
             try:
                 with open(os.path.join(link, "note.json"), "rb") as handle:
                     note = json.load(handle)
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 continue
             session = note.get("session")
             if not isinstance(session, dict) or not canonical_uuid(session.get("id")):
@@ -501,31 +624,47 @@ class Library:
 
 
 # ---------------------------------------------------------------------------
-# Allowed iPads
+# Who may connect
 
 
 class Devices:
-    """iPads allowed to send. Only a hash of each token is stored."""
+    """iPads that may connect. Only a hash of each one's key is stored. Changes made
+    by another process (such as --forget-devices) apply from the next request."""
 
     def __init__(self, path):
         self.path = path
         self.lock = threading.Lock()
-        self.entries = self._load()
+        self.signature = "unread"
+        self.entries = []
 
-    def _load(self):
+    def _signature(self):
+        try:
+            info = os.stat(self.path)
+            return (info.st_ino, info.st_mtime_ns, info.st_size)
+        except FileNotFoundError:
+            return None
+
+    def _refresh(self):
+        signature = self._signature()
+        if signature == self.signature:
+            return
+        self.signature = signature
+        self.entries = []
+        if signature is None:
+            return
         try:
             with open(self.path, "rb") as handle:
                 entries = json.load(handle).get("devices", [])
-            return [entry for entry in entries
-                    if isinstance(entry, dict) and isinstance(entry.get("tokenHash"), str)]
-        except FileNotFoundError:
-            return []
-        except (OSError, ValueError, AttributeError):
+        except (OSError, ValueError, RecursionError, AttributeError):
             log("Couldn't read %s, so iPads will need to connect again" % self.path)
-            return []
+            return
+        # Keys from before security codes and TLS are no longer accepted.
+        self.entries = [entry for entry in entries if isinstance(entry, dict)
+                        and isinstance(entry.get("tokenHash"), str) and entry.get("v") == PROTOCOL]
 
     def _save(self):
         write_atomic(self.path, (json.dumps({"devices": self.entries}, indent=2) + "\n").encode("utf-8"))
+        self.signature = self._signature()
 
     @staticmethod
     def _hash(token):
@@ -534,10 +673,11 @@ class Devices:
     def add(self, device_id, name):
         token = secrets.token_hex(32)
         with self.lock:
-            # One token per iPad: connecting again replaces the old one.
+            self._refresh()
+            # One key per iPad: connecting again replaces the old one.
             self.entries = [entry for entry in self.entries if entry.get("deviceId") != device_id]
-            self.entries.append({"deviceId": device_id, "name": name,
-                                 "tokenHash": self._hash(token), "allowedAt": now_iso()})
+            self.entries.append({"deviceId": device_id, "name": name, "tokenHash": self._hash(token),
+                                 "allowedAt": now_iso(), "v": PROTOCOL})
             self._save()
         return token
 
@@ -546,38 +686,128 @@ class Devices:
             return None
         digest = self._hash(token)
         with self.lock:
+            self._refresh()
             for entry in self.entries:
                 if hmac.compare_digest(entry["tokenHash"], digest):
                     return entry
         return None
 
+    def count(self):
+        with self.lock:
+            self._refresh()
+            return len(self.entries)
+
     def forget_all(self):
         with self.lock:
+            self._refresh()
             count = len(self.entries)
             self.entries = []
             self._save()
         return count
 
 
-DIALOG = """on run argv
+class SecurityCode:
+    """The 6-digit code you type on an iPad to connect it to this Mac. A new one
+    every day and after each use; five wrong tries lock connecting until the next."""
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+
+    def _load(self):
+        try:
+            with open(self.path, "rb") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError, RecursionError):
+            return None
+        if (isinstance(data, dict) and isinstance(data.get("code"), str) and CODE.match(data["code"])
+                and isinstance(data.get("date"), str) and is_int(data.get("failures"))):
+            return data
+        return None
+
+    def _fresh(self):
+        data = {"date": datetime.date.today().isoformat(), "code": "%06d" % secrets.randbelow(10 ** 6),
+                "failures": 0}
+        write_atomic(self.path, json.dumps(data).encode("utf-8"))
+        return data
+
+    def _today(self):
+        data = self._load()
+        if data is None or data["date"] != datetime.date.today().isoformat():
+            data = self._fresh()
+        return data
+
+    def current(self):
+        with self.lock:
+            return self._today()["code"]
+
+    def renew(self):
+        with self.lock:
+            return self._fresh()["code"]
+
+    def check(self, attempt):
+        """(right, tries left). A right code is used up, so the next iPad needs a new one."""
+        with self.lock:
+            data = self._today()
+            if data["failures"] >= CODE_TRIES:
+                return False, 0
+            if hmac.compare_digest(attempt.encode("ascii"), data["code"].encode("ascii")):
+                self._fresh()
+                return True, CODE_TRIES
+            data["failures"] += 1
+            write_atomic(self.path, json.dumps(data).encode("utf-8"))
+            return False, CODE_TRIES - data["failures"]
+
+
+def pretty_code(code):
+    return code[:3] + " " + code[3:]
+
+
+CODE_DIALOG = """on run argv
     set deviceName to item 1 of argv
     set address to item 2 of argv
-    set reply to display dialog "Allow “" & deviceName & "” to send live notes from Ruled to this Mac?" & return & return & "Claude Code on this Mac will be able to read the pages it sends. (Request from " & address & ")" with title "Ruled Live" buttons {"Don’t Allow", "Allow"} default button "Don’t Allow" with icon note giving up after %d
-    if gave up of reply then return "timeout"
-    return button returned of reply
+    set code to item 3 of argv
+    display dialog "“" & deviceName & "” wants to connect to Ruled Live on this Mac." & return & return & "Security code:    " & code & return & return & "Type it on the iPad to connect. If you didn’t just tap Connect on your iPad, close this: nothing can connect without the code. (Request from " & address & ")" with title "Ruled Live" buttons {"Close"} default button "Close" with icon note giving up after %d
 end run""" % DIALOG_SECONDS
 
 
-def ask_to_allow(device_name, address):
-    """Shows the Allow dialog on this Mac. The name is passed as an argument, never as script."""
+def show_code(device_name, address, code):
+    """Shows the code on this Mac. Arguments go after "--", never into the script."""
     try:
-        result = subprocess.run(["/usr/bin/osascript", "-e", DIALOG, device_name, address],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                universal_newlines=True, timeout=DIALOG_SECONDS + 20)
+        subprocess.run(["/usr/bin/osascript", "-e", CODE_DIALOG, "--", device_name, address, code],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=DIALOG_SECONDS + 20)
     except (OSError, subprocess.SubprocessError) as error:
-        log("Couldn't show the Allow dialog: %s" % error)
-        return False
-    return result.returncode == 0 and result.stdout.strip() == "Allow"
+        log("Couldn't show the security code: %s" % error)
+
+
+def tls_context(state_dir):
+    """This Mac's TLS identity, made once with the system's openssl. The iPad pins it."""
+    folder = os.path.join(state_dir, "tls")
+    cert = os.path.join(folder, "cert.pem")
+    key = os.path.join(folder, "key.pem")
+    if not (os.path.exists(cert) and os.path.exists(key)):
+        os.makedirs(folder, exist_ok=True)
+        os.chmod(folder, 0o700)
+        result = subprocess.run(
+            ["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-sha256", "-nodes", "-days", "3650",
+             "-subj", "/CN=Ruled Live", "-keyout", key + ".new", "-out", cert + ".new"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            universal_newlines=True, timeout=60)
+        if result.returncode != 0:
+            raise RuntimeError("couldn't make a TLS certificate: " + result.stderr.strip()[-300:])
+        os.chmod(key + ".new", 0o600)
+        os.replace(key + ".new", key)
+        os.replace(cert + ".new", cert)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    try:
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+    except (AttributeError, ValueError):
+        context.options |= ssl.OP_NO_TLSv1 | ssl.OP_NO_TLSv1_1
+    context.load_cert_chain(cert, key)
+    with open(cert) as handle:
+        der = ssl.PEM_cert_to_DER_cert(handle.read())
+    return context, hashlib.sha256(der).hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -588,9 +818,13 @@ class ProtocolError(Exception):
     pass
 
 
-def recv_exact(sock, count):
+def recv_exact(sock, count, deadline):
     chunks, remaining = [], count
     while remaining:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise socket.timeout("message took too long")
+        sock.settimeout(left)
         chunk = sock.recv(min(remaining, 1 << 20))
         if not chunk:
             raise EOFError()
@@ -599,20 +833,25 @@ def recv_exact(sock, count):
     return b"".join(chunks)
 
 
-def read_frame(sock):
-    """One request as (header, payload), or None when the iPad hung up."""
+def read_frame(sock, has_key):
+    """One request as (header, payload), or None when the iPad hung up. Until a
+    connection shows a key, requests must be small and carry no payload."""
+    sock.settimeout(IDLE_SECONDS if has_key else MESSAGE_SECONDS_BEFORE_KEY)
     first = sock.recv(8)
     if not first:
         return None
-    prefix = first + recv_exact(sock, 8 - len(first)) if len(first) < 8 else first
+    deadline = time.monotonic() + (MESSAGE_SECONDS if has_key else MESSAGE_SECONDS_BEFORE_KEY)
+    prefix = first + recv_exact(sock, 8 - len(first), deadline) if len(first) < 8 else first
     header_size, payload_size = struct.unpack(">II", prefix)
-    if not 0 < header_size <= MAX_HEADER or payload_size > MAX_PAYLOAD:
+    max_header = MAX_HEADER if has_key else MAX_HEADER_BEFORE_KEY
+    max_payload = MAX_PAYLOAD if has_key else 0
+    if not 0 < header_size <= max_header or payload_size > max_payload:
         raise ProtocolError("message too large")
-    raw = recv_exact(sock, header_size)
-    payload = recv_exact(sock, payload_size) if payload_size else b""
+    raw = recv_exact(sock, header_size, deadline)
+    payload = recv_exact(sock, payload_size, deadline) if payload_size else b""
     try:
         header = json.loads(raw.decode("utf-8"))
-    except ValueError:
+    except (ValueError, RecursionError):
         raise ProtocolError("unreadable message")
     if not isinstance(header, dict) or not isinstance(header.get("type"), str):
         raise ProtocolError("unreadable message")
@@ -629,6 +868,7 @@ class Connection:
 
     def __init__(self, address):
         self.address = address
+        self.local = False
         self.device = None
         self.note_id = None
         self.title = "Untitled"
@@ -638,15 +878,16 @@ class Connection:
 
 
 class Receiver:
-    def __init__(self, library, devices, receiver_id, name, auto_approve):
+    def __init__(self, library, devices, code, receiver_id, name, test_mode):
         self.library = library
         self.devices = devices
+        self.code = code
         self.receiver_id = receiver_id
         self.name = name
-        self.auto_approve = auto_approve
+        self.test_mode = test_mode
         self.dialog_lock = threading.Lock()
-        self.cooldown = {}
-        self.cooldown_lock = threading.Lock()
+        self.dialog_open = False
+        self.next_dialog = 0.0
         self.last_state = {}
 
     def handle(self, conn, header, payload):
@@ -654,12 +895,16 @@ class Receiver:
         kind = header["type"]
         if kind == "pair":
             return self.pair(conn, header)
-        if kind == "hello":
-            return self.hello(conn, header)
-        if kind == "sessions":
-            return self.list_sessions(conn, header)
+        if kind in ("hello", "sessions"):
+            if not self._protocol_ok(header):
+                return {"type": "error", "message": UPDATE}, False
+            device = self.devices.find(header.get("token"))
+            if device is None:
+                return {"type": "unauthorized"}, False
+            conn.device = device
+            return self.hello(conn, header) if kind == "hello" else self.list_sessions()
         if conn.device is None:
-            return {"type": "unauthorized"}, False
+            return {"type": "error", "message": "Connect first."}, False
         if kind == "page":
             return self.page(conn, header, payload)
         if kind == "commit":
@@ -668,65 +913,85 @@ class Receiver:
 
     @staticmethod
     def _protocol_ok(header):
-        version = header.get("protocol")
-        return is_int(version) and 1 <= version <= PROTOCOL
+        return header.get("protocol") == PROTOCOL
 
     def pair(self, conn, header):
+        """Without a code: show this Mac's code. With one: check it, and hand out a key."""
         if not self._protocol_ok(header):
-            return {"type": "error", "message": "Update Ruled Live on the Mac."}, False
+            return {"type": "error", "message": UPDATE}, False
         device_id = canonical_uuid(header.get("deviceId"))
         if device_id is None:
             return {"type": "error", "message": "Bad request."}, False
-        name = clean_name(header.get("deviceName"), 40) or "An iPad"
-        with self.cooldown_lock:
-            if self.cooldown.get(conn.address, 0) > time.monotonic():
-                return {"type": "denied", "reason": "Wait a moment, then try again."}, False
-        if not self.dialog_lock.acquire(blocking=False):
-            return {"type": "denied", "reason": "The Mac is already asking about another device."}, False
-        try:
-            log("%s (%s) asks to connect" % (name, conn.address))
-            allowed = self.auto_approve or ask_to_allow(name, conn.address)
-        finally:
-            self.dialog_lock.release()
-        if not allowed:
-            with self.cooldown_lock:
-                self.cooldown[conn.address] = time.monotonic() + DENY_COOLDOWN
-            log("Not allowed: %s (%s)" % (name, conn.address))
-            return {"type": "denied", "reason": "It wasn’t allowed on the Mac."}, False
+        if not conn.local:
+            _noise.log("Refused a connection request from %s: not on this Mac's network" % conn.address)
+            return {"type": "denied", "reason": "Connect from the same Wi‑Fi as the Mac."}, False
+        name = clean_name(header.get("deviceName"), 40).lstrip("-. ") or "An iPad"
+        attempt = header.get("code")
+        if attempt is None:
+            self._show_code(name, conn.address)
+            return {"type": "code-needed", "digits": 6}, False
+        if not (isinstance(attempt, str) and CODE.match(attempt)):
+            return {"type": "denied", "reason": "The code has 6 digits.", "triesLeft": CODE_TRIES}, False
+        right, left = self.code.check(attempt)
+        if not right:
+            log("Wrong security code from %s (%s), %d tr%s left" % (name, conn.address, left, "y" if left == 1 else "ies"))
+            time.sleep(1)  # slows guessing
+            if left == 0:
+                return {"type": "denied", "triesLeft": 0,
+                        "reason": "Too many wrong codes, so connecting is locked until tomorrow’s code. "
+                                  "To unlock it now, run ruled_live.py --new-code on the Mac."}, False
+            return {"type": "denied", "triesLeft": left,
+                    "reason": "That code isn’t right. %d tr%s left." % (left, "y" if left == 1 else "ies")}, False
         token = self.devices.add(device_id, name)
-        log("Allowed: %s (%s)" % (name, conn.address))
+        log("Connected: %s (%s)" % (name, conn.address))
         return {"type": "paired", "token": token, "receiverId": self.receiver_id,
                 "receiverName": self.name}, False
 
+    def _show_code(self, name, address):
+        """Shows the code in a dialog on this Mac: one at a time, and not too often."""
+        now = time.monotonic()
+        with self.dialog_lock:
+            if self.dialog_open or now < self.next_dialog:
+                return
+            self.dialog_open = True
+            self.next_dialog = now + DIALOG_GAP
+        code = pretty_code(self.code.current())
+        log("%s (%s) asked to connect; showing the security code" % (name, address))
+
+        def run():
+            try:
+                if self.test_mode:
+                    log("TEST MODE security code: %s" % code)
+                else:
+                    show_code(name, address, code)
+            finally:
+                with self.dialog_lock:
+                    self.dialog_open = False
+
+        threading.Thread(target=run, daemon=True).start()
+
     def hello(self, conn, header):
-        if not self._protocol_ok(header):
-            return {"type": "error", "message": "Update Ruled Live on the Mac."}, False
-        device = self.devices.find(header.get("token"))
-        if device is None:
-            return {"type": "unauthorized"}, False
         note_id = canonical_uuid(header.get("noteId"))
         if note_id is None:
             return {"type": "error", "message": "Bad request."}, False
-        conn.device = device
-        conn.note_id = note_id
         session_id = canonical_uuid(header.get("sessionId"))
         if session_id is None:
             return {"type": "error", "message": "Pick a Claude session for this note."}, False
+        conn.note_id = note_id
         conn.title = clean_title(header.get("title"))
         conn.session_id = session_id
         conn.session_title = clean_title(header.get("sessionTitle"))
         pages = self.library.stored_pages(note_id, conn.title)
         return {"type": "ready", "pages": pages, "receiverName": self.name}, True
 
-    def list_sessions(self, conn, header):
+    @staticmethod
+    def list_sessions():
         """The Claude Code sessions on this Mac, for the iPad to pick from."""
-        if not self._protocol_ok(header):
-            return {"type": "error", "message": "Update Ruled Live on the Mac."}, False
-        if self.devices.find(header.get("token")) is None:
-            return {"type": "unauthorized"}, False
         return {"type": "sessions", "sessions": recent_claude_sessions()}, False
 
     def page(self, conn, header, payload):
+        if conn.note_id is None:
+            return {"type": "error", "message": "Say which note first."}, False
         index = header.get("index")
         fingerprint = header.get("fingerprint")
         if not is_int(index) or not 1 <= index <= MAX_PAGES:
@@ -743,6 +1008,8 @@ class Receiver:
         return {"type": "ok"}, True
 
     def commit(self, conn, header):
+        if conn.note_id is None:
+            return {"type": "error", "message": "Say which note first."}, False
         count = header.get("pageCount")
         current = header.get("currentPage")
         if not (is_int(count) and 1 <= count <= MAX_PAGES and is_int(current) and 1 <= current <= count):
@@ -790,40 +1057,62 @@ class Receiver:
 
 class Handler(socketserver.BaseRequestHandler):
     def handle(self):
-        if not self.server.slots.acquire(blocking=False):
+        server = self.server
+        if not server.slots.acquire(blocking=False):
             return  # too many connections at once
-        try:
-            self._serve()
-        finally:
-            self.server.slots.release()
-
-    def _serve(self):
-        sock = self.request
-        sock.settimeout(IDLE_TIMEOUT)
         conn = Connection(display_address(self.client_address[0]))
-        receiver = self.server.receiver
-        while True:
+        try:
             try:
-                frame = read_frame(sock)
-            except ProtocolError as error:
-                log("Dropped a connection from %s: %s" % (conn.address, error))
-                return
-            except (OSError, EOFError):
-                return
-            if frame is None:
-                return
-            header, payload = frame
-            try:
-                reply, keep_open = receiver.handle(conn, header, payload)
-            except Exception as error:  # one bad request must never stop the receiver
-                log("Couldn't handle %r from %s: %r" % (header.get("type"), conn.address, error))
-                reply, keep_open = {"type": "error", "message": "The Mac couldn't save that."}, False
-            try:
-                send_frame(sock, reply)
+                conn.local = on_local_network(conn.address, display_address(self.request.getsockname()[0]))
             except OSError:
                 return
-            if not keep_open:
+            server.wait_for_key(conn, self.request)
+            self.request.settimeout(HANDSHAKE_SECONDS)
+            try:
+                sock = server.tls.wrap_socket(self.request, server_side=True)
+            except (ssl.SSLError, OSError) as error:
+                _noise.log("Secure connection with %s failed: %s" % (conn.address, error))
                 return
+            server.wait_for_key(conn, sock)
+            self._serve(sock, conn)
+        finally:
+            server.stop_waiting(conn)
+            server.slots.release()
+
+    def _serve(self, sock, conn):
+        receiver = self.server.receiver
+        try:
+            while True:
+                has_key = conn.device is not None
+                try:
+                    frame = read_frame(sock, has_key)
+                except ProtocolError as error:
+                    (log if has_key else _noise.log)("Dropped a connection from %s: %s" % (conn.address, error))
+                    return
+                except (OSError, EOFError):  # timeouts and TLS errors included
+                    return
+                if frame is None:
+                    return
+                header, payload = frame
+                try:
+                    reply, keep_open = receiver.handle(conn, header, payload)
+                except Exception as error:  # one bad request must never stop the receiver
+                    log("Couldn't handle %r from %s: %r" % (header.get("type"), conn.address, error))
+                    reply, keep_open = {"type": "error", "message": "The Mac couldn't save that."}, False
+                if conn.device is not None and not has_key:
+                    self.server.stop_waiting(conn)
+                try:
+                    sock.settimeout(MESSAGE_SECONDS)
+                    send_frame(sock, reply)
+                except OSError:
+                    return
+                if not keep_open:
+                    return
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
 
 
 class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
@@ -831,9 +1120,12 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
     address_family = socket.AF_INET6
 
-    def __init__(self, port, receiver):
+    def __init__(self, port, receiver, tls):
         self.receiver = receiver
+        self.tls = tls
         self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        self.waiting = collections.OrderedDict()
+        self.waiting_lock = threading.Lock()
         socketserver.TCPServer.__init__(self, ("::", port), Handler)
 
     def server_bind(self):
@@ -841,14 +1133,40 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
         self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
         socketserver.TCPServer.server_bind(self)
 
+    def handle_error(self, request, client_address):
+        _noise.log("Error with a connection from %s: %r" % (display_address(client_address[0]), sys.exc_info()[1]))
+
+    def wait_for_key(self, conn, sock):
+        """Tracks a connection until it shows a key; when too many wait, the oldest goes,
+        so idle or slow connections can never crowd out the iPad."""
+        evicted = []
+        with self.waiting_lock:
+            self.waiting[conn] = sock
+            for other in list(self.waiting):
+                if len(self.waiting) <= MAX_WAITING:
+                    break
+                if other is not conn:
+                    evicted.append(self.waiting.pop(other))
+        for other_sock in evicted:
+            try:
+                other_sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def stop_waiting(self, conn):
+        with self.waiting_lock:
+            self.waiting.pop(conn, None)
+
 
 class Advertiser:
-    """Announces the receiver on the local network (Bonjour) so the iPad finds it."""
+    """Announces the receiver on the local network (Bonjour) so the iPad finds it.
+    A test receiver uses a separate service type that real iPads never look for."""
 
-    def __init__(self, instance_name, port, txt):
+    def __init__(self, instance_name, port, txt, service_type):
         self.instance_name = instance_name
         self.port = port
         self.txt = txt
+        self.service_type = service_type
         self._library = None
         self._ref = None
         self._child = None
@@ -878,10 +1196,10 @@ class Advertiser:
         ref = ctypes.c_void_p()
         txt = self._txt_record()
         name = self.instance_name.encode("utf-8") if self.instance_name else None
-        error = register(ctypes.byref(ref), 0, 0, name, SERVICE_TYPE.encode("ascii"), None, None,
+        error = register(ctypes.byref(ref), 0, 0, name, self.service_type.encode("ascii"), None, None,
                          socket.htons(self.port), len(txt), txt, None, None)
         if error != 0:
-            log("Bonjour registration failed (%d), trying dns-sd instead" % error)
+            log("Bonjour registration failed (%d)" % error)
             return False
         self._library, self._ref = library, ref
         return True
@@ -889,11 +1207,12 @@ class Advertiser:
     def _register_with_tool(self):
         name = self.instance_name or computer_name()
         items = ["%s=%s" % item for item in self.txt.items()]
-        # The shell stops dns-sd as soon as this process exits, however it exits.
-        script = '"$@" >/dev/null 2>&1 & child=$!; read _ignored; kill "$child" 2>/dev/null'
+        # The shell stops dns-sd as soon as this process exits, however it exits
+        # (Ctrl-C included: the shell ignores it and waits for its input to close).
+        script = 'trap "" INT QUIT; "$@" >/dev/null 2>&1 & child=$!; read _ignored; kill "$child" 2>/dev/null'
         try:
             self._child = subprocess.Popen(
-                ["/bin/sh", "-c", script, "sh", "/usr/bin/dns-sd", "-R", name, SERVICE_TYPE, "local",
+                ["/bin/sh", "-c", script, "sh", "/usr/bin/dns-sd", "-R", name, self.service_type, "local",
                  str(self.port)] + items,
                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return True
@@ -916,8 +1235,40 @@ class Advertiser:
             self._child = None
 
 
-def single_instance(private_dir):
-    handle = open(os.path.join(private_dir, "receiver.lock"), "a")
+# ---------------------------------------------------------------------------
+# Starting up
+
+
+def private_dir(path):
+    os.makedirs(path, exist_ok=True)
+    os.chmod(path, 0o700)
+    return path
+
+
+def move_old_state(root, state_dir):
+    """Older versions kept their state in ~/RuledLive/.ruled-live, where Claude can read.
+    Keep the receiver id and note state; old keys are dropped (iPads connect again)."""
+    old = os.path.join(root, ".ruled-live")
+    if not os.path.isdir(old):
+        return
+    try:
+        if os.path.exists(os.path.join(old, "receiver.json")) and not os.path.exists(
+                os.path.join(state_dir, "receiver.json")):
+            shutil.copy2(os.path.join(old, "receiver.json"), os.path.join(state_dir, "receiver.json"))
+        old_notes = os.path.join(old, "state")
+        new_notes = private_dir(os.path.join(state_dir, "notes"))
+        if os.path.isdir(old_notes):
+            for name in os.listdir(old_notes):
+                if name.endswith(".json") and not os.path.exists(os.path.join(new_notes, name)):
+                    shutil.copy2(os.path.join(old_notes, name), os.path.join(new_notes, name))
+        shutil.rmtree(old)
+        log("Moved private state out of %s" % root)
+    except OSError as error:
+        log("Couldn't move the old state out of %s: %s" % (root, error))
+
+
+def single_instance(state_dir):
+    handle = open(os.path.join(state_dir, "receiver.lock"), "a")
     try:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
@@ -926,8 +1277,8 @@ def single_instance(private_dir):
     return handle  # held for the life of the process
 
 
-def load_receiver_id(private_dir):
-    path = os.path.join(private_dir, "receiver.json")
+def load_receiver_id(state_dir):
+    path = os.path.join(state_dir, "receiver.json")
     try:
         with open(path, "rb") as handle:
             value = canonical_uuid(json.load(handle).get("id"))
@@ -945,34 +1296,51 @@ def main():
     parser.add_argument("--dir", default=DEFAULT_DIR, help="where pages go (default: ~/RuledLive)")
     parser.add_argument("--port", type=int, default=0, help="TCP port (default: any free port)")
     parser.add_argument("--name", help="the name the iPad shows for this Mac (default: the Mac's name)")
-    parser.add_argument("--forget-devices", action="store_true",
-                        help="remove every allowed iPad, then exit")
-    parser.add_argument("--auto-approve-for-testing", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--code", action="store_true", help="show today's security code, then exit")
+    parser.add_argument("--new-code", action="store_true",
+                        help="make a new security code now (also unlocks connecting after wrong codes)")
+    parser.add_argument("--forget-devices", action="store_true", help="disconnect every iPad, then exit")
+    parser.add_argument("--test-mode", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     root = os.path.realpath(os.path.expanduser(args.dir))
-    if args.auto_approve_for_testing and root == os.path.realpath(os.path.expanduser(DEFAULT_DIR)):
-        parser.error("--auto-approve-for-testing only works with a separate --dir")
+    default_root = os.path.realpath(os.path.expanduser(DEFAULT_DIR))
+    is_default = same_place(root, default_root)
+    if args.test_mode and is_default:
+        parser.error("--test-mode only works with a separate --dir")
+    state_dir = private_dir(os.path.realpath(os.path.expanduser(DEFAULT_STATE)) if is_default
+                            else os.path.join(root, ".ruled-live"))
 
-    library = Library(root)
-    devices = Devices(os.path.join(library.private, "devices.json"))
+    devices = Devices(os.path.join(state_dir, "devices.json"))
+    code = SecurityCode(os.path.join(state_dir, "code.json"))
+    if args.code:
+        print("Today's Ruled Live security code: %s" % pretty_code(code.current()))
+        return 0
+    if args.new_code:
+        print("New Ruled Live security code: %s" % pretty_code(code.renew()))
+        return 0
     if args.forget_devices:
         count = devices.forget_all()
-        print("Forgot %d iPad%s. %s" % (count, "" if count == 1 else "s",
-                                        "They will need to connect again." if count else ""))
+        print("Disconnected %d iPad%s. %s" % (count, "" if count == 1 else "s",
+                                               "They need today's code to connect again." if count else ""))
         return 0
 
-    instance = single_instance(library.private)
+    instance = single_instance(state_dir)
     if instance is None:
         log("Ruled Live is already running for %s" % root)
         return 0
+    trim_log()
+    if is_default:
+        move_old_state(root, state_dir)
 
+    library = Library(root, state_dir)
+    tls, fingerprint = tls_context(state_dir)
     name = clean_name(args.name or computer_name(), 60) or "Mac"
-    receiver = Receiver(library, devices, load_receiver_id(library.private), name,
-                        args.auto_approve_for_testing)
-    server = Server(args.port, receiver)
+    receiver = Receiver(library, devices, code, load_receiver_id(state_dir), name, args.test_mode)
+    server = Server(args.port, receiver, tls)
     port = server.server_address[1]
-    advertiser = Advertiser(args.name, port, {"v": PROTOCOL, "id": receiver.receiver_id, "name": name})
+    advertiser = Advertiser(args.name, port, {"v": PROTOCOL, "id": receiver.receiver_id, "name": name},
+                            TEST_SERVICE_TYPE if args.test_mode else SERVICE_TYPE)
     advertiser.start()
 
     def stop(signum, frame):
@@ -981,9 +1349,12 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGHUP, stop)
 
-    log("Ruled Live is ready on “%s” (port %d). Pages will appear in %s" % (name, port, root))
-    if args.auto_approve_for_testing:
-        log("TEST MODE: every iPad is allowed without asking")
+    log("Ruled Live is ready on “%s” (port %d, certificate %s…). Pages will appear in %s"
+        % (name, port, fingerprint[:16], root))
+    log("%d iPad%s can connect. New iPads need the security code this Mac shows."
+        % (devices.count(), "" if devices.count() == 1 else "s"))
+    if args.test_mode:
+        log("TEST MODE: codes go to this log; only the simulator build can see this receiver")
     try:
         server.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:

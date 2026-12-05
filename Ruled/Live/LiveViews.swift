@@ -53,6 +53,8 @@ struct LivePanel: View {
     @ObservedObject private var live = LiveShareService.shared
     @Environment(\.openURL) private var openURL
     @State private var showAll = false
+    @State private var code = ""
+    @FocusState private var codeFocused: Bool
     private static let shortList = 6
 
     var body: some View {
@@ -90,23 +92,13 @@ struct LivePanel: View {
                 }
                 .font(.subheadline.weight(.semibold))
             }
-        } else if let name = live.pairingWith {
-            HStack(spacing: 12) {
-                ProgressView()
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Click Allow on \(name)")
-                        .font(.subheadline.weight(.semibold))
-                    Text("Your Mac is asking whether this iPad may send notes.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 8)
-                Button("Cancel") { live.cancelPairing() }
-                    .font(.subheadline)
-            }
+        } else if let pairing = live.pairing {
+            pairingView(pairing)
         } else if let paired = live.paired {
             VStack(alignment: .leading, spacing: 14) {
+                if live.pairedMacMissing, !live.otherMacs.isEmpty {
+                    otherMacs(missing: paired.name)
+                }
                 sessionPicker
                 status
                 macFooter(paired)
@@ -266,7 +258,7 @@ struct LivePanel: View {
         if let session = live.currentSession {
             VStack(alignment: .leading, spacing: 6) {
                 Group {
-                    if let error = live.lastError {
+                    if let error = live.lastError, live.sessionList != .failed(error) {
                         Label(error, systemImage: "exclamationmark.circle")
                             .foregroundStyle(.orange)
                     } else if live.isSending {
@@ -316,6 +308,96 @@ struct LivePanel: View {
     }
 
     // MARK: Connecting a Mac
+
+    @ViewBuilder
+    private func pairingView(_ pairing: LiveShareService.Pairing) -> some View {
+        switch pairing {
+        case .asking(let mac):
+            HStack(spacing: 12) {
+                ProgressView()
+                Text("Asking \(mac.name) for its security code…")
+                    .font(.subheadline)
+                Spacer(minLength: 8)
+                Button("Cancel") { live.cancelPairing() }
+                    .font(.subheadline)
+            }
+        case .enterCode(let mac, _), .checking(let mac):
+            let checking: Bool = { if case .checking = pairing { return true } else { return false } }()
+            let message: String? = { if case .enterCode(_, let text) = pairing { return text } else { return nil } }()
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Enter the security code")
+                        .font(.subheadline.weight(.semibold))
+                    Text("\(mac.name) is showing a 6-digit code. It changes every day; this iPad only needs it once.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                TextField("000000", text: $code)
+                    .keyboardType(.numberPad)
+                    .textContentType(.oneTimeCode)
+                    .font(.system(size: 30, weight: .semibold, design: .monospaced))
+                    .multilineTextAlignment(.center)
+                    .padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(Color(uiColor: .secondarySystemBackground)))
+                    .focused($codeFocused)
+                    .disabled(checking)
+                    .onChange(of: code) { _, typed in
+                        let digits = String(typed.filter(\.isNumber).prefix(6))
+                        if digits != typed { code = digits }
+                        if digits.count == 6, !checking { live.submitCode(digits) }
+                    }
+                    .onAppear {
+                        code = ""
+                        codeFocused = true
+                    }
+                if checking {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("Checking…").font(.footnote).foregroundStyle(.secondary)
+                    }
+                } else if let message {
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .onAppear { code = "" }
+                }
+                HStack {
+                    Button("Show the Code Again") { live.showCodeAgain() }
+                        .font(.footnote)
+                        .disabled(checking)
+                    Spacer()
+                    Button("Cancel") { live.cancelPairing() }
+                        .font(.footnote)
+                }
+            }
+        }
+    }
+
+    private func otherMacs(missing name: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("\(name) isn’t on this network. Connect another Mac:")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            ForEach(live.otherMacs) { mac in
+                HStack(spacing: 12) {
+                    Image(systemName: "laptopcomputer")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34)
+                    Text(mac.name)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Button("Connect") { live.connect(to: mac) }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                }
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.orange.opacity(0.08)))
+    }
 
     private var macList: some View {
         VStack(alignment: .leading, spacing: 12) {

@@ -62,8 +62,13 @@ enum LiveState: String {
 @MainActor
 final class LiveShareService: ObservableObject {
     static let shared = LiveShareService()
+    /// The simulator looks for test receivers only, so tests never touch the real one.
+    #if targetEnvironment(simulator)
+    static let serviceType = "_ruledlive-dev._tcp"
+    #else
     static let serviceType = "_ruledlive._tcp"
-    static let protocolVersion = 1
+    #endif
+    static let protocolVersion = 2
 
     struct Mac: Identifiable, Equatable {
         let id: String
@@ -74,6 +79,18 @@ final class LiveShareService: ObservableObject {
     struct PairedMac: Codable, Equatable {
         let id: String
         var name: String
+        /// SHA-256 of the Mac's TLS certificate, pinned when this iPad connected with the code.
+        var certificate: String?
+    }
+
+    /// Connecting a Mac with its security code.
+    enum Pairing: Equatable {
+        /// Asking the Mac to show its code.
+        case asking(Mac)
+        /// Waiting for the code shown on the Mac (with a message after a wrong one).
+        case enterCode(Mac, message: String?)
+        /// Checking the code.
+        case checking(Mac)
     }
 
     enum Indicator { case off, upToDate, sending, problem }
@@ -91,7 +108,7 @@ final class LiveShareService: ObservableObject {
     @Published private(set) var paired: PairedMac?
     @Published private(set) var macs: [Mac] = []
     @Published private(set) var localNetworkDenied = false
-    @Published private(set) var pairingWith: String?
+    @Published private(set) var pairing: Pairing?
     @Published private(set) var pairingError: String?
     @Published private(set) var isSending = false
     @Published private(set) var pagesLeft = 0
@@ -106,6 +123,8 @@ final class LiveShareService: ObservableObject {
     private var browser: NWBrowser?
     private var syncTask: Task<Void, Never>?
     private var pairingTask: Task<Void, Never>?
+    /// The certificate the Mac showed when asked for its code; checking the code must reach the same Mac.
+    private var pairingCertificate: String?
     private var debounceTask: Task<Void, Never>?
     private var heartbeat: Timer?
     /// A sync of the open note waiting to run, and the state to report.
@@ -156,6 +175,15 @@ final class LiveShareService: ObservableObject {
 
     /// The open note is shared and there's a Mac to send it to.
     private var isSharing: Bool { source != nil && currentSession != nil && paired != nil }
+
+    /// The paired Mac isn't on this network right now.
+    var pairedMacMissing: Bool {
+        guard let paired else { return false }
+        return !macs.contains { $0.id == paired.id }
+    }
+
+    /// Macs on this network other than the paired one.
+    var otherMacs: [Mac] { macs.filter { $0.id != paired?.id } }
 
     var indicator: Indicator {
         guard currentSession != nil else { return .off }
@@ -239,6 +267,10 @@ final class LiveShareService: ObservableObject {
     /// Asks the Mac for its Claude Code sessions.
     func refreshSessions() {
         guard let paired, let token = LiveKeychain.token(for: paired.id) else { return }
+        guard let pin = paired.certificate else {
+            forget(message: "Connect \(paired.name) again with the security code it shows.")
+            return
+        }
         guard let mac = macs.first(where: { $0.id == paired.id }) else {
             if claudeSessions.isEmpty { sessionList = .failed("Looking for \(paired.name)…") }
             return
@@ -246,7 +278,7 @@ final class LiveShareService: ObservableObject {
         guard sessionsTask == nil else { return }
         if claudeSessions.isEmpty { sessionList = .loading }
         sessionsTask = Task { [weak self] in
-            let connection = LiveConnection(to: mac.endpoint)
+            let connection = LiveConnection(to: mac.endpoint, pin: pin)
             defer { connection.close() }
             do {
                 try await connection.open(timeout: 6)
@@ -260,12 +292,13 @@ final class LiveShareService: ObservableObject {
                     self.sessionList = .loaded
                     self.refreshTitles(from: list)
                 case "unauthorized":
-                    self.forget(message: "\(paired.name) no longer accepts this iPad. Connect again.")
+                    self.forget(message: "\(paired.name) needs its security code again. Connect again.")
                 default:
                     self.sessionList = .failed(reply.string("message") ?? "\(mac.name) couldn’t list its sessions.")
                 }
             } catch {
-                self?.sessionList = .failed("Can’t reach \(mac.name). Check it’s awake and on the same Wi‑Fi.")
+                self?.sessionList = .failed(self?.describe(error, mac: mac.name)
+                                            ?? "Can’t reach \(mac.name).")
             }
             self?.sessionsTask = nil
         }
@@ -349,6 +382,10 @@ final class LiveShareService: ObservableObject {
     private func send(_ job: Job) async {
         let snapshot = job.snapshot
         guard let paired, let token = LiveKeychain.token(for: paired.id) else { return }
+        guard let pin = paired.certificate else {
+            forget(message: "Connect \(paired.name) again with the security code it shows.")
+            return
+        }
         guard let mac = macs.first(where: { $0.id == paired.id }) else {
             lastError = "Looking for \(paired.name)…"
             if job.state == .writing { retryLater() }
@@ -359,7 +396,7 @@ final class LiveShareService: ObservableObject {
             isSending = false
             pagesLeft = 0
         }
-        let connection = LiveConnection(to: mac.endpoint)
+        let connection = LiveConnection(to: mac.endpoint, pin: pin)
         defer { connection.close() }
         do {
             try await connection.open(timeout: 6)
@@ -372,7 +409,7 @@ final class LiveShareService: ObservableObject {
             case "ready":
                 break
             case "unauthorized":
-                forget(message: "\(paired.name) no longer accepts this iPad. Connect again.")
+                forget(message: "\(paired.name) needs its security code again. Connect again.")
                 return
             default:
                 throw LiveError.refused(hello.string("message") ?? "\(paired.name) didn't accept the note.")
@@ -452,9 +489,19 @@ final class LiveShareService: ObservableObject {
 
     private func describe(_ error: Error, mac: String) -> String {
         if case .refused(let message)? = error as? LiveError { return message }
-        if let network = error as? NWError, Self.isPolicyDenied(network) {
-            localNetworkDenied = true
-            return "Ruled isn't allowed on the local network."
+        if case .notThatMac? = error as? LiveError {
+            return "\(mac) didn’t prove it’s the Mac you connected. If you reinstalled Ruled Live there, "
+                + "choose Forget This Mac under ••• and connect again with its code."
+        }
+        if let network = error as? NWError {
+            if Self.isPolicyDenied(network) {
+                localNetworkDenied = true
+                return "Ruled isn't allowed on the local network."
+            }
+            if case .tls = network {
+                return "\(mac) didn’t prove it’s the Mac you connected. If you reinstalled Ruled Live there, "
+                    + "choose Forget This Mac under ••• and connect again with its code."
+            }
         }
         return "Can't reach \(mac). Check it's awake and on the same Wi‑Fi."
     }
@@ -584,53 +631,116 @@ final class LiveShareService: ObservableObject {
 
     // MARK: Pairing
 
+    /// Step 1: the Mac shows its security code (a new one every day, and after each use).
     func connect(to mac: Mac) {
         pairingTask?.cancel()
         pairingError = nil
-        pairingWith = mac.name
-        let request: [String: Any] = [
-            "type": "pair", "protocol": Self.protocolVersion,
-            "deviceName": UIDevice.current.name, "deviceId": deviceID,
-        ]
+        pairingCertificate = nil
+        pairing = .asking(mac)
+        let request = pairRequest(code: nil)
         pairingTask = Task { [weak self] in
-            let connection = LiveConnection(to: mac.endpoint)
+            let connection = LiveConnection(to: mac.endpoint, pin: nil)
             defer { connection.close() }
             do {
                 try await connection.open(timeout: 8)
-                // The Mac waits for someone to click Allow (up to two minutes).
-                let reply = try await connection.request(request, timeout: 150)
+                let reply = try await connection.request(request, timeout: 10)
                 guard let self, !Task.isCancelled else { return }
-                self.pairingWith = nil
+                self.pairingCertificate = connection.certificate
                 switch reply.type {
-                case "paired":
-                    guard let token = reply.string("token"), token.count == 64 else { throw LiveError.badReply }
-                    LiveKeychain.save(token, for: mac.id)
-                    self.paired = PairedMac(id: mac.id, name: reply.string("receiverName") ?? mac.name)
-                    self.savePaired()
-                    self.lastSent = nil
-                    self.lastError = nil
-                    self.refreshSessions()
-                    if self.currentSession != nil {
-                        self.startHeartbeat()
-                        self.requestSync()
-                    }
+                case "code-needed":
+                    self.pairing = .enterCode(mac, message: nil)
                 case "denied":
-                    self.pairingError = reply.string("reason") ?? "It wasn’t allowed on \(mac.name)."
+                    self.pairing = nil
+                    self.pairingError = reply.string("reason") ?? "\(mac.name) refused."
                 default:
+                    self.pairing = nil
                     self.pairingError = reply.string("message") ?? "\(mac.name) couldn’t connect."
                 }
             } catch {
                 guard let self, !Task.isCancelled else { return }
-                self.pairingWith = nil
+                self.pairing = nil
                 self.pairingError = "Couldn’t reach \(mac.name). Check Ruled Live is running on it and both are on the same Wi‑Fi."
             }
+        }
+    }
+
+    /// Step 2: the code typed on the iPad. It must reach the same Mac that showed it.
+    func submitCode(_ code: String) {
+        guard case let .enterCode(mac, _) = pairing, let pin = pairingCertificate else { return }
+        pairing = .checking(mac)
+        let request = pairRequest(code: code)
+        pairingTask = Task { [weak self] in
+            let connection = LiveConnection(to: mac.endpoint, pin: pin)
+            defer { connection.close() }
+            do {
+                try await connection.open(timeout: 8)
+                let reply = try await connection.request(request, timeout: 15)
+                guard let self, !Task.isCancelled else { return }
+                switch reply.type {
+                case "paired":
+                    guard let token = reply.string("token"), token.count == 64 else { throw LiveError.badReply }
+                    self.finishPairing(with: mac, token: token, certificate: pin, name: reply.string("receiverName"))
+                case "denied":
+                    let message = reply.string("reason") ?? "That code isn’t right."
+                    if (reply.fields["triesLeft"] as? Int ?? 0) > 0 {
+                        self.pairing = .enterCode(mac, message: message)
+                    } else {
+                        self.pairing = nil
+                        self.pairingError = message
+                    }
+                default:
+                    self.pairing = .enterCode(mac, message: reply.string("message") ?? "\(mac.name) couldn’t check the code.")
+                }
+            } catch {
+                guard let self, !Task.isCancelled else { return }
+                self.pairing = .enterCode(mac, message: self.describe(error, mac: mac.name))
+            }
+        }
+    }
+
+    /// Asks the Mac to show its code again (after the dialog was closed).
+    func showCodeAgain() {
+        guard case let .enterCode(mac, _) = pairing, let pin = pairingCertificate else { return }
+        let request = pairRequest(code: nil)
+        Task {
+            let connection = LiveConnection(to: mac.endpoint, pin: pin)
+            defer { connection.close() }
+            try? await connection.open(timeout: 8)
+            _ = try? await connection.request(request, timeout: 10)
         }
     }
 
     func cancelPairing() {
         pairingTask?.cancel()
         pairingTask = nil
-        pairingWith = nil
+        pairing = nil
+    }
+
+    private func pairRequest(code: String?) -> [String: Any] {
+        var request: [String: Any] = [
+            "type": "pair", "protocol": Self.protocolVersion,
+            "deviceName": UIDevice.current.name, "deviceId": deviceID,
+        ]
+        if let code { request["code"] = code }
+        return request
+    }
+
+    private func finishPairing(with mac: Mac, token: String, certificate: String, name: String?) {
+        if let previous = paired, previous.id != mac.id { LiveKeychain.delete(previous.id) }
+        LiveKeychain.save(token, for: mac.id)
+        paired = PairedMac(id: mac.id, name: name ?? mac.name, certificate: certificate)
+        savePaired()
+        pairing = nil
+        pairingError = nil
+        lastSent = nil
+        lastError = nil
+        claudeSessions = []
+        sessionList = .idle
+        refreshSessions()
+        if currentSession != nil {
+            startHeartbeat()
+            requestSync()
+        }
     }
 
     func forgetMac() {
