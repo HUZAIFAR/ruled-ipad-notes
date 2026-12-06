@@ -10,6 +10,11 @@ struct LibraryRootView: View {
     @StateObject private var exporter = LibraryExporter()
     @State private var path: [UUID] = []
     @State private var openNote: OpenNote?
+    /// Where you were, kept per scene so a relaunch can come back to it: the
+    /// folder ids of `path` (comma separated) and the open note's id.
+    @SceneStorage("library.folderPath") private var storedPath = ""
+    @SceneStorage("library.openNote") private var storedNote = ""
+    @State private var restored = false
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -47,6 +52,31 @@ struct LibraryRootView: View {
                 NoteEditorView(note: note, store: store)
             }
         }
+        .onAppear(perform: restorePlace)
+        .onChange(of: path) { _, new in
+            if restored { storedPath = new.map(\.uuidString).joined(separator: ",") }
+        }
+        .onChange(of: openNote) { _, new in
+            if restored { storedNote = new?.id.uuidString ?? "" }
+        }
+    }
+
+    /// Reopens the folder and note from last time, skipping anything deleted since.
+    private func restorePlace() {
+        guard !restored else { return }
+        // Stop at the first folder that is gone: the ones below it went with it.
+        var folders: [UUID] = []
+        for part in storedPath.split(separator: ",") {
+            guard let id = UUID(uuidString: String(part)), store.folder(id) != nil else { break }
+            folders.append(id)
+        }
+        path = folders
+        if let id = UUID(uuidString: storedNote), store.note(id) != nil {
+            openNote = OpenNote(id: id)
+        }
+        restored = true
+        storedPath = folders.map(\.uuidString).joined(separator: ",")
+        storedNote = openNote?.id.uuidString ?? ""
     }
 }
 
