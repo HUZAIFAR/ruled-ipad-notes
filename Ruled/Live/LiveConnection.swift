@@ -161,10 +161,7 @@ final class LiveConnection: @unchecked Sendable {
                 connection.cancel()
             }
         } catch {
-            lock.lock()
-            let expired = timedOut
-            lock.unlock()
-            throw expired ? LiveError.timedOut : error
+            throw lock.withLock({ timedOut }) ? LiveError.timedOut : error
         }
     }
 
