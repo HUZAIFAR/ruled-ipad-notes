@@ -33,6 +33,8 @@ struct NewNoteCard: View {
 struct FolderCard: View {
     let folder: Folder
     let itemCount: Int
+    /// Search results show where the folder lives instead of its item count.
+    var location: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -52,7 +54,8 @@ struct FolderCard: View {
                         .shadow(color: .black.opacity(0.08), radius: 4, y: 2)
                 }
                 .shadow(color: .black.opacity(0.06), radius: 6, y: 2)
-            CardCaption(title: folder.name, subtitle: itemCount == 1 ? "1 item" : "\(itemCount) items")
+            CardCaption(title: folder.name,
+                        subtitle: location ?? (itemCount == 1 ? "1 item" : "\(itemCount) items"))
         }
         .contentShape(Rectangle())
     }
@@ -62,6 +65,8 @@ struct NoteCard: View {
     let note: NoteMeta
     let version: Int
     let thumbnailURL: URL
+    /// Search results show where the note lives instead of its date.
+    var location: String?
     @State private var image: UIImage?
 
     var body: some View {
@@ -90,6 +95,7 @@ struct NoteCard: View {
     }
 
     private var subtitle: String {
+        if let location { return location }
         let date = note.modified.formatted(.dateTime.month(.abbreviated).day().hour().minute())
         return note.pageCount > 1 ? "\(date) · \(note.pageCount) pp" : date
     }

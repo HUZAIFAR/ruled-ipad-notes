@@ -19,6 +19,13 @@ struct LibraryRootView: View {
                 }
         }
         .environmentObject(exporter)
+        // Search can delete the folder you are standing in, or one above it:
+        // step back out to the nearest folder that still exists.
+        .onChange(of: store.index.folders.map(\.id)) { _, ids in
+            if let gone = path.firstIndex(where: { !ids.contains($0) }) {
+                path.removeSubrange(gone...)
+            }
+        }
         .overlay {
             if let job = exporter.job {
                 ZStack {
@@ -69,6 +76,8 @@ struct FolderView: View {
     @EnvironmentObject private var exporter: LibraryExporter
     @AppStorage("library.sort") private var sort: LibrarySort = .modified
 
+    /// Searches the whole library, whichever folder this is.
+    @State private var query = ""
     @State private var showNewNote = false
     /// Set by the New Note popup; the note opens once the popup has closed.
     @State private var noteToOpen: UUID?
@@ -83,16 +92,21 @@ struct FolderView: View {
     private let columns = [GridItem(.adaptive(minimum: 150, maximum: 210), spacing: 26, alignment: .top)]
 
     var body: some View {
-        let folders = store.folders(in: folderID, sort: sort == .modified ? .name : sort)
-        let notes = store.notes(in: folderID, sort: sort)
+        let searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let found = store.search(query)
+        let folders = searching ? found.folders : store.folders(in: folderID, sort: sort == .modified ? .name : sort)
+        let notes = searching ? found.notes : store.notes(in: folderID, sort: sort)
 
         ScrollView {
             LazyVGrid(columns: columns, alignment: .leading, spacing: 30) {
-                NewNoteCard { createNote() }
+                if !searching {
+                    NewNoteCard { createNote() }
+                }
 
                 ForEach(folders) { folder in
                     NavigationLink(value: folder.id) {
-                        FolderCard(folder: folder, itemCount: store.itemCount(in: folder.id))
+                        FolderCard(folder: folder, itemCount: store.itemCount(in: folder.id),
+                                   location: searching ? store.locationName(of: folder.parentID) : nil)
                     }
                     .buttonStyle(.plain)
                     .contextMenu { contextMenu(for: .folder(folder)) }
@@ -101,7 +115,8 @@ struct FolderView: View {
                 ForEach(notes) { note in
                     Button { openNote = OpenNote(id: note.id) } label: {
                         NoteCard(note: note, version: store.thumbnailVersions[note.id] ?? 0,
-                                 thumbnailURL: store.thumbnailURL(for: note.id))
+                                 thumbnailURL: store.thumbnailURL(for: note.id),
+                                 location: searching ? store.locationName(of: note.folderID) : nil)
                     }
                     .buttonStyle(.plain)
                     .contextMenu { contextMenu(for: .note(note)) }
@@ -112,12 +127,14 @@ struct FolderView: View {
             .padding(.bottom, 40)
 
             if folders.isEmpty && notes.isEmpty {
-                Text(folderID == nil ? "Tap New Note to start writing, or make a folder to organize." : "This folder is empty.")
+                Text(searching ? "No folders or notes match “\(query.trimmingCharacters(in: .whitespacesAndNewlines))”."
+                     : folderID == nil ? "Tap New Note to start writing, or make a folder to organize." : "This folder is empty.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .padding(.top, 8)
             }
         }
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search folders and notes")
         .background(Color(uiColor: .systemGroupedBackground))
         .navigationTitle(store.folder(folderID)?.name ?? "Notes")
         .navigationBarTitleDisplayMode(folderID == nil ? .large : .inline)

@@ -106,6 +106,22 @@ final class LibraryStore: ObservableObject {
         return result
     }
 
+    /// Folders and notes anywhere in the library whose name matches, ignoring case and accents.
+    func search(_ query: String) -> (folders: [Folder], notes: [NoteMeta]) {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return ([], []) }
+        let folders = index.folders.filter { $0.name.localizedStandardContains(q) }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let notes = index.notes.filter { $0.title.localizedStandardContains(q) }
+            .sorted { $0.modified > $1.modified }
+        return (folders, notes)
+    }
+
+    /// Where a folder's contents live, for example "Notes › Physics".
+    func locationName(of folderID: UUID?) -> String {
+        (["Notes"] + path(to: folderID).map(\.name)).joined(separator: " › ")
+    }
+
     func descendantFolderIDs(of id: UUID) -> Set<UUID> {
         var result: Set<UUID> = []
         var queue = [id]
@@ -128,6 +144,7 @@ final class LibraryStore: ObservableObject {
 
     @discardableResult
     func createFolder(name: String, in parentID: UUID?) -> Folder {
+        let parentID = existing(parentID)
         let folder = Folder(name: cleaned(name, fallback: "New Folder"), parentID: parentID)
         index.folders.append(folder)
         touchFolder(parentID)
@@ -170,6 +187,7 @@ final class LibraryStore: ObservableObject {
 
     @discardableResult
     func createNote(title: String = "Untitled", in folderID: UUID?, style: PaperStyle = .lined) -> NoteMeta {
+        let folderID = existing(folderID)
         let note = NoteMeta(title: cleaned(title, fallback: "Untitled"), folderID: folderID, pageCount: 1, paperStyle: style)
         index.notes.append(note)
         touchFolder(folderID)
@@ -278,6 +296,13 @@ final class LibraryStore: ObservableObject {
     }
 
     // MARK: Helpers
+
+    /// A folder id, or the top level if that folder has been deleted: nothing
+    /// new may be filed under a folder that no longer exists, where it could
+    /// never be browsed to.
+    private func existing(_ id: UUID?) -> UUID? {
+        folder(id)?.id
+    }
 
     private func touchFolder(_ id: UUID?) {
         guard let id, let i = index.folders.firstIndex(where: { $0.id == id }) else { return }
