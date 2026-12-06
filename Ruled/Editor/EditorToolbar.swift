@@ -6,43 +6,147 @@ struct EditorToolbar: View {
     let onRename: () -> Void
     let onDeletePage: () -> Void
 
-    var body: some View {
-        // One row when it fits (landscape), two rows on a portrait iPad mini.
-        // The single row shows less of a long title, so landscape stays one row.
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 10) {
-                leading(titleWidth: 140)
-                Spacer(minLength: 12)
-                tools
-                Spacer(minLength: 12)
-                actions
-            }
-            .padding(.horizontal, 14)
-            .frame(height: 54)
+    /// The part of the toolbar's top-leading corner that the system covers:
+    /// the window controls of a windowed app on iPadOS 26. Zero in full screen.
+    @State private var cornerInset = CGSize.zero
 
-            VStack(spacing: 0) {
-                HStack(spacing: 10) {
-                    leading(titleWidth: 220)
-                    Spacer(minLength: 12)
-                    actions
-                }
-                .padding(.horizontal, 14)
-                .frame(height: 46)
-                tools
-                    .frame(height: 44)
-                    .padding(.bottom, 4)
-            }
+    var body: some View {
+        // The first variant that fits the width is used, so the order is the
+        // order of preference: one row in landscape, two rows on a portrait
+        // iPad mini, then the shapes for narrow windows. A variant with a
+        // shorter title follows each, so a long title never costs a row.
+        ViewThatFits(in: .horizontal) {
+            singleRow(titleWidth: 140)
+            singleRow(titleWidth: 96)
+            twoRows(titleWidth: 220)
+            twoRows(titleWidth: 160)
+            narrowRows
+            narrowestRows
         }
         .background(
             Color.white
                 .shadow(color: .black.opacity(0.08), radius: 0, y: 0.5)
                 .ignoresSafeArea(edges: .top)
         )
+        .background { cornerInsetReader }
+    }
+
+    // MARK: Variants
+
+    /// Landscape. Spaced more tightly than the other variants: at 1133 points
+    /// the row has to hold everything.
+    private func singleRow(titleWidth: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            leading(titleWidth: titleWidth)
+            Spacer(minLength: 8)
+            tools(tight: true)
+            Spacer(minLength: 8)
+            actions(pages: .buttons, tight: true)
+        }
+        .padding(.horizontal, 10)
+        .padding(.leading, cornerPadding(rowTop: 0))
+        .frame(height: 54)
+    }
+
+    /// Portrait.
+    private func twoRows(titleWidth: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                leading(titleWidth: titleWidth)
+                Spacer(minLength: 12)
+                actions(pages: .buttons)
+            }
+            .padding(.horizontal, 14)
+            .padding(.leading, cornerPadding(rowTop: 0))
+            .frame(height: 46)
+            tools()
+                .padding(.leading, cornerPadding(rowTop: 46))
+                .frame(height: 44)
+                .padding(.bottom, 4)
+        }
+    }
+
+    /// A window too narrow for the portrait rows: the page buttons move into
+    /// the ••• menu, the title takes what is left and the tools scroll.
+    private var narrowRows: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 4) {
+                leading(titleWidth: nil)
+                actions(pages: .menu)
+            }
+            .padding(.horizontal, 8)
+            .padding(.leading, cornerPadding(rowTop: 0))
+            .frame(height: 46)
+            scrollingTools
+                .padding(.leading, cornerPadding(rowTop: 46))
+        }
+    }
+
+    /// The last resort, so it has to fit by itself: with the window controls
+    /// in the corner even a 320 point window can't hold the title and every
+    /// button in one row, so the buttons get a row of their own.
+    private var narrowestRows: some View {
+        VStack(spacing: 0) {
+            leading(titleWidth: nil)
+                .padding(.horizontal, 8)
+                .padding(.leading, cornerPadding(rowTop: 0))
+                .frame(height: 46)
+            HStack(spacing: 4) {
+                history
+                Spacer(minLength: 0)
+                actions(history: false, pages: .menu)
+            }
+            .padding(.horizontal, 8)
+            .padding(.leading, cornerPadding(rowTop: 46))
+            .frame(height: 40)
+            scrollingTools
+        }
+    }
+
+    /// The tools, centred when they fit and scrolling sideways when they don't.
+    private var scrollingTools: some View {
+        ViewThatFits(in: .horizontal) {
+            tools()
+            ScrollView(.horizontal, showsIndicators: false) {
+                tools().padding(.horizontal, 8)
+            }
+        }
+        // No ideal width of its own, so the variant is chosen by its top row alone.
+        .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity)
+        .frame(height: 44)
+        .padding(.bottom, 4)
+    }
+
+    // MARK: Window controls
+
+    /// Leading padding for a row whose top edge is `rowTop` points down the
+    /// toolbar, so nothing sits under the window controls.
+    private func cornerPadding(rowTop: CGFloat) -> CGFloat {
+        cornerInset.height > rowTop ? cornerInset.width : 0
+    }
+
+    /// Asks the system how much of the corner it covers; nothing here guesses a size.
+    @ViewBuilder private var cornerInsetReader: some View {
+        if #available(iOS 26.0, *) {
+            GeometryReader { geo in
+                let inset = geo.containerCornerInsets.topLeading
+                Color.clear
+                    .onAppear { cornerInset = inset }
+                    .onChange(of: inset) { _, inset in cornerInset = inset }
+            }
+        }
     }
 
     // MARK: Groups
 
-    private func leading(titleWidth: CGFloat) -> some View {
+    /// Which page controls a variant shows as buttons; the rest go in the ••• menu.
+    private enum PageControls {
+        case buttons, menu
+    }
+
+    /// Back and the title. A nil `titleWidth` lets the title take all the room
+    /// that is left, however little.
+    private func leading(titleWidth: CGFloat?) -> some View {
         HStack(spacing: 6) {
             Button(action: onClose) {
                 Image(systemName: "chevron.backward")
@@ -56,33 +160,37 @@ struct EditorToolbar: View {
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
-                    .frame(maxWidth: titleWidth, alignment: .leading)
+                    .frame(idealWidth: titleWidth == nil ? 60 : nil, maxWidth: titleWidth ?? .infinity,
+                           alignment: .leading)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Rename note")
         }
     }
 
-    private var tools: some View {
-        HStack(spacing: 6) {
+    private func tools(tight: Bool = false) -> some View {
+        HStack(spacing: toolSpacing(tight)) {
             toolButton(.pen, icon: "pencil.tip", label: "Pen")
             toolButton(.eraser, icon: "eraser", label: "Eraser")
             toolButton(.box, icon: "rectangle.dashed", label: "Box select")
 
-            divider
+            divider(tight: tight)
 
-            // Each tool shows its own options. All three share one footprint, so
-            // the toolbar keeps its width (and its row layout) when the tool changes.
+            // Each tool shows its own options. All share the pen's footprint, so
+            // the toolbar keeps its width (and its row layout) when the tool
+            // changes. The box hint is laid over it so its text can never widen it.
             ZStack(alignment: .leading) {
-                penOptions.shown(model.tool == .pen)
-                eraserOptions.shown(model.tool == .eraser)
+                penOptions(tight: tight).shown(model.tool == .pen)
+                eraserOptions(tight: tight).shown(model.tool == .eraser)
+            }
+            .overlay(alignment: .leading) {
                 boxOptions.shown(model.tool == .box)
             }
         }
     }
 
-    private var penOptions: some View {
-        HStack(spacing: 6) {
+    private func penOptions(tight: Bool) -> some View {
+        HStack(spacing: toolSpacing(tight)) {
             ForEach(Array(PenColor.palette.enumerated()), id: \.element.id) { index, pen in
                 Button { model.select(color: index) } label: {
                     ZStack {
@@ -100,7 +208,7 @@ struct EditorToolbar: View {
                 .accessibilityLabel(pen.name)
             }
 
-            divider
+            divider(tight: tight)
 
             ForEach(PenWidth.all) { width in
                 Button { model.select(width: width.id) } label: {
@@ -117,8 +225,8 @@ struct EditorToolbar: View {
         }
     }
 
-    private var eraserOptions: some View {
-        HStack(spacing: 6) {
+    private func eraserOptions(tight: Bool) -> some View {
+        HStack(spacing: toolSpacing(tight)) {
             HStack(spacing: 2) {
                 ForEach(EraserMode.allCases) { mode in
                     let selected = model.eraserMode == mode
@@ -139,7 +247,7 @@ struct EditorToolbar: View {
             .padding(3)
             .background(Capsule().fill(Color.black.opacity(0.06)))
 
-            divider
+            divider(tight: tight)
 
             ForEach(EraserSize.all) { size in
                 Button { model.select(eraserSize: size.id) } label: {
@@ -164,17 +272,36 @@ struct EditorToolbar: View {
             .minimumScaleFactor(0.8)
     }
 
-    private var actions: some View {
-        HStack(spacing: 4) {
-            iconButton("arrow.uturn.backward", label: "Undo", disabled: !model.canUndo) { model.canvas?.undo() }
-            iconButton("arrow.uturn.forward", label: "Redo", disabled: !model.canRedo) { model.canvas?.redo() }
-            iconButton("arrow.up.to.line", label: "First page", disabled: false) { model.canvas?.goToFirstPage() }
-                .padding(.leading, 8)
-            iconButton("arrow.down.to.line", label: "Last page", disabled: false) { model.canvas?.goToLastPage() }
-            iconButton("doc.badge.plus", label: "Add page",
-                       disabled: model.pageCount >= PageLayout.maxPages) { model.canvas?.addPage() }
+    @ViewBuilder private var history: some View {
+        iconButton("arrow.uturn.backward", label: "Undo", disabled: !model.canUndo) { model.canvas?.undo() }
+        iconButton("arrow.uturn.forward", label: "Redo", disabled: !model.canRedo) { model.canvas?.redo() }
+    }
+
+    private func actions(history showsHistory: Bool = true, pages: PageControls, tight: Bool = false) -> some View {
+        HStack(spacing: tight ? 0 : 4) {
+            if showsHistory { history }
+            if pages == .buttons {
+                iconButton("arrow.up.to.line", label: "First page", disabled: false) { model.canvas?.goToFirstPage() }
+                    .padding(.leading, tight ? 6 : 8)
+                iconButton("arrow.down.to.line", label: "Last page", disabled: false) { model.canvas?.goToLastPage() }
+                iconButton("doc.badge.plus", label: "Add page",
+                           disabled: model.pageCount >= PageLayout.maxPages) { model.canvas?.addPage() }
+            }
 
             Menu {
+                if pages == .menu {
+                    Button { model.canvas?.goToFirstPage() } label: {
+                        Label("First Page", systemImage: "arrow.up.to.line")
+                    }
+                    Button { model.canvas?.goToLastPage() } label: {
+                        Label("Last Page", systemImage: "arrow.down.to.line")
+                    }
+                    Button { model.canvas?.addPage() } label: {
+                        Label("Add Page", systemImage: "doc.badge.plus")
+                    }
+                    .disabled(model.pageCount >= PageLayout.maxPages)
+                    Divider()
+                }
                 Picker(selection: $model.paperStyle) {
                     ForEach(PaperStyle.allCases) { style in
                         Label(style.label, systemImage: style.symbol).tag(style)
@@ -221,11 +348,16 @@ struct EditorToolbar: View {
 
     // MARK: Pieces
 
-    private var divider: some View {
+    /// The gap between tools and between their options.
+    private func toolSpacing(_ tight: Bool) -> CGFloat {
+        tight ? 2 : 6
+    }
+
+    private func divider(tight: Bool) -> some View {
         Rectangle()
             .fill(Color.black.opacity(0.12))
             .frame(width: 1, height: 24)
-            .padding(.horizontal, 6)
+            .padding(.horizontal, tight ? 4 : 6)
     }
 
     private func selection(_ selected: Bool) -> some View {
