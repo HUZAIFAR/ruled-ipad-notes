@@ -13,6 +13,9 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
     private var cancellables = Set<AnyCancellable>()
     private var lastLayoutWidth: CGFloat = 0
+    /// False until the first layout has put the note back where it was left.
+    /// Saving the position before then would overwrite it with the top.
+    private var positionRestored = false
     private var isLoading = true
     private var hasUnsavedChanges = false
     private var saveWork: DispatchWorkItem?
@@ -92,12 +95,14 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     }
 
     /// Fit the page width to the screen. On rotation keep the same relative
-    /// zoom and the same spot of the note at the top of the screen.
+    /// zoom and the same spot of the note at the top of the screen. The first
+    /// layout opens the note where it was last showing (the top if it is new).
     private func relayoutForWidth(_ width: CGFloat) {
         let firstLayout = lastLayoutWidth == 0
         let oldFit = firstLayout ? 1 : lastLayoutWidth / PageLayout.canvasWidth
         let relativeZoom = firstLayout ? 1 : canvasView.zoomScale / oldFit
-        let topY = firstLayout ? 0 : canvasView.contentOffset.y / max(canvasView.zoomScale, 0.01)
+        let topY = firstLayout ? NoteViewState.position(for: model.noteID) ?? 0
+                               : canvasView.contentOffset.y / max(canvasView.zoomScale, 0.01)
         lastLayoutWidth = width
 
         let fit = width / PageLayout.canvasWidth
@@ -107,8 +112,10 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         updateContentSize()
         let maxY = max(0, canvasView.contentSize.height - canvasView.bounds.height)
         canvasView.contentOffset = CGPoint(x: -canvasView.contentInset.left,
-                                           y: min(maxY, topY * canvasView.zoomScale))
-        if !firstLayout { refreshInkTiles() }
+                                           y: min(maxY, max(0, topY * canvasView.zoomScale)))
+        positionRestored = true
+        // A note that opens part-way down is also a programmatic jump.
+        if !firstLayout || canvasView.contentOffset.y > 0 { refreshInkTiles() }
     }
 
     /// After a programmatic zoom change (rotation) PencilKit only redraws its ink
@@ -305,6 +312,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         let y = index == 0 ? 0 : (PageLayout.pageRect(index).minY - PageLayout.pageGap / 2) * z
         let maxY = max(0, canvasView.contentSize.height - canvasView.bounds.height)
         canvasView.setContentOffset(CGPoint(x: canvasView.contentOffset.x, y: min(max(0, y), maxY)), animated: animated)
+        // An animated jump is saved when its animation ends.
+        if !animated { savePosition() }
     }
 
     func goToFirstPage() {
@@ -367,6 +376,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     }
 
     @objc func flushSave() {
+        savePosition()
         saveWork?.cancel()
         saveWork = nil
         guard hasUnsavedChanges, !selection.isDragging else { return }
@@ -383,6 +393,32 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         updateContentSize()
         refreshPaper()
+    }
+
+    // The position is saved whenever scrolling or zooming settles, not only on
+    // close: reinstalling the app from Xcode kills it without any warning.
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate { savePosition() }
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        savePosition()
+    }
+
+    func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+        savePosition()
+    }
+
+    func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+        savePosition()
+    }
+
+    /// Remembers the top of the viewport in drawing coordinates, so the note
+    /// reopens here whatever the zoom or rotation was.
+    private func savePosition() {
+        guard positionRestored else { return }
+        NoteViewState.save(canvasView.contentOffset.y / max(canvasView.zoomScale, 0.01), for: model.noteID)
     }
 
     // MARK: Export & share

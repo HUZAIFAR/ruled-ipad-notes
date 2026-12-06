@@ -310,6 +310,7 @@ final class LibraryStore: ObservableObject {
     }
 
     private func removeFiles(for ids: [UUID]) {
+        NoteViewState.forget(ids)
         let urls = ids.flatMap { [drawingURL(for: $0), thumbnailURL(for: $0)] }
         ioQueue.async {
             for url in urls { try? FileManager.default.removeItem(at: url) }
