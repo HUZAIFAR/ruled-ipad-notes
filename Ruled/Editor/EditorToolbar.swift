@@ -178,16 +178,19 @@ struct EditorToolbar: View {
     private func tools(tight: Bool = false) -> some View {
         HStack(spacing: toolSpacing(tight)) {
             toolButton(.pen, icon: "pencil.tip", label: "Pen")
+            toolButton(.highlighter, icon: "highlighter", label: "Highlighter")
             toolButton(.eraser, icon: "eraser", label: "Eraser")
             toolButton(.box, icon: "rectangle.dashed", label: "Box select")
 
             divider(tight: tight)
 
-            // Each tool shows its own options. All share the pen's footprint, so
-            // the toolbar keeps its width (and its row layout) when the tool
-            // changes. The box hint is laid over it so its text can never widen it.
+            // Each tool shows its own options. All share the pen's footprint
+            // (the highlighter's is identical), so the toolbar keeps its width
+            // (and its row layout) when the tool changes. The box hint is laid
+            // over it so its text can never widen it.
             ZStack(alignment: .leading) {
-                penOptions(tight: tight).shown(model.tool == .pen)
+                inkOptions(.pen, tight: tight).shown(model.tool == .pen)
+                inkOptions(.highlighter, tight: tight).shown(model.tool == .highlighter)
                 eraserOptions(tight: tight).shown(model.tool == .eraser)
             }
             .overlay(alignment: .leading) {
@@ -196,38 +199,49 @@ struct EditorToolbar: View {
         }
     }
 
-    private func penOptions(tight: Bool) -> some View {
-        HStack(spacing: toolSpacing(tight)) {
-            ForEach(Array(PenColor.palette.enumerated()), id: \.element.id) { index, pen in
-                Button { model.select(color: index) } label: {
+    /// Colours and widths for the pen or the highlighter. Both have five
+    /// colours and four widths in the same frames, so they take the same room.
+    private func inkOptions(_ tool: EditorTool, tight: Bool) -> some View {
+        let pen = tool == .pen
+        let palette = pen ? PenColor.palette : Highlighter.palette
+        let widths = pen ? PenWidth.all : Highlighter.widths
+        let colorIndex = pen ? model.colorIndex : model.highlighterColorIndex
+        let widthIndex = pen ? model.widthIndex : model.highlighterWidthIndex
+        return HStack(spacing: toolSpacing(tight)) {
+            ForEach(Array(palette.enumerated()), id: \.element.id) { index, ink in
+                Button {
+                    if pen { model.select(color: index) } else { model.select(highlighterColor: index) }
+                } label: {
                     ZStack {
                         Circle()
-                            .strokeBorder(pen.color, lineWidth: model.colorIndex == index ? 2 : 0)
+                            .strokeBorder(ink.color, lineWidth: colorIndex == index ? 2 : 0)
                             .frame(width: 30, height: 30)
                         Circle()
-                            .fill(pen.color)
+                            .fill(ink.color)
                             .frame(width: 22, height: 22)
                     }
                     .frame(width: 32, height: 36)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(pen.name)
+                .accessibilityLabel(pen ? ink.name : "\(ink.name) highlighter")
             }
 
             divider(tight: tight)
 
-            ForEach(PenWidth.all) { width in
-                Button { model.select(width: width.id) } label: {
+            ForEach(widths) { width in
+                Button {
+                    if pen { model.select(width: width.id) } else { model.select(highlighterWidth: width.id) }
+                } label: {
                     Circle()
-                        .fill(model.penColor.color)
+                        .fill(palette[colorIndex].color)
                         .frame(width: width.dot, height: width.dot)
                         .frame(width: 32, height: 32)
-                        .background(selection(model.widthIndex == width.id))
+                        .background(selection(widthIndex == width.id))
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("\(width.name) pen")
+                .accessibilityLabel("\(width.name) \(pen ? "pen" : "highlighter")")
             }
         }
     }

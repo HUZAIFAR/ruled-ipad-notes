@@ -169,6 +169,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             model.$tool.map { _ in () }.eraseToAnyPublisher(),
             model.$colorIndex.map { _ in () }.eraseToAnyPublisher(),
             model.$widthIndex.map { _ in () }.eraseToAnyPublisher(),
+            model.$highlighterColorIndex.map { _ in () }.eraseToAnyPublisher(),
+            model.$highlighterWidthIndex.map { _ in () }.eraseToAnyPublisher(),
             model.$eraserMode.map { _ in () }.eraseToAnyPublisher(),
             model.$eraserSizeIndex.map { _ in () }.eraseToAnyPublisher(),
             model.$fingerDrawing.map { _ in () }.eraseToAnyPublisher(),
@@ -190,6 +192,11 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         switch tool {
         case .pen:
             canvasView.tool = PKInkingTool(.pen, color: model.penColor.uiColor, width: model.penWidth.points)
+        case .highlighter:
+            let ink = PKInkingTool.InkType.marker
+            let color = model.highlighterColor.uiColor.withAlphaComponent(Highlighter.opacity)
+            canvasView.tool = PKInkingTool(ink, color: color,
+                                           width: Self.clamp(model.highlighterWidth.points, to: ink.validWidthRange))
         case .eraser:
             let type: PKEraserTool.EraserType = model.eraserMode == .pixel ? .bitmap : .vector
             canvasView.tool = PKEraserTool(type, width: Self.clamp(model.eraserSize.points, to: type.validWidthRange))
@@ -231,7 +238,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         // Guard against both delegate methods firing for the same tap.
         guard Date().timeIntervalSince(lastPencilTap) > 0.25 else { return }
         lastPencilTap = Date()
-        model.togglePenEraser()
+        model.toggleEraser()
     }
 
     // MARK: Drawing changes
