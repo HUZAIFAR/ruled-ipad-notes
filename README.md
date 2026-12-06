@@ -6,15 +6,20 @@ A lined-paper handwriting notes app for iPad mini, inspired by Colla-style note 
 
 - **Three page styles**: Lined, Blank or Grid (squares for maths). Pick one in the New Note popup, or change it later in the ••• menu. Pages are A4-shaped and sized to the iPad mini's screen width. Pinch to zoom from 0.5× to 5×, and the paper stays crisp at any zoom.
 - **Endless scrolling pages.** A fresh blank page is added automatically when you write on the last page (up to 500 pages). You can also add or delete pages from the toolbar, and jump to the first page or to your last page with writing on it.
+- **Pages overview.** The page number in the toolbar (“3 / 6”) opens a grid of every page: tap one to jump there, or touch and hold it to insert a page after it or delete it. Both can be undone. **Insert Page After** is also in the ••• menu.
+- **Picks up where you left off.** A note reopens at the place you last scrolled to. When iPadOS restarts the app after it has been in the background, it comes back to the folder and note you were in; if the app is stopped while it is on screen (a reinstall from Xcode, for example), it starts at the top level.
 - **Folders inside folders.** Create, rename, move (long-press a card) and delete folders and notes. Deleting a folder deletes everything inside it.
+- **Search** by name from any folder. Results come from the whole library and show where each one lives.
 - **Pen**: 5 colours (black, blue, red, green, orange) × 4 thicknesses (fine, medium, bold, heavy).
+- **Highlighter**: 5 see-through colours (yellow, green, pink, blue, orange) × 4 thicknesses, remembered separately from the pen's.
 - **Eraser**: Pixel (erases only where you rub, the default) or Object (removes whole strokes), in 4 sizes. The options appear in the toolbar when the eraser is selected.
-- **Apple Pencil double-tap** flips between pen and eraser.
+- **Apple Pencil double-tap** flips between the eraser and the pen or highlighter, whichever you used last.
 - **Box select**: drag a box around ink, drag inside it to move, or use Duplicate / Delete. Everything is undoable.
 - **Share a note** as one **PDF** or **PNG images** (one per page) from the share button in the note, or as a PDF from the library (long-press it).
 - **Share a whole folder** (share button in the folder, or long-press a folder card) as a **folder of PDFs** that keeps its subfolders, or as a single **ZIP file**. At the top level this shares all your notes.
 - **Live to Mac**: share a note with one of your Claude Code sessions on your Mac as you write, or keep it offline. See below.
 - Autosaves about a second after you stop writing, and whenever you leave the note or the app.
+- Fits any window: in a narrow window the note's toolbar takes extra rows and its tools scroll sideways, and it keeps clear of the window controls.
 
 Pencil-only drawing is the default on a real iPad, so one finger scrolls and two fingers zoom. You can turn on **Draw with Finger** in the ••• menu.
 
@@ -57,7 +62,7 @@ and add `"Read(~/RuledLive/**)"` to `permissions.allow` in `~/.claude/settings.j
 
 ### Share a note
 
-In the same panel, under **Share this note with**, pick a Claude session (the list is your Claude Code sessions on the Mac from the last 30 days, most recently used first; **Show All** lists the rest), or **Off** to keep the note on the iPad. Each note remembers its choice. The dot on the button says how it's going:
+In the same panel, under **Share this note with**, pick a Claude session (the list is your Claude Code sessions on the Mac from the last 30 days, most recently used first; **Show All** lists the rest), or **Off** to keep the note on the iPad. Each note remembers its choice, and in the library a shared note's card shows the session's name. The dot on the button says how it's going:
 
 - no dot: this note is offline
 - green: up to date
@@ -109,7 +114,7 @@ Ruled/
   RuledApp.swift              app entry
   Model/                      folder tree + note metadata (library.json), ink files
   Library/                    folder grid, cards, move sheet
-  Editor/                     canvas, paper, toolbar, box selection
+  Editor/                     canvas, paper, toolbar, box selection, Pages overview
   Export/NoteExporter.swift   PDF and PNG rendering
   Live/                       Live to Mac
     LiveShareService.swift    finding Macs, the security code, which session each note goes to, sending
