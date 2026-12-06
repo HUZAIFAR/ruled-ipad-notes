@@ -5,6 +5,7 @@ struct EditorToolbar: View {
     let onClose: () -> Void
     let onRename: () -> Void
     let onDeletePage: () -> Void
+    let onShowPages: () -> Void
 
     /// The part of the toolbar's top-leading corner that the system covers:
     /// the window controls of a windowed app on iPadOS 26. Zero in full screen.
@@ -67,12 +68,13 @@ struct EditorToolbar: View {
     }
 
     /// A window too narrow for the portrait rows: the page buttons move into
-    /// the ••• menu, the title takes what is left and the tools scroll.
+    /// the ••• menu (the chip stays), the title takes what is left and the
+    /// tools scroll.
     private var narrowRows: some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
                 leading(titleWidth: nil)
-                actions(pages: .menu)
+                actions(pages: .chip)
             }
             .padding(.horizontal, 8)
             .padding(.leading, cornerPadding(rowTop: 0))
@@ -87,14 +89,17 @@ struct EditorToolbar: View {
     /// button in one row, so the buttons get a row of their own.
     private var narrowestRows: some View {
         VStack(spacing: 0) {
-            leading(titleWidth: nil)
-                .padding(.horizontal, 8)
-                .padding(.leading, cornerPadding(rowTop: 0))
-                .frame(height: 46)
+            HStack(spacing: 4) {
+                leading(titleWidth: nil)
+                pageChip
+            }
+            .padding(.horizontal, 8)
+            .padding(.leading, cornerPadding(rowTop: 0))
+            .frame(height: 46)
             HStack(spacing: 4) {
                 history
                 Spacer(minLength: 0)
-                actions(history: false, pages: .menu)
+                actions(history: false, pages: .none)
             }
             .padding(.horizontal, 8)
             .padding(.leading, cornerPadding(rowTop: 46))
@@ -139,9 +144,11 @@ struct EditorToolbar: View {
 
     // MARK: Groups
 
-    /// Which page controls a variant shows as buttons; the rest go in the ••• menu.
+    /// Which page controls a variant shows in its row of buttons: all of them,
+    /// only the chip, or none. First, Last and Add page go in the ••• menu
+    /// whenever they aren't buttons.
     private enum PageControls {
-        case buttons, menu
+        case buttons, chip, none
     }
 
     /// Back and the title. A nil `titleWidth` lets the title take all the room
@@ -283,13 +290,16 @@ struct EditorToolbar: View {
             if pages == .buttons {
                 iconButton("arrow.up.to.line", label: "First page", disabled: false) { model.canvas?.goToFirstPage() }
                     .padding(.leading, tight ? 6 : 8)
+                pageChip
                 iconButton("arrow.down.to.line", label: "Last page", disabled: false) { model.canvas?.goToLastPage() }
                 iconButton("doc.badge.plus", label: "Add page",
                            disabled: model.pageCount >= PageLayout.maxPages) { model.canvas?.addPage() }
+            } else if pages == .chip {
+                pageChip
             }
 
             Menu {
-                if pages == .menu {
+                if pages != .buttons {
                     Button { model.canvas?.goToFirstPage() } label: {
                         Label("First Page", systemImage: "arrow.up.to.line")
                     }
@@ -315,6 +325,10 @@ struct EditorToolbar: View {
                     Label("Draw with Finger", systemImage: "hand.draw")
                 }
                 Button { onRename() } label: { Label("Rename", systemImage: "pencil") }
+                Button { model.canvas?.insertPage(after: model.currentPage - 1) } label: {
+                    Label("Insert Page After Page \(model.currentPage)", systemImage: "plus.rectangle.on.rectangle")
+                }
+                .disabled(model.pageCount >= PageLayout.maxPages)
                 Button(role: .destructive) { onDeletePage() } label: {
                     Label("Delete Page \(model.currentPage)", systemImage: "trash")
                 }
@@ -347,6 +361,31 @@ struct EditorToolbar: View {
     }
 
     // MARK: Pieces
+
+    /// "3 / 6": where you are in the note. Opens the Pages overview.
+    private var pageChip: some View {
+        Button(action: onShowPages) {
+            // Sized for the widest text this note can show, so the toolbar
+            // doesn't shift (or change rows) as the page number changes.
+            Text("\(model.pageCount) / \(model.pageCount)")
+                .hidden()
+                .overlay { Text("\(model.currentPage) / \(model.pageCount)") }
+                .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                // Never squeezed: the row offers its buttons a share of the
+                // width before the title, and text gives way where icons can't.
+                .fixedSize()
+                .padding(.horizontal, 7)
+                .frame(height: 28)
+                .background(Capsule().fill(Color.black.opacity(0.06)))
+                .frame(height: 38)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Pages")
+        .accessibilityValue("Page \(model.currentPage) of \(model.pageCount)")
+    }
 
     /// The gap between tools and between their options.
     private func toolSpacing(_ tight: Bool) -> CGFloat {

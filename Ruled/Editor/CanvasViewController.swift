@@ -267,6 +267,9 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         if newPages != model.pageCount {
             model.pageCount = newPages
             updateContentSize()
+            // With a page gone the note may now end above where it was showing.
+            let maxY = max(0, canvasView.contentSize.height - canvasView.bounds.height)
+            if canvasView.contentOffset.y > maxY { canvasView.contentOffset.y = maxY }
         }
         canvasView.drawing = newDrawing
         refreshPaper()
@@ -329,9 +332,30 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         scrollToPage(page, animated: true)
     }
 
+    /// Adds a blank page after page `index` and pushes later pages down. A
+    /// stroke belongs to the page that holds its middle, as in `deletePage`.
+    func insertPage(after index: Int) {
+        guard model.pageCount < PageLayout.maxPages else { return }
+        let old = canvasView.drawing
+        let shift = CGAffineTransform(translationX: 0, y: PageLayout.pageStride)
+        let strokes = old.strokes.map { stroke -> PKStroke in
+            guard PageLayout.pageIndex(atY: stroke.renderBounds.midY) > index else { return stroke }
+            var s = stroke
+            s.transform = s.transform.concatenating(shift)
+            return s
+        }
+        selection.clear()
+        commit(PKDrawing(strokes: strokes), previous: old, pageCount: model.pageCount + 1, actionName: "Insert Page")
+        scrollToPage(index + 1, animated: true)
+    }
+
     /// Removes the page in the middle of the screen and pulls later pages up.
     func deleteCurrentPage() {
-        let index = model.currentPage - 1
+        deletePage(model.currentPage - 1)
+    }
+
+    /// Removes page `index` with its ink and pulls later pages up.
+    func deletePage(_ index: Int) {
         let old = canvasView.drawing
         let shift = CGAffineTransform(translationX: 0, y: -PageLayout.pageStride)
         var kept: [PKStroke] = []

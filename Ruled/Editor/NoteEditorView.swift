@@ -6,6 +6,7 @@ struct NoteEditorView: View {
     @State private var renaming = false
     @State private var renameText = ""
     @State private var confirmDeletePage = false
+    @State private var showPages = false
     @State private var showPageBadge = false
     @State private var hideBadgeWork: DispatchWorkItem?
 
@@ -18,7 +19,8 @@ struct NoteEditorView: View {
             EditorToolbar(model: model,
                           onClose: close,
                           onRename: { renameText = model.title; renaming = true },
-                          onDeletePage: { confirmDeletePage = true })
+                          onDeletePage: { confirmDeletePage = true },
+                          onShowPages: { showPages = true })
             ZStack(alignment: .bottom) {
                 CanvasRepresentable(model: model)
                     .ignoresSafeArea(edges: .bottom)
@@ -57,6 +59,9 @@ struct NoteEditorView: View {
             Button("Delete Page", role: .destructive) { model.canvas?.deleteCurrentPage() }
         } message: {
             Text("The ink on this page is removed and the pages after it move up. You can undo this.")
+        }
+        .sheet(isPresented: $showPages) {
+            PagesOverview(model: model)
         }
     }
 
