@@ -74,6 +74,10 @@ struct FolderView: View {
     @Binding var openNote: OpenNote?
     @EnvironmentObject private var store: LibraryStore
     @EnvironmentObject private var exporter: LibraryExporter
+    /// The session each note is shared with, for the badge on its card. Only
+    /// this part of the Live service is watched: watching all of it would
+    /// redraw the library on every sync while you write in a note.
+    @State private var sharedSessions: [String: ClaudeSession] = [:]
     @AppStorage("library.sort") private var sort: LibrarySort = .modified
 
     /// Searches the whole library, whichever folder this is.
@@ -116,7 +120,8 @@ struct FolderView: View {
                     Button { openNote = OpenNote(id: note.id) } label: {
                         NoteCard(note: note, version: store.thumbnailVersions[note.id] ?? 0,
                                  thumbnailURL: store.thumbnailURL(for: note.id),
-                                 location: searching ? store.locationName(of: note.folderID) : nil)
+                                 location: searching ? store.locationName(of: note.folderID) : nil,
+                                 sharedWith: sharedSessions[note.id.uuidString]?.title)
                     }
                     .buttonStyle(.plain)
                     .contextMenu { contextMenu(for: .note(note)) }
@@ -135,6 +140,7 @@ struct FolderView: View {
             }
         }
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search folders and notes")
+        .onReceive(LiveShareService.shared.$noteSessions) { sharedSessions = $0 }
         .background(Color(uiColor: .systemGroupedBackground))
         .navigationTitle(store.folder(folderID)?.name ?? "Notes")
         .navigationBarTitleDisplayMode(folderID == nil ? .large : .inline)

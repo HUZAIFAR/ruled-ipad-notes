@@ -67,6 +67,8 @@ struct NoteCard: View {
     let thumbnailURL: URL
     /// Search results show where the note lives instead of its date.
     var location: String?
+    /// Title of the Claude session this note is shared with live, if any.
+    var sharedWith: String?
     @State private var image: UIImage?
 
     var body: some View {
@@ -84,14 +86,33 @@ struct NoteCard: View {
             .aspectRatio(cardAspect, contentMode: .fit)
             .clipShape(RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.black.opacity(0.08)))
+            .overlay(alignment: .bottomLeading) {
+                if let sharedWith {
+                    Label(sharedWith, systemImage: "dot.radiowaves.left.and.right")
+                        .font(.caption2.weight(.medium))
+                        .lineLimit(1)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(.regularMaterial, in: Capsule())
+                        .padding(6)
+                }
+            }
             .shadow(color: .black.opacity(0.10), radius: 6, y: 3)
 
             CardCaption(title: note.title, subtitle: subtitle)
         }
         .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityText)
         .task(id: version) {
             image = ThumbnailCache.shared.image(for: note.id, url: thumbnailURL)
         }
+    }
+
+    private var accessibilityText: String {
+        var parts = [note.title, subtitle]
+        if let sharedWith { parts.append("Shared with \(sharedWith)") }
+        return parts.joined(separator: ", ")
     }
 
     private var subtitle: String {

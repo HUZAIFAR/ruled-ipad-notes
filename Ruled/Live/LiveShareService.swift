@@ -116,7 +116,8 @@ final class LiveShareService: ObservableObject {
     @Published private(set) var lastError: String?
 
     private weak var source: LiveNoteSource?
-    private var noteSessions: [String: ClaudeSession]
+    /// The Claude session each note is shared with, by note id; notes kept offline have none.
+    @Published private(set) var noteSessions: [String: ClaudeSession]
     private var sessionsTask: Task<Void, Never>?
     /// The Live panel is open, so keep the session list fresh.
     private var panelOpen = false
