@@ -5,7 +5,7 @@ A lined-paper handwriting notes app for iPad mini, inspired by Colla-style note 
 ## Features
 
 - **Three page styles**: Lined, Blank or Grid (squares for maths). Pick one in the New Note popup, or change it later in the ••• menu. Pages are A4-shaped and sized to the iPad mini's screen width. Pinch to zoom from 0.5× to 5×, and the paper stays crisp at any zoom.
-- **Endless scrolling pages.** A fresh blank page is added automatically when you write on the last page (up to 500 pages). You can also add or delete pages from the toolbar.
+- **Endless scrolling pages.** A fresh blank page is added automatically when you write on the last page (up to 500 pages). You can also add or delete pages from the toolbar, and jump to the first page or to your last page with writing on it.
 - **Folders inside folders.** Create, rename, move (long-press a card) and delete folders and notes. Deleting a folder deletes everything inside it.
 - **Pen**: 5 colours (black, blue, red, green, orange) × 4 thicknesses (fine, medium, bold, heavy).
 - **Eraser**: Pixel (erases only where you rub, the default) or Object (removes whole strokes), in 4 sizes. The options appear in the toolbar when the eraser is selected.

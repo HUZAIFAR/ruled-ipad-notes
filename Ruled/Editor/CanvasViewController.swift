@@ -302,9 +302,22 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
     func scrollToPage(_ index: Int, animated: Bool) {
         let z = canvasView.zoomScale
-        let y = (PageLayout.pageRect(index).minY - PageLayout.pageGap / 2) * z
+        let y = index == 0 ? 0 : (PageLayout.pageRect(index).minY - PageLayout.pageGap / 2) * z
         let maxY = max(0, canvasView.contentSize.height - canvasView.bounds.height)
         canvasView.setContentOffset(CGPoint(x: canvasView.contentOffset.x, y: min(max(0, y), maxY)), animated: animated)
+    }
+
+    func goToFirstPage() {
+        scrollToPage(0, animated: true)
+    }
+
+    /// The last page with writing on it. Ruled keeps a blank page after the
+    /// writing, so the very last page is rarely where you left off.
+    func goToLastPage() {
+        let ink = canvasView.drawing.bounds
+        let last = model.pageCount - 1
+        let page = ink.isNull || ink.isEmpty ? last : min(last, PageLayout.pageIndex(atY: ink.maxY))
+        scrollToPage(page, animated: true)
     }
 
     /// Removes the page in the middle of the screen and pulls later pages up.

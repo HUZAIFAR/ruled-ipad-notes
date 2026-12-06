@@ -8,9 +8,10 @@ struct EditorToolbar: View {
 
     var body: some View {
         // One row when it fits (landscape), two rows on a portrait iPad mini.
+        // The single row shows less of a long title, so landscape stays one row.
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 10) {
-                leading
+                leading(titleWidth: 140)
                 Spacer(minLength: 12)
                 tools
                 Spacer(minLength: 12)
@@ -21,7 +22,7 @@ struct EditorToolbar: View {
 
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
-                    leading
+                    leading(titleWidth: 220)
                     Spacer(minLength: 12)
                     actions
                 }
@@ -41,7 +42,7 @@ struct EditorToolbar: View {
 
     // MARK: Groups
 
-    private var leading: some View {
+    private func leading(titleWidth: CGFloat) -> some View {
         HStack(spacing: 6) {
             Button(action: onClose) {
                 Image(systemName: "chevron.backward")
@@ -55,7 +56,7 @@ struct EditorToolbar: View {
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
-                    .frame(maxWidth: 220, alignment: .leading)
+                    .frame(maxWidth: titleWidth, alignment: .leading)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Rename note")
@@ -167,6 +168,9 @@ struct EditorToolbar: View {
         HStack(spacing: 4) {
             iconButton("arrow.uturn.backward", label: "Undo", disabled: !model.canUndo) { model.canvas?.undo() }
             iconButton("arrow.uturn.forward", label: "Redo", disabled: !model.canRedo) { model.canvas?.redo() }
+            iconButton("arrow.up.to.line", label: "First page", disabled: false) { model.canvas?.goToFirstPage() }
+                .padding(.leading, 8)
+            iconButton("arrow.down.to.line", label: "Last page", disabled: false) { model.canvas?.goToLastPage() }
             iconButton("doc.badge.plus", label: "Add page",
                        disabled: model.pageCount >= PageLayout.maxPages) { model.canvas?.addPage() }
 
@@ -184,9 +188,6 @@ struct EditorToolbar: View {
                     Label("Draw with Finger", systemImage: "hand.draw")
                 }
                 Button { onRename() } label: { Label("Rename", systemImage: "pencil") }
-                Button { model.canvas?.scrollToPage(0, animated: true) } label: {
-                    Label("Go to First Page", systemImage: "arrow.up.to.line")
-                }
                 Button(role: .destructive) { onDeletePage() } label: {
                     Label("Delete Page \(model.currentPage)", systemImage: "trash")
                 }
