@@ -7,6 +7,9 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
     private unowned let host: CanvasViewController
     private var canvasView: PKCanvasView { host.canvasView }
 
+    /// Longest side, in pixels, of the picture that stands in for ink being moved.
+    private static let maxSnapshotSide: CGFloat = 4096
+
     /// A press with no delay, so the box starts the moment the Pencil lands.
     private let press = UILongPressGestureRecognizer()
     private let marquee = SelectionFrameView(style: .marquee)
@@ -211,10 +214,15 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         guard !moving.isEmpty else { clear(); return }
 
         // Lift the ink into a snapshot so dragging is smooth on long notes.
+        // A big selection seen zoomed in would need a picture far larger than
+        // the GPU allows (or a gigabyte of memory), so it's capped: while it
+        // moves it may look a little soft, and the real ink is sharp again on drop.
         let z = host.zoomScale
+        let sharp = canvasView.traitCollection.displayScale * z
+        let scale = min(sharp, Self.maxSnapshotSide / max(rect.width, rect.height, 1))
         var image: UIImage?
         UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
-            image = PKDrawing(strokes: moving).image(from: rect, scale: canvasView.traitCollection.displayScale * z)
+            image = PKDrawing(strokes: moving).image(from: rect, scale: scale)
         }
         let snapshot = UIImageView(image: image)
         snapshot.contentMode = .scaleToFill
