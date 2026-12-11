@@ -6,7 +6,7 @@ import UIKit
 /// lined pages are drawn by `PaperBackgroundView` behind the ink.
 final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPencilInteractionDelegate {
     let model: NoteEditorModel
-    let canvasView = PKCanvasView()
+    let canvasView: PKCanvasView = CatchingCanvasView()
     private let paperView = PaperBackgroundView()
     private lazy var selection = BoxSelection(host: self)
     private let noteUndoManager = UndoManager()
@@ -521,5 +521,32 @@ extension CanvasViewController: LiveNoteSource {
                             drawing: canvasView.drawing, pageCount: model.pageCount,
                             currentPage: max(1, min(model.currentPage, model.pageCount)),
                             editedAt: lastEdit)
+    }
+}
+
+// MARK: - Catching a coasting scroll
+
+/// A canvas that stops a coasting scroll the moment the Pencil (or a finger)
+/// lands, so the touch writes instead of being lost to the scroll. PencilKit
+/// won't start a stroke while the canvas is still moving, so the scroll is
+/// stopped during hit-testing, before any gesture recognizer sees the touch.
+private final class CatchingCanvasView: PKCanvasView {
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if event?.type == .touches, isDecelerating {
+            stopCoasting()
+        }
+        return super.hitTest(point, with: event)
+    }
+
+    /// Halts the scroll where it is. If it was bouncing past the top or the
+    /// end of the note, it settles at the edge instead of staying overscrolled.
+    private func stopCoasting() {
+        let inset = adjustedContentInset
+        let minX = -inset.left, minY = -inset.top
+        let maxX = max(minX, contentSize.width - bounds.width + inset.right)
+        let maxY = max(minY, contentSize.height - bounds.height + inset.bottom)
+        let stopped = CGPoint(x: min(max(contentOffset.x, minX), maxX),
+                              y: min(max(contentOffset.y, minY), maxY))
+        setContentOffset(stopped, animated: false)
     }
 }
