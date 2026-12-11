@@ -189,9 +189,11 @@ enum NoteExporter {
         for stroke in drawing.strokes {
             let b = stroke.renderBounds
             let first = PageLayout.pageIndex(atY: b.minY)
-            let last = PageLayout.pageIndex(atY: b.maxY)
+            let last = min(PageLayout.pageIndex(atY: b.maxY), PageLayout.maxPages - 1)
+            // Ink past the last page a note can have isn't exported (and an
+            // empty range would crash).
             guard first <= last else { continue }
-            for p in first...min(last, PageLayout.maxPages - 1) { pages.insert(p) }
+            for p in first...last { pages.insert(p) }
         }
         return pages
     }

@@ -35,8 +35,12 @@ enum PageLayout {
     }
 
     /// Index of the page whose slot (page plus the gap below it) contains `y`.
+    /// A position PencilKit can't place (a stroke with no bounds) counts as the
+    /// first page; converting it to an Int would crash.
     static func pageIndex(atY y: CGFloat) -> Int {
-        max(0, Int(floor((y - topMargin) / pageStride)))
+        let slot = floor((y - topMargin) / pageStride)
+        guard slot.isFinite else { return 0 }
+        return Int(min(max(0, slot), CGFloat(Int32.max)))
     }
 
     /// Smallest page count that still holds every stroke, plus one blank page
