@@ -9,6 +9,7 @@ A lined-paper handwriting notes app for iPad mini, inspired by Colla-style note 
 - **Pages overview.** The page number in the toolbar (“3 / 6”) opens a grid of every page: tap one to jump there, or touch and hold it to insert a page after it or delete it. Both can be undone. **Insert Page After** is also in the ••• menu.
 - **Picks up where you left off.** A note reopens at the place you last scrolled to. When iPadOS restarts the app after it has been in the background, it comes back to the folder and note you were in; if the app is stopped while it is on screen (a reinstall from Xcode, for example), it starts at the top level.
 - **Folders inside folders.** Create, rename, move (long-press a card) and delete folders and notes. Deleting a folder deletes everything inside it.
+- **Merge notes.** Tap the merge button in the library, then tap notes in the order you want them (they're numbered 1, 2, 3…), or **Select All** to take every note in the folder in its sort order. The merge is a new note with each one starting on a fresh page; the originals are kept.
 - **Search** by name from any folder. Results come from the whole library and show where each one lives.
 - **Pen**: 5 colours (black, blue, red, green, orange) × 4 thicknesses (fine, medium, bold, heavy).
 - **Highlighter**: 5 see-through colours (yellow, green, pink, blue, orange) × 4 thicknesses, remembered separately from the pen's.
