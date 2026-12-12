@@ -1,0 +1,38 @@
+import Foundation
+import ObjectiveC
+
+/// PencilKit reads all the handwriting on a canvas in the background, for
+/// Apple's auto-refine, proofreading and data detection. Ruled uses none of
+/// those, and on a long note the reading takes minutes of full CPU, a lot of
+/// memory and large disk writes, every time a note opens with ink PencilKit
+/// hasn't read yet (and after edits that replace the drawing).
+///
+/// There is no public switch, so this replaces the private method that starts
+/// the reading with one that does nothing. If a later iOS renames the method
+/// or changes its shape, nothing is replaced and PencilKit behaves as before.
+enum HandwritingRecognition {
+    private static let starters = [
+        "_initializeRecognitionForDrawingIfNecessary:",
+        "_initializeRecognitionForDrawingIfNecessary:withVisibleOnscreenStrokes:",
+        "_initializeRecognitionForDrawingIfNecessary:withVisibleOnscreenStrokes:createIfDrawingIfEmpty:",
+    ]
+
+    private static var done = false
+
+    /// Call once, on the main thread, before any canvas is made.
+    static func turnOff() {
+        guard !done else { return }
+        done = true
+        guard let cls = NSClassFromString("PKAttachmentView") else { return }
+        let nothing: @convention(block) (AnyObject) -> Void = { _ in }
+        let imp = imp_implementationWithBlock(nothing)
+        for name in starters {
+            let selector = NSSelectorFromString(name)
+            guard let method = class_getInstanceMethod(cls, selector),
+                  let types = method_getTypeEncoding(method),
+                  types.pointee == UInt8(ascii: "v") // returns nothing, so doing nothing is safe
+            else { continue }
+            method_setImplementation(method, imp)
+        }
+    }
+}
