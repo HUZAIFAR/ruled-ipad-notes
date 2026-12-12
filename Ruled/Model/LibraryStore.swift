@@ -358,6 +358,43 @@ final class LibraryStore: ObservableObject {
         }
     }
 
+    // MARK: Import
+
+    /// A folder with this name directly inside `parentID`, so a second import
+    /// fills the folders the first one made instead of making copies.
+    func childFolder(named name: String, in parentID: UUID?) -> Folder? {
+        let name = cleaned(name, fallback: "")
+        return index.folders.first { $0.parentID == parentID && $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame }
+    }
+
+    /// Ids, from the app they came from, of notes imported before.
+    var importedSourceIDs: Set<String> {
+        Set(index.notes.compactMap(\.sourceID))
+    }
+
+    /// Writes an imported note's ink and thumbnail, then lists it, keeping the
+    /// dates it had. Call off the main thread; the listing happens on main.
+    /// Like a merge, the note is listed only once its ink is on disk, so it can
+    /// never be opened (and saved over) while still empty.
+    func addImportedNote(title: String, drawing: PKDrawing, pageCount: Int, style: PaperStyle,
+                         created: Date?, modified: Date?, sourceID: String?, in folderID: UUID?) {
+        let id = UUID()
+        try? drawing.dataRepresentation().write(to: drawingURL(for: id), options: .atomic)
+        if let png = Self.renderThumbnail(for: drawing, style: style).pngData() {
+            try? png.write(to: thumbnailURL(for: id), options: .atomic)
+        }
+        DispatchQueue.main.sync {
+            let created = created ?? Date()
+            let note = NoteMeta(id: id, title: cleaned(title, fallback: "Untitled"), folderID: existing(folderID),
+                                created: created, modified: max(created, modified ?? created),
+                                pageCount: min(PageLayout.maxPages, max(1, pageCount)),
+                                paperStyle: style, sourceID: sourceID)
+            index.notes.append(note)
+            persist()
+            thumbnailVersions[id, default: 0] += 1
+        }
+    }
+
     // MARK: Helpers
 
     /// A folder id, or the top level if that folder has been deleted: nothing

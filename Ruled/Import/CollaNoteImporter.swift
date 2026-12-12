@@ -1,0 +1,114 @@
+import Foundation
+import UniformTypeIdentifiers
+
+/// Brings CollaNote notes into the library: pick the CollaNote folder (or any
+/// folders or `.cnote` notes inside it) and every note comes across as ink,
+/// filed in folders with the same names and nesting.
+///
+/// Notes imported before (matched by CollaNote's own note id) are skipped, and
+/// folders that already exist are filled rather than copied, so importing the
+/// same folder again only adds what is new.
+final class CollaNoteImporter: ObservableObject {
+    struct Summary {
+        var imported = 0
+        var skipped = 0
+        var failed: [String] = []
+        /// Imported notes that were written on a PDF, which isn't brought across.
+        var onPDF: [String] = []
+        var folders = 0
+    }
+
+    @Published private(set) var job: LibraryExporter.Job?
+    @Published var summary: Summary?
+
+    /// What the file picker offers: folders, plus CollaNote notes on their own.
+    static var pickerTypes: [UTType] {
+        [.folder, UTType(filenameExtension: "cnote") ?? .item]
+    }
+
+    func start(_ urls: [URL], into folderID: UUID?, store: LibraryStore) {
+        guard job == nil, !urls.isEmpty else { return }
+        job = LibraryExporter.Job(title: "Importing from CollaNote", detail: "Looking for notes…", progress: 0)
+        let known = store.importedSourceIDs
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
+            defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
+
+            var summary = Summary()
+            var known = known
+            let plan = urls.flatMap { Self.plan($0, path: []) }
+            for (i, item) in plan.enumerated() {
+                DispatchQueue.main.async {
+                    self?.job?.progress = Double(i) / Double(max(1, plan.count))
+                    self?.job?.detail = item.url.deletingPathExtension().lastPathComponent
+                }
+                autoreleasepool {
+                    do {
+                        let note = try CollaNoteReader.read(item.url)
+                        if let id = note.sourceID, known.contains(id) {
+                            summary.skipped += 1
+                            return
+                        }
+                        let parent = DispatchQueue.main.sync {
+                            Self.folder(for: item.path, under: folderID, store: store, made: &summary.folders)
+                        }
+                        let pages = max(note.pageCount, PageLayout.pagesNeeded(for: note.drawing.bounds) - 1)
+                        store.addImportedNote(title: note.name, drawing: note.drawing, pageCount: pages,
+                                              style: note.paper, created: note.created, modified: note.modified,
+                                              sourceID: note.sourceID, in: parent)
+                        if let id = note.sourceID { known.insert(id) }
+                        summary.imported += 1
+                        if note.pdfPageCount > 0 { summary.onPDF.append(note.name) }
+                    } catch {
+                        summary.failed.append(item.url.deletingPathExtension().lastPathComponent)
+                    }
+                }
+            }
+            DispatchQueue.main.async {
+                self?.job = nil
+                self?.summary = summary
+            }
+        }
+    }
+
+    // MARK: Walking the picked folders
+
+    private struct Item {
+        let url: URL
+        /// Folder names from the picked folder down to the note's folder.
+        let path: [String]
+    }
+
+    /// Every `.cnote` at or below `url`. A `.cnote` folder is a note, never
+    /// looked inside; folders with no notes anywhere below are left out.
+    private static func plan(_ url: URL, path: [String]) -> [Item] {
+        if isNote(url) { return [Item(url: url, path: path)] }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { return [] }
+        let folderPath = path + [url.lastPathComponent]
+        let children = (try? FileManager.default.contentsOfDirectory(
+            at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        return children
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            .flatMap { plan($0, path: folderPath) }
+    }
+
+    private static func isNote(_ url: URL) -> Bool {
+        url.pathExtension.lowercased() == "cnote"
+    }
+
+    /// The library folder for `path`, made where missing. Main thread only.
+    private static func folder(for path: [String], under root: UUID?, store: LibraryStore, made: inout Int) -> UUID? {
+        var parent = root
+        for name in path {
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let existing = store.childFolder(named: trimmed, in: parent) {
+                parent = existing.id
+            } else {
+                parent = store.createFolder(name: trimmed, in: parent).id
+                made += 1
+            }
+        }
+        return parent
+    }
+}

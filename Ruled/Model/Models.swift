@@ -47,6 +47,9 @@ struct NoteMeta: Codable, Identifiable, Hashable {
     var modified = Date()
     var pageCount = 1
     var paperStyle: PaperStyle = .lined
+    /// The id the note had in the app it was imported from, so importing the
+    /// same notes again skips the ones already here. Nil for notes made in Ruled.
+    var sourceID: String?
 }
 
 // Decoding lives in extensions so the memberwise initializers stay available.
@@ -75,6 +78,7 @@ extension NoteMeta {
         pageCount = try c.decodeIfPresent(Int.self, forKey: .pageCount) ?? 1
         // An unknown style written by a newer version falls back to lined.
         paperStyle = (try? c.decodeIfPresent(PaperStyle.self, forKey: .paperStyle)) ?? .lined
+        sourceID = try? c.decodeIfPresent(String.self, forKey: .sourceID)
     }
 }
 

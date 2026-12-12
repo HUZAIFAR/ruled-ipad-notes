@@ -8,6 +8,7 @@ struct OpenNote: Identifiable, Equatable {
 struct LibraryRootView: View {
     @EnvironmentObject private var store: LibraryStore
     @StateObject private var exporter = LibraryExporter()
+    @StateObject private var importer = CollaNoteImporter()
     @State private var path: [UUID] = []
     @State private var openNote: OpenNote?
     /// Where you were, kept per scene so a relaunch can come back to it: the
@@ -24,6 +25,7 @@ struct LibraryRootView: View {
                 }
         }
         .environmentObject(exporter)
+        .environmentObject(importer)
         // Search can delete the folder you are standing in, or one above it:
         // step back out to the nearest folder that still exists.
         .onChange(of: store.index.folders.map(\.id)) { _, ids in
@@ -40,7 +42,23 @@ struct LibraryRootView: View {
                 .transition(.opacity)
             }
         }
+        .overlay {
+            if let job = importer.job {
+                ZStack {
+                    Color.black.opacity(0.15).ignoresSafeArea()
+                    ExportProgressCard(job: job)
+                }
+                .transition(.opacity)
+            }
+        }
         .animation(.easeInOut(duration: 0.2), value: exporter.job == nil)
+        .animation(.easeInOut(duration: 0.2), value: importer.job == nil)
+        .alert(importer.summary.map(Self.importTitle) ?? "", isPresented: Binding(
+            get: { importer.summary != nil }, set: { if !$0 { importer.summary = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(importer.summary.map(Self.importMessage) ?? "")
+        }
         .alert("Couldn't export", isPresented: Binding(get: { exporter.errorMessage != nil },
                                                       set: { if !$0 { exporter.errorMessage = nil } })) {
             Button("OK", role: .cancel) {}
@@ -99,11 +117,43 @@ private enum LibraryItem: Identifiable, Equatable {
     }
 }
 
+extension LibraryRootView {
+    static func importTitle(_ s: CollaNoteImporter.Summary) -> String {
+        if s.imported == 0 && s.failed.isEmpty {
+            return s.skipped > 0 ? "Already Imported" : "No CollaNote Notes Found"
+        }
+        return s.imported == 1 ? "Imported 1 Note" : "Imported \(s.imported) Notes"
+    }
+
+    static func importMessage(_ s: CollaNoteImporter.Summary) -> String {
+        var lines: [String] = []
+        if s.imported == 0 && s.skipped == 0 && s.failed.isEmpty {
+            lines.append("Pick the CollaNote folder in On My iPad, or folders or notes inside it.")
+        }
+        if s.folders > 0 { lines.append(s.folders == 1 ? "1 folder was made." : "\(s.folders) folders were made.") }
+        if s.skipped > 0 {
+            lines.append(s.skipped == 1 ? "1 note was already here and was skipped."
+                         : "\(s.skipped) notes were already here and were skipped.")
+        }
+        if !s.onPDF.isEmpty {
+            lines.append("\(s.onPDF.count) \(s.onPDF.count == 1 ? "note was" : "notes were") written on a PDF. "
+                         + "The handwriting came across, but the PDF pages didn’t.")
+        }
+        if !s.failed.isEmpty {
+            let names = s.failed.prefix(5).joined(separator: ", ") + (s.failed.count > 5 ? "…" : "")
+            lines.append("Couldn’t read \(s.failed.count): \(names)")
+        }
+        return lines.joined(separator: "\n\n")
+    }
+}
+
 struct FolderView: View {
     let folderID: UUID?
     @Binding var openNote: OpenNote?
     @EnvironmentObject private var store: LibraryStore
     @EnvironmentObject private var exporter: LibraryExporter
+    @EnvironmentObject private var importer: CollaNoteImporter
+    @State private var pickingImport = false
     /// The session each note is shared with, for the badge on its card. Only
     /// this part of the Live service is watched: watching all of it would
     /// redraw the library on every sync while you write in a note.
@@ -249,6 +299,12 @@ struct FolderView: View {
                     .disabled(!hasNotes(in: folderID))
                     .accessibilityLabel(folderID == nil ? "Share all notes" : "Share this folder")
 
+                    Button { pickingImport = true } label: {
+                        Image(systemName: "square.and.arrow.down")
+                    }
+                    .disabled(importer.job != nil)
+                    .accessibilityLabel("Import from CollaNote")
+
                     Button {
                         mergeSelection = []
                         merging = true
@@ -284,6 +340,12 @@ struct FolderView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(mergeError ?? "")
+        }
+        .fileImporter(isPresented: $pickingImport, allowedContentTypes: CollaNoteImporter.pickerTypes,
+                      allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result {
+                importer.start(urls, into: folderID, store: store)
+            }
         }
         .alert("New Folder", isPresented: $newFolderPrompt) {
             TextField("Folder name", text: $newFolderName)
