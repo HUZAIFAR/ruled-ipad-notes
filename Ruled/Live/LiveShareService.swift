@@ -133,6 +133,18 @@ final class LiveShareService: ObservableObject {
     /// Last passes owed for notes that were closed or stopped sharing.
     private var finalJobs: [Job] = []
     private var firstUnsentChange: Date?
+    /// Fingerprints from the last pass and what they were worked out from.
+    /// Working them out reads every stroke of the note, so a pass where the
+    /// ink hasn't changed (a heartbeat, turning a page) reuses them.
+    private var fingerprintCache: (key: FingerprintKey, fingerprints: [Int: String])?
+
+    private struct FingerprintKey: Equatable {
+        let noteID: UUID
+        /// Moves on every change to the ink.
+        let editedAt: Date
+        let pageCount: Int
+        let style: PaperStyle
+    }
     private var retryDelay: TimeInterval = 2
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private let defaults = UserDefaults.standard
@@ -417,9 +429,17 @@ final class LiveShareService: ObservableObject {
             }
             let stored = hello.fields["pages"] as? [String: String] ?? [:]
             let drawing = snapshot.drawing, pageCount = snapshot.pageCount, style = snapshot.style
-            let fingerprints = await Task.detached(priority: .userInitiated) {
-                LivePages.fingerprints(of: drawing, pageCount: pageCount, style: style)
-            }.value
+            let key = FingerprintKey(noteID: snapshot.noteID, editedAt: snapshot.editedAt,
+                                     pageCount: pageCount, style: style)
+            let fingerprints: [Int: String]
+            if let cached = fingerprintCache, cached.key == key {
+                fingerprints = cached.fingerprints
+            } else {
+                fingerprints = await Task.detached(priority: .userInitiated) {
+                    LivePages.fingerprints(of: drawing, pageCount: pageCount, style: style)
+                }.value
+                fingerprintCache = (key, fingerprints)
+            }
             var queue = LivePages.sendOrder(pageCount: pageCount, current: snapshot.currentPage)
                 .filter { stored[String($0)] != fingerprints[$0] }
             pagesLeft = queue.count
