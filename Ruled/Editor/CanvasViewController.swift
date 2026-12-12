@@ -26,6 +26,9 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     init(model: NoteEditorModel) {
         self.model = model
         super.init(nibName: nil, bundle: nil)
+        // A box move or page edit keeps two whole copies of the note for undo;
+        // without a limit a long session holds hundreds of them.
+        noteUndoManager.levelsOfUndo = 50
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
