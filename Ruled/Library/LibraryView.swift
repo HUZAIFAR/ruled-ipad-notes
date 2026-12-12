@@ -123,6 +123,15 @@ struct FolderView: View {
     @State private var deleteTarget: LibraryItem?
     @State private var moveTarget: LibraryItem?
 
+    /// Merge mode: tapping a note adds it to (or takes it out of) the merge,
+    /// and the notes merge in the order they were tapped.
+    @State private var merging = false
+    @State private var mergeSelection: [UUID] = []
+    @State private var mergeNamePrompt = false
+    @State private var mergeName = ""
+    @State private var mergeInProgress = false
+    @State private var mergeError: String?
+
     private let columns = [GridItem(.adaptive(minimum: 150, maximum: 210), spacing: 26, alignment: .top)]
 
     var body: some View {
@@ -134,7 +143,11 @@ struct FolderView: View {
         ScrollView {
             LazyVGrid(columns: columns, alignment: .leading, spacing: 30) {
                 if !searching {
+                    // Stays in merge mode, dimmed, so the notes don't shift
+                    // under your finger as the mode starts.
                     NewNoteCard { createNote() }
+                        .disabled(merging)
+                        .opacity(merging ? 0.4 : 1)
                 }
 
                 ForEach(folders) { folder in
@@ -143,22 +156,42 @@ struct FolderView: View {
                                    location: searching ? store.locationName(of: folder.parentID) : nil)
                     }
                     .buttonStyle(.plain)
-                    .contextMenu { contextMenu(for: .folder(folder)) }
+                    .disabled(merging)
+                    .opacity(merging ? 0.4 : 1)
+                    .contextMenu { if !merging { contextMenu(for: .folder(folder)) } }
                 }
 
                 ForEach(notes) { note in
-                    Button { openNote = OpenNote(id: note.id) } label: {
+                    Button {
+                        if merging { toggleMerge(note.id) } else { openNote = OpenNote(id: note.id) }
+                    } label: {
                         NoteCard(note: note, version: store.thumbnailVersions[note.id] ?? 0,
                                  thumbnailURL: store.thumbnailURL(for: note.id),
                                  location: searching ? store.locationName(of: note.folderID) : nil,
                                  sharedWith: sharedSessions[note.id.uuidString]?.title)
+                        .overlay(alignment: .topTrailing) {
+                            if merging { MergeBadge(position: mergeSelection.firstIndex(of: note.id).map { $0 + 1 }) }
+                        }
                     }
                     .buttonStyle(.plain)
-                    .contextMenu { contextMenu(for: .note(note)) }
+                    .accessibilityValue(mergePositionLabel(note.id))
+                    .contextMenu { if !merging { contextMenu(for: .note(note)) } }
                 }
             }
             .padding(.horizontal, 28)
             .padding(.top, 12)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if merging {
+                    Text(mergeSelection.isEmpty
+                         ? "Tap notes in the order you want them merged, or Select All."
+                         : "\(mergeSelection.count) selected. They merge in the numbered order, each starting on a new page.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 28)
+                        .padding(.top, 8)
+                }
+            }
             .padding(.bottom, 40)
 
             if folders.isEmpty && notes.isEmpty {
@@ -176,36 +209,81 @@ struct FolderView: View {
         .navigationBarTitleDisplayMode(folderID == nil ? .large : .inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Menu {
-                    Picker("Sort By", selection: $sort) {
-                        ForEach(LibrarySort.allCases) { Text($0.label).tag($0) }
+                if merging {
+                    let allPicked = !notes.isEmpty && notes.allSatisfy { mergeSelection.contains($0.id) }
+                    Button(allPicked ? "Deselect All" : "Select All") {
+                        if allPicked {
+                            mergeSelection = []
+                        } else {
+                            // Notes already picked keep their places; the rest
+                            // follow in the order the library shows them.
+                            mergeSelection += notes.map(\.id).filter { !mergeSelection.contains($0) }
+                        }
                     }
-                } label: {
-                    Image(systemName: "arrow.up.arrow.down")
-                }
-                .accessibilityLabel("Sort")
+                    .disabled(notes.isEmpty)
 
-                Menu {
-                    shareFolderButtons(folderID)
-                } label: {
-                    Image(systemName: "square.and.arrow.up")
-                }
-                .disabled(!hasNotes(in: folderID))
-                .accessibilityLabel(folderID == nil ? "Share all notes" : "Share this folder")
+                    Button("Cancel") { endMerge() }
 
-                Button {
-                    newFolderName = ""
-                    newFolderPrompt = true
-                } label: {
-                    Image(systemName: "folder.badge.plus")
-                }
-                .accessibilityLabel("New Folder")
+                    Button {
+                        mergeName = defaultMergeName()
+                        mergeNamePrompt = true
+                    } label: {
+                        Text(mergeSelection.count >= 2 ? "Merge \(mergeSelection.count)" : "Merge").bold()
+                    }
+                    .disabled(mergeSelection.count < 2 || mergeInProgress)
+                } else {
+                    Menu {
+                        Picker("Sort By", selection: $sort) {
+                            ForEach(LibrarySort.allCases) { Text($0.label).tag($0) }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down")
+                    }
+                    .accessibilityLabel("Sort")
 
-                Button { createNote() } label: {
-                    Image(systemName: "square.and.pencil")
+                    Menu {
+                        shareFolderButtons(folderID)
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .disabled(!hasNotes(in: folderID))
+                    .accessibilityLabel(folderID == nil ? "Share all notes" : "Share this folder")
+
+                    Button {
+                        mergeSelection = []
+                        merging = true
+                    } label: {
+                        Image(systemName: "arrow.triangle.merge")
+                    }
+                    .disabled(store.index.notes.count < 2)
+                    .accessibilityLabel("Merge Notes")
+
+                    Button {
+                        newFolderName = ""
+                        newFolderPrompt = true
+                    } label: {
+                        Image(systemName: "folder.badge.plus")
+                    }
+                    .accessibilityLabel("New Folder")
+
+                    Button { createNote() } label: {
+                        Image(systemName: "square.and.pencil")
+                    }
+                    .accessibilityLabel("New Note")
                 }
-                .accessibilityLabel("New Note")
             }
+        }
+        .alert("Merge \(mergeSelection.count) Notes", isPresented: $mergeNamePrompt) {
+            TextField("Name", text: $mergeName)
+            Button("Cancel", role: .cancel) {}
+            Button("Merge") { performMerge() }
+        } message: {
+            Text("A new note is made with the notes one after another. The originals are kept.")
+        }
+        .alert("Couldn’t Merge", isPresented: Binding(get: { mergeError != nil }, set: { if !$0 { mergeError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(mergeError ?? "")
         }
         .alert("New Folder", isPresented: $newFolderPrompt) {
             TextField("Folder name", text: $newFolderName)
@@ -254,6 +332,48 @@ struct FolderView: View {
 
     private func createNote() {
         showNewNote = true
+    }
+
+    // MARK: Merge
+
+    private func toggleMerge(_ id: UUID) {
+        if let i = mergeSelection.firstIndex(of: id) {
+            mergeSelection.remove(at: i)
+        } else {
+            mergeSelection.append(id)
+        }
+    }
+
+    private func mergePositionLabel(_ id: UUID) -> String {
+        guard merging else { return "" }
+        guard let i = mergeSelection.firstIndex(of: id) else { return "Not selected" }
+        return "Selected, number \(i + 1)"
+    }
+
+    private func defaultMergeName() -> String {
+        let titles = mergeSelection.compactMap { store.note($0)?.title }
+        guard let first = titles.first else { return "Merged" }
+        return titles.count == 2 ? "\(first) + \(titles[1])" : "\(first) + \(titles.count - 1) more"
+    }
+
+    private func endMerge() {
+        merging = false
+        mergeSelection = []
+    }
+
+    private func performMerge() {
+        guard mergeSelection.count >= 2, !mergeInProgress else { return }
+        mergeInProgress = true
+        store.mergeNotes(mergeSelection, title: mergeName, in: folderID) { result in
+            mergeInProgress = false
+            switch result {
+            case .success(let note):
+                endMerge()
+                openNote = OpenNote(id: note.id)
+            case .failure(.tooManyPages(let pages)):
+                mergeError = "Together these notes have \(pages) pages; a note can have at most \(PageLayout.maxPages). Merge fewer notes."
+            }
+        }
     }
 
     private func hasNotes(in folderID: UUID?) -> Bool {

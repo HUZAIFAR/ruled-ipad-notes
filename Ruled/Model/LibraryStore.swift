@@ -241,6 +241,69 @@ final class LibraryStore: ObservableObject {
         return copy
     }
 
+    // MARK: Merging
+
+    /// Pages a merged note takes from one note: up to its last page with ink,
+    /// so the blank page the editor keeps at the end doesn't leave a gap
+    /// between notes. A note with no ink still takes one page.
+    static func mergedPageSpan(of drawing: PKDrawing) -> Int {
+        let bounds = drawing.bounds
+        guard !bounds.isNull, !bounds.isEmpty else { return 1 }
+        return PageLayout.pageIndex(atY: bounds.maxY) + 1
+    }
+
+    enum MergeError: Error { case tooManyPages(Int) }
+
+    /// Makes a new note holding the given notes one after another, in that
+    /// order, each starting on a fresh page. The originals are left as they
+    /// are. The new note goes in `folderID` with the first note's paper.
+    /// Calls `completion` on the main thread with the new note, or an error.
+    func mergeNotes(_ ids: [UUID], title: String, in folderID: UUID?,
+                    completion: @escaping (Result<NoteMeta, MergeError>) -> Void) {
+        let ids = ids.filter { note($0) != nil }
+        guard ids.count >= 2, let first = note(ids[0]) else { return }
+        let folderID = existing(folderID)
+        let style = first.paperStyle
+        let newID = UUID()
+        let drawingURL = drawingURL(for: newID)
+        let thumbURL = thumbnailURL(for: newID)
+        let sourceURLs = ids.map { self.drawingURL(for: $0) }
+
+        // The io queue is serial, so any save still on its way lands first.
+        ioQueue.async { [weak self] in
+            var merged = PKDrawing()
+            var pages = 0
+            for url in sourceURLs {
+                let drawing = (try? Data(contentsOf: url)).flatMap { try? PKDrawing(data: $0) } ?? PKDrawing()
+                let offset = CGFloat(pages) * PageLayout.pageStride
+                merged.append(drawing.transformed(using: CGAffineTransform(translationX: 0, y: offset)))
+                pages += Self.mergedPageSpan(of: drawing)
+                if pages > PageLayout.maxPages { break }
+            }
+            guard pages <= PageLayout.maxPages else {
+                DispatchQueue.main.async { completion(.failure(.tooManyPages(pages))) }
+                return
+            }
+            // Ink and thumbnail are on disk before the note is listed, so it
+            // can never be opened (and saved over) while still empty.
+            try? merged.dataRepresentation().write(to: drawingURL, options: .atomic)
+            if let png = Self.renderThumbnail(for: merged, style: style).pngData() {
+                try? png.write(to: thumbURL, options: .atomic)
+            }
+            let pageCount = min(PageLayout.maxPages, pages + 1)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let note = NoteMeta(id: newID, title: self.cleaned(title, fallback: first.title),
+                                    folderID: self.existing(folderID), pageCount: pageCount, paperStyle: style)
+                self.index.notes.append(note)
+                self.touchFolder(note.folderID)
+                self.persist()
+                self.thumbnailVersions[newID, default: 0] += 1
+                completion(.success(note))
+            }
+        }
+    }
+
     // MARK: Ink
 
     func drawingURL(for id: UUID) -> URL { notesURL.appendingPathComponent("\(id.uuidString).drawing") }

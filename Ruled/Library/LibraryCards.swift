@@ -155,3 +155,27 @@ private struct CardCaption: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
+
+/// The circle on a note card in merge mode: its place in the merge, or an
+/// empty ring when it isn't picked.
+struct MergeBadge: View {
+    let position: Int?
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(position == nil ? Color.white.opacity(0.85) : Color.accentColor)
+            Circle()
+                .strokeBorder(position == nil ? Color.secondary.opacity(0.6) : Color.white, lineWidth: 2)
+            if let position {
+                Text("\(position)")
+                    .font(.system(size: 15, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
+            }
+        }
+        .frame(width: 30, height: 30)
+        .shadow(color: .black.opacity(0.15), radius: 3, y: 1)
+        .padding(8)
+        .accessibilityHidden(true)
+    }
+}
