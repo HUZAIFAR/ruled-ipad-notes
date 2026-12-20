@@ -89,6 +89,7 @@ final class NoteEditorModel: ObservableObject {
     let initialDrawing: PKDrawing
     let initialStickies: [StickyNote]
     let initialTextBoxes: [PageTextBox]
+    let initialImages: [PageImage]
     let hasPDF: Bool
     let pdfURL: URL?
 
@@ -132,6 +133,8 @@ final class NoteEditorModel: ObservableObject {
 
     // Visibility & overlays
     @Published var rulerActive = false
+    @Published var arrangingImages = false
+    @Published var imageCount = 0
     @Published var annotationsHidden = false
     @Published var stickiesHidden = false
     @Published var stickyCount: Int
@@ -188,6 +191,9 @@ final class NoteEditorModel: ObservableObject {
         let stickies = store.loadStickies(for: note.id)
         initialStickies = stickies
         initialTextBoxes = store.loadTextBoxes(for: note.id)
+        let imgs = store.loadPageImages(for: note.id)
+        initialImages = imgs
+        imageCount = imgs.count
         stickyCount = stickies.count
         let minPages = max(note.pageCount, note.pdfPageMap?.count ?? 1)
         pageCount = max(minPages, PageLayout.pagesNeeded(for: drawing.bounds))

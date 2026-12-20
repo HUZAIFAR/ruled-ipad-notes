@@ -1,5 +1,6 @@
 import Combine
 import PencilKit
+import PhotosUI
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
 
@@ -15,6 +16,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private lazy var space = InsertSpace(host: self)
     private lazy var stickyOverlay = StickyNotesOverlay(host: self)
     private lazy var textOverlay = TextBoxesOverlay(host: self)
+    private lazy var imagesDisplay = PageImagesDisplayView(host: self, folderURL: model.store.imagesFolderURL(for: model.noteID))
+    private lazy var imagesEditOverlay = PageImagesEditOverlay(host: self)
     private lazy var laser = LaserPointer(host: self)
     private let holdObserver = ShapeHoldObserver()
     private let noteUndoManager = UndoManager()
@@ -85,11 +88,31 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         canvasView.delegate = self
         lastEdit = model.store.note(model.noteID)?.modified ?? Date()
 
-        // Paper / PDF sits behind the transparent canvas.
+        // Paper / PDF sits behind images, which sit behind transparent ink canvas.
         paperView.frame = view.bounds
         paperView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(paperView)
+
+        imagesDisplay.frame = view.bounds
+        imagesDisplay.setItems(model.initialImages)
+        view.addSubview(imagesDisplay)
+
         view.addSubview(canvasView)
+
+        imagesEditOverlay.frame = view.bounds
+        imagesEditOverlay.setItems(model.initialImages)
+        imagesEditOverlay.onChange = { [weak self] items in
+            guard let self else { return }
+            self.imagesDisplay.setItems(items)
+            self.model.imageCount = items.count
+            self.model.store.savePageImages(items, for: self.model.noteID)
+            self.scheduleSave()
+        }
+        imagesEditOverlay.onDelete = { [weak self] removed in
+            guard let self else { return }
+            self.model.store.deletePageImageFile(removed.fileName, for: self.model.noteID)
+        }
+        view.addSubview(imagesEditOverlay)
 
         // Typed text boxes sit above ink and below sticky notes.
         textOverlay.frame = view.bounds
@@ -205,6 +228,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                          pdfBackdrop: pdfBackdrop,
                          pdfPageMap: model.pdfPageMap)
         selection.layout()
+        imagesDisplay.setNeedsDisplay()
+        imagesEditOverlay.layoutHandles()
         textOverlay.layoutBoxes()
         stickyOverlay.layoutNotes()
 
@@ -232,6 +257,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             model.$annotationsHidden.map { _ in () }.eraseToAnyPublisher(),
             model.$stickiesHidden.map { _ in () }.eraseToAnyPublisher(),
             model.$rulerActive.map { _ in () }.eraseToAnyPublisher(),
+            model.$arrangingImages.map { _ in () }.eraseToAnyPublisher(),
         ]
         Publishers.MergeMany(changes)
             .receive(on: DispatchQueue.main)
@@ -268,6 +294,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
     private func applyAnnotationsVisibility() {
         let hide = model.annotationsHidden
+        imagesDisplay.areHidden = hide
+        imagesEditOverlay.isEditing = model.arrangingImages && !hide
         stickyOverlay.areHidden = hide || model.stickiesHidden
         textOverlay.areHidden = hide
         guard hide != wasAnnotationsHidden else { return }
@@ -521,6 +549,50 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         LiveShareService.shared.noteDidChange()
     }
 
+    func pickImage() {
+        var config = PHPickerConfiguration()
+        config.filter = .images
+        config.selectionLimit = 1
+        let picker = PHPickerViewController(configuration: config)
+        picker.delegate = self
+        present(picker, animated: true)
+    }
+
+    func insertImage(_ image: UIImage) {
+        if model.annotationsHidden { model.annotationsHidden = false }
+        let id = UUID()
+        let fileName = "\(id.uuidString).png"
+        model.store.writePageImageData(image, fileName: fileName, for: model.noteID)
+
+        let z = max(zoomScale, 0.01)
+        let centerCanvas = CGPoint(x: canvasView.bounds.midX / z, y: canvasView.bounds.midY / z)
+        let page = min(max(0, PageLayout.pageIndex(atY: centerCanvas.y)), model.pageCount - 1)
+        let pageRect = PageLayout.pageRect(page)
+
+        let maxW: CGFloat = 360
+        let maxH: CGFloat = 360
+        let aspect = image.size.width / max(image.size.height, 1)
+        var w = maxW
+        var h = w / max(aspect, 0.1)
+        if h > maxH { h = maxH; w = h * aspect }
+
+        var item = PageImage(id: id, pageIndex: page,
+                             x: centerCanvas.x - pageRect.minX - w / 2,
+                             y: centerCanvas.y - pageRect.minY - h / 2,
+                             width: w, height: h, fileName: fileName)
+        item.clampToPage()
+        var list = imagesDisplay.items
+        list.append(item)
+        imagesDisplay.cacheImage(image, for: id)
+        imagesDisplay.setItems(list)
+        imagesEditOverlay.setItems(list)
+        model.imageCount = list.count
+        model.store.savePageImages(list, for: model.noteID)
+        model.arrangingImages = true
+        model.showToast("Drag to place image")
+        scheduleSave()
+    }
+
     func addTextBox() {
         if model.annotationsHidden { model.annotationsHidden = false }
         let z = max(zoomScale, 0.01)
@@ -643,6 +715,14 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             if copy.pageIndex > index { copy.pageIndex += 1 }
             return copy
         }
+        let shiftedImages = imagesDisplay.items.map { img -> PageImage in
+            var copy = img
+            if copy.pageIndex > index { copy.pageIndex += 1 }
+            return copy
+        }
+        imagesDisplay.setItems(shiftedImages)
+        imagesEditOverlay.setItems(shiftedImages)
+        model.store.savePageImages(shiftedImages, for: model.noteID)
         textOverlay.setBoxes(shiftedBoxes)
         model.store.saveTextBoxes(shiftedBoxes, for: model.noteID)
 
@@ -694,6 +774,19 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             if copy.pageIndex > index { copy.pageIndex -= 1 }
             return copy
         }
+        let shiftedImages = imagesDisplay.items.compactMap { img -> PageImage? in
+            if img.pageIndex == index {
+                model.store.deletePageImageFile(img.fileName, for: model.noteID)
+                return nil
+            }
+            var copy = img
+            if copy.pageIndex > index { copy.pageIndex -= 1 }
+            return copy
+        }
+        imagesDisplay.setItems(shiftedImages)
+        imagesEditOverlay.setItems(shiftedImages)
+        model.imageCount = shiftedImages.count
+        model.store.savePageImages(shiftedImages, for: model.noteID)
         textOverlay.setBoxes(shiftedBoxes)
         model.store.saveTextBoxes(shiftedBoxes, for: model.noteID)
 
@@ -801,6 +894,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         let drawing = format == .pdfClean ? PKDrawing() : activeDrawing
         let stickies = format == .pdfClean ? [] : stickyOverlay.notes
         let textBoxes = format == .pdfClean ? [] : textOverlay.boxes
+        let pageImages = format == .pdfClean ? [] : imagesDisplay.items
+        let imagesFolder = model.store.imagesFolderURL(for: model.noteID)
         let title = model.title
         let style = model.paperStyle
         let paperColor = model.paperColor
@@ -825,6 +920,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                                                      pdfPageMap: pdfPageMap,
                                                      stickies: stickies,
                                                      textBoxes: textBoxes,
+                                                     pageImages: pageImages,
+                                                     imagesFolder: imagesFolder,
                                                      pageCount: model.hasPDF ? pageCount : nil,
                                                      progress: progress)]
                 case .png:
@@ -836,6 +933,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                                                      pdfPageMap: pdfPageMap,
                                                      stickies: stickies,
                                                      textBoxes: textBoxes,
+                                                     pageImages: pageImages,
+                                                     imagesFolder: imagesFolder,
                                                      pageCount: model.hasPDF ? pageCount : nil,
                                                      progress: progress)
                 }
@@ -872,6 +971,22 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         let alert = UIAlertController(title: title, message: error.localizedDescription, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "OK", style: .default))
         present(alert, animated: true)
+    }
+}
+
+// MARK: - PHPickerViewControllerDelegate
+
+extension CanvasViewController: PHPickerViewControllerDelegate {
+    func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+        picker.dismiss(animated: true)
+        guard let provider = results.first?.itemProvider,
+              provider.canLoadObject(ofClass: UIImage.self) else { return }
+        provider.loadObject(ofClass: UIImage.self) { [weak self] obj, _ in
+            guard let image = obj as? UIImage else { return }
+            DispatchQueue.main.async {
+                self?.insertImage(image)
+            }
+        }
     }
 }
 

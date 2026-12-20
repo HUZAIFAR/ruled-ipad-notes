@@ -168,6 +168,9 @@ struct EditorToolbar: View {
             toolIcon("textbox", label: "Add text box", selected: false) {
                 model.canvas?.addTextBox()
             }
+            toolIcon("photo.badge.plus", label: "Insert image", selected: false) {
+                model.canvas?.pickImage()
+            }
             toolIcon("note.text.badge.plus", label: "Add sticky note", selected: false) {
                 model.canvas?.addStickyNote()
             }
@@ -432,6 +435,11 @@ struct EditorToolbar: View {
                 } label: {
                     Label("Sticky Notes", systemImage: "note.text")
                 }
+
+                Toggle(isOn: $model.arrangingImages) {
+                    Label("Arrange Images", systemImage: "photo.on.rectangle.angled")
+                }
+                .disabled(model.imageCount == 0)
 
                 Toggle(isOn: $model.rulerActive) {
                     Label("Ruler", systemImage: "ruler")

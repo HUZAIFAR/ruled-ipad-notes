@@ -12,6 +12,7 @@ import UIKit
 ///       PDFs/<id>.pdf           optional imported PDF background per note
 ///       Stickies/<id>.json      optional collapsible Post-It notes per note
 ///       TextBoxes/<id>.json     optional typed text boxes per note
+///       Images/<id>/            optional inserted photos/diagrams per note
 ///       Thumbnails/<id>.png     first-page preview for the library grid
 final class LibraryStore: ObservableObject {
     @Published private(set) var index = LibraryIndex()
@@ -23,6 +24,7 @@ final class LibraryStore: ObservableObject {
     let pdfsURL: URL
     let stickiesURL: URL
     let textBoxesURL: URL
+    let imagesURL: URL
     let thumbnailsURL: URL
     private var indexURL: URL { rootURL.appendingPathComponent("library.json") }
     private let ioQueue = DispatchQueue(label: "ruled.library.io", qos: .utility)
@@ -34,8 +36,9 @@ final class LibraryStore: ObservableObject {
         pdfsURL = self.rootURL.appendingPathComponent("PDFs", isDirectory: true)
         stickiesURL = self.rootURL.appendingPathComponent("Stickies", isDirectory: true)
         textBoxesURL = self.rootURL.appendingPathComponent("TextBoxes", isDirectory: true)
+        imagesURL = self.rootURL.appendingPathComponent("Images", isDirectory: true)
         thumbnailsURL = self.rootURL.appendingPathComponent("Thumbnails", isDirectory: true)
-        for dir in [self.rootURL, notesURL, pdfsURL, stickiesURL, textBoxesURL, thumbnailsURL] {
+        for dir in [self.rootURL, notesURL, pdfsURL, stickiesURL, textBoxesURL, imagesURL, thumbnailsURL] {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
         load()
@@ -264,7 +267,8 @@ final class LibraryStore: ObservableObject {
         var pairs = [(drawingURL(for: id), drawingURL(for: copy.id)),
                      (thumbnailURL(for: id), thumbnailURL(for: copy.id)),
                      (stickiesURL(for: id), stickiesURL(for: copy.id)),
-                     (textBoxesURL(for: id), textBoxesURL(for: copy.id))]
+                     (textBoxesURL(for: id), textBoxesURL(for: copy.id)),
+                     (imagesFolderURL(for: id), imagesFolderURL(for: copy.id))]
         if original.hasPDF {
             pairs.append((pdfURL(for: id), pdfURL(for: copy.id)))
         }
@@ -346,6 +350,8 @@ final class LibraryStore: ObservableObject {
     func pdfURL(for id: UUID) -> URL { pdfsURL.appendingPathComponent("\(id.uuidString).pdf") }
     func stickiesURL(for id: UUID) -> URL { stickiesURL.appendingPathComponent("\(id.uuidString).json") }
     func textBoxesURL(for id: UUID) -> URL { textBoxesURL.appendingPathComponent("\(id.uuidString).json") }
+    func imagesFolderURL(for id: UUID) -> URL { imagesURL.appendingPathComponent(id.uuidString, isDirectory: true) }
+    func imagesIndexURL(for id: UUID) -> URL { imagesFolderURL(for: id).appendingPathComponent("images.json") }
     func thumbnailURL(for id: UUID) -> URL { thumbnailsURL.appendingPathComponent("\(id.uuidString).png") }
 
     enum PDFImportError: LocalizedError {
@@ -458,6 +464,48 @@ final class LibraryStore: ObservableObject {
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             guard let data = try? encoder.encode(items) else { return }
             try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    func loadPageImages(for id: UUID) -> [PageImage] {
+        guard let data = try? Data(contentsOf: imagesIndexURL(for: id)),
+              let items = try? JSONDecoder().decode([PageImage].self, from: data) else {
+            return []
+        }
+        return items
+    }
+
+    func savePageImages(_ items: [PageImage], for id: UUID) {
+        let folder = imagesFolderURL(for: id)
+        let indexURL = imagesIndexURL(for: id)
+        ioQueue.async {
+            if items.isEmpty {
+                try? FileManager.default.removeItem(at: indexURL)
+                return
+            }
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            guard let data = try? encoder.encode(items) else { return }
+            try? data.write(to: indexURL, options: .atomic)
+        }
+    }
+
+    func writePageImageData(_ image: UIImage, fileName: String, for id: UUID) {
+        let folder = imagesFolderURL(for: id)
+        let fileURL = folder.appendingPathComponent(fileName)
+        ioQueue.async {
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            if let png = image.pngData() {
+                try? png.write(to: fileURL, options: .atomic)
+            }
+        }
+    }
+
+    func deletePageImageFile(_ fileName: String, for id: UUID) {
+        let fileURL = imagesFolderURL(for: id).appendingPathComponent(fileName)
+        ioQueue.async {
+            try? FileManager.default.removeItem(at: fileURL)
         }
     }
 
@@ -601,7 +649,7 @@ final class LibraryStore: ObservableObject {
     private func removeFiles(for ids: [UUID]) {
         NoteViewState.forget(ids)
         let urls = ids.flatMap { [drawingURL(for: $0), pdfURL(for: $0), stickiesURL(for: $0),
-                                  textBoxesURL(for: $0), thumbnailURL(for: $0)] }
+                                  textBoxesURL(for: $0), imagesFolderURL(for: $0), thumbnailURL(for: $0)] }
         ioQueue.async {
             for url in urls { try? FileManager.default.removeItem(at: url) }
         }

@@ -37,7 +37,23 @@ struct NoteEditorView: View {
                             .allowsHitTesting(false)
                     }
 
-                    if model.annotationsHidden {
+                    if model.arrangingImages {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                model.arrangingImages = false
+                            }
+                        } label: {
+                            Label("Done arranging images", systemImage: "checkmark.circle.fill")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(Capsule().fill(Color.accentColor))
+                                .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    } else if model.annotationsHidden {
                         Button {
                             withAnimation(.easeInOut(duration: 0.16)) {
                                 model.annotationsHidden = false
