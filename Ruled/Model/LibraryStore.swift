@@ -100,7 +100,16 @@ final class LibraryStore: ObservableObject {
         }
         load()
         refreshNoteIDs()
+        // A library.json write held back by `persistSoon` goes out before
+        // the app can be suspended.
+        for name in [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification] {
+            observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.flushDeferredPersist()
+            })
+        }
     }
+
+    private var observers: [NSObjectProtocol] = []
 
     // MARK: Persistence
 
@@ -247,7 +256,27 @@ final class LibraryStore: ObservableObject {
         NSLog("Ruled: background time ran out with saves still queued")
     }
 
+    /// A library.json write held back by `persistSoon`.
+    private var deferredPersist: DispatchWorkItem?
+
+    /// Writes library.json shortly, unless another change writes it first:
+    /// for changes that are always followed by a save that persists anyway
+    /// (the PDF page map, then the drawing save), so they aren't written twice.
+    private func persistSoon() {
+        deferredPersist?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.persist() }
+        deferredPersist = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+    }
+
+    private func flushDeferredPersist() {
+        guard deferredPersist != nil else { return }
+        persist()
+    }
+
     private func persist() {
+        deferredPersist?.cancel()
+        deferredPersist = nil
         guard !libraryLoadFailed else {
             NSLog("Ruled: not saving library.json: it couldn't be read at launch")
             return
@@ -420,11 +449,14 @@ final class LibraryStore: ObservableObject {
         persist()
     }
 
+    /// Records the PDF page map. The editor follows every change with a
+    /// drawing save that carries the same map and writes library.json after
+    /// the ink, so this only writes it if that save doesn't come.
     func setPDFPageMap(_ map: [Int?]?, for id: UUID) {
         guard let i = index.notes.firstIndex(where: { $0.id == id }), index.notes[i].pdfPageMap != map else { return }
         index.notes[i].pdfPageMap = map
         index.notes[i].modified = Date()
-        persist()
+        persistSoon()
     }
 
     func setBookmarkedPages(_ pages: Set<Int>, for id: UUID) {
@@ -1092,20 +1124,33 @@ final class LibraryStore: ObservableObject {
 
     /// Writes a list file now, or removes it when the list is empty. Numbers
     /// are made finite first, since one NaN would fail the whole encode.
-    /// Call on the io queue or a worker.
+    /// A write identical to the last one that succeeded for the same file
+    /// (the editor re-saves unchanged text boxes and images on every flush,
+    /// and stickies both on change and with the ink) is skipped while the
+    /// file is still there. Call on the io queue or a worker.
     private func writeList<T: Encodable & FiniteForSaving>(_ items: [T], to url: URL) throws {
         let fm = FileManager.default
+        let path = url.path
         if items.isEmpty {
+            lastWritten.withLock { $0[path] = nil }
             do {
                 try fm.removeItem(at: url)
             } catch where Self.isMissingFile(error) {}
             return
         }
-        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(items.map { $0.finiteForSaving() }).write(to: url, options: .atomic)
+        let data = try encoder.encode(items.map { $0.finiteForSaving() })
+        let digest = Data(SHA256.hash(data: data))
+        if lastWritten.withLock({ $0[path] }) == digest, fm.fileExists(atPath: path) { return }
+        lastWritten.withLock { $0[path] = nil }
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+        lastWritten.withLock { $0[path] = digest }
     }
+
+    /// Fingerprint of the last successful write of each list file this session.
+    private let lastWritten = OSAllocatedUnfairLock(initialState: [String: Data]())
 
     /// Logs a failed save and publishes it as `lastSaveError` on the main thread.
     private func reportSaveFailure(of what: String, for noteID: UUID?, _ error: Error?) {
@@ -1133,6 +1178,11 @@ final class LibraryStore: ObservableObject {
         NoteViewState.forget(ids)
         layerState.withLock { state in
             for id in ids { state.unreadable[id] = nil }
+        }
+        let listPaths = Set(ids.flatMap { [stickiesURL(for: $0), textBoxesURL(for: $0), imagesIndexURL(for: $0),
+                                          tapesURL(for: $0), audioIndexURL(for: $0)].map(\.path) })
+        lastWritten.withLock { written in
+            for path in listPaths { written[path] = nil }
         }
         for id in ids {
             ThumbnailCache.shared.invalidate(id)
