@@ -27,7 +27,7 @@ A lined-paper handwriting notes app for iPad mini, inspired by Colla-style note 
 - **Insert space**: touch the page where you need room and drag down. Writing that no longer fits goes to a new page after it, so later pages stay as they were. (PencilKit's own finger-hold menu with these two is turned off.)
 - **Share a note** as one **PDF** or **PNG images** (one per page) from the share button in the note, or as a PDF from the library (long-press it).
 - **Share a whole folder** (share button in the folder, or long-press a folder card) as a **folder of PDFs** that keeps its subfolders, or as a single **ZIP file**. At the top level this shares all your notes.
-- **Live to Mac**: share a note with one of your Claude Code sessions on your Mac as you write, or keep it offline. See below.
+- **Live to Computer**: share a note with Claude Code, Gemini Antigravity, or Codex on your Mac or Windows PC as you write, or keep it offline. See below.
 - Autosaves about a second after you stop writing, and whenever you leave the note or the app.
 - Fits any window: in a narrow window the note's toolbar takes extra rows and its tools scroll sideways, and it keeps clear of the window controls.
 
@@ -44,17 +44,27 @@ It needs iPadOS 17 or later.
 
 With a free Apple ID (a personal team), the app's signature lasts 7 days; after that it won't open until you install it again from the Mac, which renews it for another 7 days. Your notes are kept.
 
-## Live to Mac (Claude Code reads your page)
+## Live to Computer (Claude Code, Antigravity & Codex)
 
-Ruled can send the note you're writing to your Mac over Wi‑Fi, so a Claude Code session there (including one you drive from the Claude app with Remote Control) can read your work and help. Each note is shared with **one of your Claude sessions**, picked from the list of sessions on your Mac (your Math session, your CS session, …), or kept **offline**, which is the default.
+Ruled can send the note you're writing to your **Mac or Windows PC** over Wi‑Fi, so a **Claude Code**, **Gemini Antigravity**, or **Codex** session there can read your work and help. Each note is shared with **one session**, or kept **offline** (the default).
 
-### Set up the Mac (once)
+### Set up on macOS (once)
 
 ```bash
 mac/install.sh
 ```
 
-This copies `mac/ruled_live.py` (it needs only the Python that comes with macOS) to `~/Library/Application Support/RuledLive/` and runs it at login as the LaunchAgent `app.ruled.live`. Run it again after changing `ruled_live.py`. `mac/uninstall.sh` stops it and removes it from login; your pages in `~/RuledLive` are kept.
+This copies `mac/ruled_live.py` (uses only system Python) to `~/Library/Application Support/RuledLive/` and runs it at login as the LaunchAgent `app.ruled.live`. Run it again after changing `ruled_live.py`. `mac/uninstall.sh` stops it and removes it from login; your pages in `~/RuledLive` are kept.
+
+### Set up on Windows (once)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File windows\install.ps1
+```
+
+This installs `mac/ruled_live.py` into `%LOCALAPPDATA%\RuledLive\`, installs `zeroconf` for automatic Wi‑Fi discovery, and registers a silent background startup task (`RuledLive`). Allow Python through Windows Defender Firewall (Private networks) if prompted. Run `windows\uninstall.ps1` to stop and remove the startup task. Note: OpenSSL (bundled with Git for Windows) is used once to create the pinned TLS certificate.
+
+> Long-term App Store plan: the companion receiver scripts (`mac/` and `windows/`) are self-contained so they can be hosted in a dedicated public GitHub repo that App Store users install on their computer. Update `LiveShareService.companionRepoURL` once that repo is published.
 
 So that Claude Code knows where to look and can read the pages without asking each time:
 
