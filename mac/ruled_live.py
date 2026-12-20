@@ -287,25 +287,121 @@ def display_address(address):
     return address[7:] if address.startswith("::ffff:") else address
 
 
-def on_local_network(peer, local):
-    """Whether `peer` is on this computer's own local subnet or loopback."""
+# Who counts as "on this computer's network": an address on the subnet of one of
+# its own interfaces, as the interface's netmask says (a /16 Wi-Fi as well as a /24).
+
+TUNNELED = (ipaddress.ip_network("2001::/32"),   # Teredo
+            ipaddress.ip_network("2002::/16"))   # 6to4
+SHARED_SPACE = ipaddress.ip_network("100.64.0.0/10")  # carrier-grade NAT, Tailscale and the like
+PRIVATE_RANGES = tuple(ipaddress.ip_network(net) for net in
+                       ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
+IFF_UP = 0x1
+IFF_POINTOPOINT = 0x10
+BSD_SOCKADDR = sys.platform == "darwin" or "bsd" in sys.platform
+
+
+class _IfAddrs(ctypes.Structure):
+    pass
+
+
+_IfAddrs._fields_ = [
+    ("ifa_next", ctypes.POINTER(_IfAddrs)), ("ifa_name", ctypes.c_char_p), ("ifa_flags", ctypes.c_uint),
+    ("ifa_addr", ctypes.c_void_p), ("ifa_netmask", ctypes.c_void_p), ("ifa_dstaddr", ctypes.c_void_p),
+    ("ifa_data", ctypes.c_void_p),
+]
+
+
+def _sockaddr_family(pointer):
+    """(family, sa_len) of a sockaddr; sa_len is None where sockaddrs have none (Linux)."""
+    raw = ctypes.string_at(pointer, 2)
+    if BSD_SOCKADDR:
+        return raw[1], raw[0]
+    return struct.unpack("=H", raw)[0], None
+
+
+def _sockaddr_address(pointer, family, length):
+    """The address bytes of a sockaddr_in or sockaddr_in6. BSD shortens netmasks
+    (dropping trailing zero bytes), so only `length` bytes are read."""
+    offset, size, whole = (4, 4, 16) if family == socket.AF_INET else (8, 16, 28)
+    count = whole if length is None else max(0, min(length, whole))
+    raw = ctypes.string_at(pointer, count) if count else b""
+    data = raw[offset:offset + size]
+    return data + b"\0" * (size - len(data))
+
+
+def local_networks():
+    """[(network, point to point)] for every address of this computer's interfaces
+    that are up, read fresh each time (Wi-Fi changes). None where they can't be read."""
+    if IS_WINDOWS:
+        return None
     try:
-        peer_ip = ipaddress.ip_address(peer.split("%")[0])
-        local_ip = ipaddress.ip_address(local.split("%")[0])
+        library = ctypes.CDLL(None)
+        getifaddrs, freeifaddrs = library.getifaddrs, library.freeifaddrs
+    except (OSError, AttributeError):
+        return None
+    getifaddrs.argtypes = [ctypes.POINTER(ctypes.POINTER(_IfAddrs))]
+    getifaddrs.restype = ctypes.c_int
+    freeifaddrs.argtypes = [ctypes.POINTER(_IfAddrs)]
+    freeifaddrs.restype = None
+    head = ctypes.POINTER(_IfAddrs)()
+    if getifaddrs(ctypes.byref(head)) != 0:
+        return None
+    networks = []
+    try:
+        node = head
+        while node:
+            entry = node.contents
+            node = entry.ifa_next
+            if not (entry.ifa_flags & IFF_UP) or not entry.ifa_addr or not entry.ifa_netmask:
+                continue
+            family, length = _sockaddr_family(entry.ifa_addr)
+            if family not in (socket.AF_INET, socket.AF_INET6):
+                continue
+            address = _sockaddr_address(entry.ifa_addr, family, length)
+            mask = _sockaddr_address(entry.ifa_netmask, family, _sockaddr_family(entry.ifa_netmask)[1])
+            prefix = bin(int.from_bytes(mask, "big")).count("1")
+            try:
+                network = ipaddress.ip_network((ipaddress.ip_address(address), prefix), strict=False)
+            except ValueError:
+                continue
+            networks.append((network, bool(entry.ifa_flags & IFF_POINTOPOINT)))
+    except (OSError, ValueError):
+        return None
+    finally:
+        freeifaddrs(head)
+    return networks
+
+
+def on_local_network(peer, networks, peer_scope=0, local_scope=0):
+    """Whether `peer` is this computer itself or on the subnet of one of its
+    interfaces (`networks`, from local_networks()). Tunnels never count: Teredo,
+    6to4 and point-to-point links (VPNs), nor shared address space (100.64.0.0/10)
+    unless it's a real subnet here. Link-local peers must have come in on the same
+    link. Where interfaces can't be read (Windows), private addresses count."""
+    try:
+        ip = ipaddress.ip_address(peer.split("%")[0])
     except ValueError:
         return False
-    # Reject 6to4 IPv6 addresses (Python 3.12+ marks 2002::/16 as is_private).
-    if peer_ip.version == 6 and peer_ip in ipaddress.ip_network("2002::/16"):
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.version == 6 and any(ip in tunnel for tunnel in TUNNELED):
         return False
-    if peer_ip.is_loopback:
+    if ip.is_loopback:
         return True
-    if peer_ip.is_link_local:
-        return True
-    if peer_ip.version != local_ip.version:
+    if ip.is_link_local:
+        return ip.version == 4 or not (peer_scope and local_scope) or peer_scope == local_scope
+    if ip.is_multicast or ip.is_unspecified:
         return False
-    prefix = 24 if peer_ip.version == 4 else 64
-    return (ipaddress.ip_network("%s/%d" % (peer_ip, prefix), strict=False)
-            == ipaddress.ip_network("%s/%d" % (local_ip, prefix), strict=False))
+    if networks is None:
+        return ip not in SHARED_SPACE and any(ip in net for net in PRIVATE_RANGES if net.version == ip.version)
+    for network, point_to_point in networks:
+        if point_to_point or network.version != ip.version or ip not in network:
+            continue
+        # A prefix this short is a tunnel or a route, not one Wi-Fi or Ethernet link.
+        shortest = 48 if ip.version == 6 else (16 if ip in SHARED_SPACE else 8)
+        if network.prefixlen >= shortest:
+            return True
+    return False
 
 
 def write_atomic(path, data):
@@ -1520,9 +1616,12 @@ class Handler(socketserver.BaseRequestHandler):
         conn = Connection(display_address(self.client_address[0]))
         try:
             try:
-                conn.local = on_local_network(conn.address, display_address(self.request.getsockname()[0]))
+                local = self.request.getsockname()
             except OSError:
                 return
+            peer_scope = self.client_address[3] if len(self.client_address) > 3 else 0
+            local_scope = local[3] if len(local) > 3 else 0
+            conn.local = on_local_network(conn.address, local_networks(), peer_scope, local_scope)
             server.wait_for_key(conn, self.request)
             self.request.settimeout(HANDSHAKE_SECONDS)
             try:
