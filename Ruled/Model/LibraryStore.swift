@@ -770,28 +770,29 @@ final class LibraryStore: ObservableObject {
                 recordings.append(copy)
             }
 
-            // The source's PDF pages go into the merged PDF in order, all of
-            // them, so its page map carries over shifted by where they start.
-            var base: Int?
-            var sourcePageCount = 0
+            // Only the PDF pages the note shows go into the merged PDF (in
+            // their order in its own PDF, once each, so pages the user removed
+            // stay out); the note's page map is rewritten to point at them.
+            var mergedPage: [Int: Int] = [:]
             if let map = source.pdfMap, map.contains(where: { $0 != nil }) {
                 // A PDF background that can't be opened would silently become
                 // plain paper in the merge.
                 guard let document = PDFDocument(url: pdfURL(for: id)), !document.isLocked,
                       document.pageCount > 0 else { throw MergeError.unreadable(source.meta.title) }
-                base = mergedPDF.pageCount
-                sourcePageCount = document.pageCount
-                for i in 0..<document.pageCount {
-                    // Keep positions aligned even if a page can't be copied.
-                    let copy = (document.page(at: i)?.copy() as? PDFPage) ?? PDFPage()
+                let shown = Set(map.prefix(span).compactMap { $0 })
+                    .filter { $0 >= 0 && $0 < document.pageCount }
+                    .sorted()
+                for page in shown {
+                    mergedPage[page] = mergedPDF.pageCount
+                    // A page that can't be copied stays as a blank one, so the map still lines up.
+                    let copy = (document.page(at: page)?.copy() as? PDFPage) ?? PDFPage()
                     mergedPDF.insert(copy, at: mergedPDF.pageCount)
                 }
                 sourcePDFs.append(document)
             }
             for p in 0..<span {
-                if let base, let map = source.pdfMap, p < map.count, let entry = map[p],
-                   entry >= 0, entry < sourcePageCount {
-                    pdfMap.append(base + entry)
+                if let map = source.pdfMap, p < map.count, let entry = map[p], let merged = mergedPage[entry] {
+                    pdfMap.append(merged)
                 } else {
                     pdfMap.append(nil)
                 }
@@ -835,7 +836,11 @@ final class LibraryStore: ObservableObject {
         if let png = thumbnail.pngData() {
             try? png.write(to: thumbnailURL(for: newID), options: .atomic)
         }
-        return MergedNote(pageCount: min(PageLayout.maxPages, total + 1),
+        // The editor keeps a blank page after the last one; the PDF page map
+        // covers it too (as paper), so the map and page count agree.
+        let pageCount = min(PageLayout.maxPages, total + 1)
+        while pdfMap.count < pageCount { pdfMap.append(nil) }
+        return MergedNote(pageCount: pageCount,
                           pdfPageMap: hasPDF ? pdfMap : nil,
                           bookmarks: bookmarks)
     }
