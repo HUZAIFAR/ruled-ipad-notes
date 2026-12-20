@@ -33,10 +33,6 @@ final class LaserPointer: NSObject, UIGestureRecognizerDelegate {
         }
     }
 
-    var color: UIColor = UIColor(red: 1.0, green: 0.16, blue: 0.24, alpha: 1) {
-        didSet { trailView.laserColor = color }
-    }
-
     init(host: CanvasViewController) {
         self.host = host
         super.init()
@@ -101,7 +97,7 @@ private final class LaserTrailView: UIView {
         let isStart: Bool
     }
 
-    var laserColor: UIColor = UIColor(red: 1.0, green: 0.16, blue: 0.24, alpha: 1)
+    private let laserColor = UIColor(red: 1.0, green: 0.16, blue: 0.24, alpha: 1)
     private var samples: [Sample] = []
     private var displayLink: CADisplayLink?
     private var activeTip: CGPoint?

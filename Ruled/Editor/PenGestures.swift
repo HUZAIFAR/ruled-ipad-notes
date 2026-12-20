@@ -97,10 +97,9 @@ enum PenGestures {
         return reversals
     }
 
-    /// Counts sharp back-and-forth reversals along the stroke's dominant or minor axis
-    /// (works for horizontal, vertical, diagonal, and wide sawtooth scribbles).
-    static func dominantAxisReversals(of pts: [CGPoint], zoomScale: CGFloat = 1.0,
-                                      includeMinorAxis: Bool = false) -> Int {
+    /// Counts sharp back-and-forth reversals along the stroke's dominant or
+    /// minor axis, whichever has more (Circle to Lasso uses it to reject zigzags).
+    static func dominantAxisReversals(of pts: [CGPoint], zoomScale: CGFloat = 1.0) -> Int {
         guard pts.count >= 4 else { return 0 }
         let z = max(zoomScale, 0.25)
         let box = boundingBox(of: pts)
@@ -123,7 +122,6 @@ enum PenGestures {
         let minDim = min(box.width, box.height)
         let minExcursion = min(20.0 / z, max(5.0 / z, 0.22 * minDim))
         let major = axisReversals(of: pts, axisX: ax, axisY: ay, minExcursion: minExcursion)
-        if !includeMinorAxis { return major }
         let minor = axisReversals(of: pts, axisX: -ay, axisY: ax, minExcursion: minExcursion)
         return max(major, minor)
     }
@@ -162,7 +160,6 @@ enum PenGestures {
     // MARK: - Circle to Lasso
 
     struct LassoMatch {
-        let polygon: [CGPoint]
         let enclosedIndices: [Int]
     }
 
@@ -183,7 +180,7 @@ enum PenGestures {
         guard endGap <= max(46.0 / z, 0.34 * maxDim) else { return nil }
 
         // Must not be a scribble.
-        guard dominantAxisReversals(of: pts, zoomScale: z, includeMinorAxis: true) < 4 else { return nil }
+        guard dominantAxisReversals(of: pts, zoomScale: z) < 4 else { return nil }
 
         // Must enclose a meaningful open area.
         let area = abs(signedPolygonArea(pts))
@@ -196,7 +193,7 @@ enum PenGestures {
 
         let enclosed = strokeIndices(inside: pts, in: existing, minimumFraction: 0.62)
         guard !enclosed.isEmpty else { return nil }
-        return LassoMatch(polygon: pts, enclosedIndices: enclosed)
+        return LassoMatch(enclosedIndices: enclosed)
     }
 
     /// Returns indices of strokes lying mostly inside `polygon` (ray-casting test).
