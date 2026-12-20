@@ -151,12 +151,37 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    /// Copies library.json to a uniquely named file beside it; returns its name.
+    /// Copies library.json to a file beside it named after its content
+    /// (`library-unreadable-<fingerprint>.json`) and returns that name. When
+    /// a copy with the same bytes already exists (from an earlier launch,
+    /// under any `library-unreadable-` name) no new one is made, so a file
+    /// that stays damaged doesn't leave a new copy on every launch.
     private func backUpLibraryFile() -> String? {
-        let stamp = "\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6))"
-        let backup = rootURL.appendingPathComponent("library-unreadable-\(stamp).json")
+        let fm = FileManager.default
+        guard let data = try? Data(contentsOf: indexURL) else {
+            // The bytes can't be read: try a plain, timestamped file copy.
+            let stamp = "\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6))"
+            let backup = rootURL.appendingPathComponent("library-unreadable-\(stamp).json")
+            do {
+                try fm.copyItem(at: indexURL, to: backup)
+                return backup.lastPathComponent
+            } catch {
+                NSLog("Ruled: couldn't copy library.json aside (\(error))")
+                return nil
+            }
+        }
+        let backup = rootURL.appendingPathComponent("library-unreadable-\(Self.fingerprint(data)).json")
+        if fm.fileExists(atPath: backup.path) { return backup.lastPathComponent }
+        // Copies made by earlier versions are named by time: compare bytes.
+        let earlier = ((try? fm.contentsOfDirectory(atPath: rootURL.path)) ?? [])
+            .filter { $0.hasPrefix("library-unreadable-") && $0.hasSuffix(".json") }
+        for name in earlier {
+            let url = rootURL.appendingPathComponent(name)
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+            if size == data.count, (try? Data(contentsOf: url)) == data { return name }
+        }
         do {
-            try FileManager.default.copyItem(at: indexURL, to: backup)
+            try data.write(to: backup, options: .atomic)
             return backup.lastPathComponent
         } catch {
             NSLog("Ruled: couldn't copy library.json aside (\(error))")
