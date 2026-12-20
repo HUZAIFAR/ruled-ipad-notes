@@ -180,6 +180,20 @@ extension LibraryIndex {
     }
 }
 
+// MARK: - Saving
+
+/// A value whose numbers must be finite to be saved: JSONEncoder refuses
+/// NaN and infinity, which would fail the whole file's save.
+protocol FiniteForSaving {
+    /// A copy with every non-finite number replaced by a safe default.
+    func finiteForSaving() -> Self
+}
+
+extension CGFloat {
+    /// The value, or `fallback` when it is NaN or infinite.
+    func finite(or fallback: CGFloat) -> CGFloat { isFinite ? self : fallback }
+}
+
 // MARK: - Tolerant decoding
 
 extension KeyedDecodingContainer {

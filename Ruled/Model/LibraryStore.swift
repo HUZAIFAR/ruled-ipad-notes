@@ -1078,7 +1078,7 @@ final class LibraryStore: ObservableObject {
 
     /// Queues a write of one of a note's list files (an empty list removes
     /// the file), unless the note is gone or the layer was unreadable.
-    private func saveList<T: Encodable>(_ items: [T], _ layer: NoteLayer, to url: URL, of id: UUID) {
+    private func saveList<T: Encodable & FiniteForSaving>(_ items: [T], _ layer: NoteLayer, to url: URL, of id: UUID) {
         guard mayWrite(layer, of: id) else { return }
         enqueue { [self] in
             guard !isUnreadable(layer, of: id) else { return }
@@ -1090,9 +1090,10 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    /// Writes a list file now, or removes it when the list is empty.
+    /// Writes a list file now, or removes it when the list is empty. Numbers
+    /// are made finite first, since one NaN would fail the whole encode.
     /// Call on the io queue or a worker.
-    private func writeList<T: Encodable>(_ items: [T], to url: URL) throws {
+    private func writeList<T: Encodable & FiniteForSaving>(_ items: [T], to url: URL) throws {
         let fm = FileManager.default
         if items.isEmpty {
             do {
@@ -1103,7 +1104,7 @@ final class LibraryStore: ObservableObject {
         try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(items).write(to: url, options: .atomic)
+        try encoder.encode(items.map { $0.finiteForSaving() }).write(to: url, options: .atomic)
     }
 
     /// Logs a failed save and publishes it as `lastSaveError` on the main thread.

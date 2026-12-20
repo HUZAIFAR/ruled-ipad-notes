@@ -31,3 +31,11 @@ extension AudioRecording {
         duration = seconds.isFinite ? max(0, seconds) : 0
     }
 }
+
+extension AudioRecording: FiniteForSaving {
+    func finiteForSaving() -> AudioRecording {
+        var copy = self
+        if !duration.isFinite { copy.duration = 0 }
+        return copy
+    }
+}

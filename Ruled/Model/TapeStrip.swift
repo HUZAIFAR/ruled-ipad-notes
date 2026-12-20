@@ -82,3 +82,15 @@ extension TapeStrip {
         isRevealed = c.lenient(Bool.self, forKey: .isRevealed) ?? false
     }
 }
+
+extension TapeStrip: FiniteForSaving {
+    func finiteForSaving() -> TapeStrip {
+        var copy = self
+        copy.x1 = x1.finite(or: 0)
+        copy.y1 = y1.finite(or: 0)
+        copy.x2 = x2.finite(or: copy.x1)
+        copy.y2 = y2.finite(or: copy.y1)
+        copy.thickness = thickness.finite(or: 28)
+        return copy
+    }
+}

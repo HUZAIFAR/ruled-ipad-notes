@@ -185,3 +185,14 @@ extension StickyNote {
         modified = c.lenient(Date.self, forKey: .modified) ?? Date()
     }
 }
+
+extension StickyNote: FiniteForSaving {
+    func finiteForSaving() -> StickyNote {
+        var copy = self
+        copy.x = x.finite(or: 40)
+        copy.y = y.finite(or: 40)
+        copy.width = width.finite(or: Self.defaultSize.width)
+        copy.height = height.finite(or: Self.defaultSize.height)
+        return copy
+    }
+}

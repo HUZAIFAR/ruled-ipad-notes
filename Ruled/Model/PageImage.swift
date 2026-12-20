@@ -50,3 +50,14 @@ extension PageImage {
         height = c.finite(.height) ?? 240
     }
 }
+
+extension PageImage: FiniteForSaving {
+    func finiteForSaving() -> PageImage {
+        var copy = self
+        copy.x = x.finite(or: 48)
+        copy.y = y.finite(or: 48)
+        copy.width = width.finite(or: 240)
+        copy.height = height.finite(or: 240)
+        return copy
+    }
+}

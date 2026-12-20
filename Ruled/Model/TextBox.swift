@@ -116,3 +116,15 @@ extension PageTextBox {
         background = c.lenient(TextBoxBackground.self, forKey: .background) ?? .clear
     }
 }
+
+extension PageTextBox: FiniteForSaving {
+    func finiteForSaving() -> PageTextBox {
+        var copy = self
+        copy.x = x.finite(or: 48)
+        copy.y = y.finite(or: 48)
+        copy.width = width.finite(or: Self.defaultSize.width)
+        copy.height = height.finite(or: Self.defaultSize.height)
+        copy.fontSize = fontSize.finite(or: 18)
+        return copy
+    }
+}
