@@ -549,110 +549,108 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         refreshPaper()
     }
 
-    /// Replaces the drawing (and optionally page count, PDF page map, stickies,
-    /// and bookmarks) as one undoable step.
-    func commit(_ newDrawing: PKDrawing,
-                previous: PKDrawing,
-                pageCount: Int? = nil,
-                previousPageCount: Int? = nil,
-                pdfPageMap: [Int?]? = nil,
-                previousPDFPageMap: [Int?]? = nil,
-                stickies: [StickyNote]? = nil,
-                previousStickies: [StickyNote]? = nil,
-                textBoxes: [PageTextBox]? = nil,
-                previousTextBoxes: [PageTextBox]? = nil,
-                pageImages: [PageImage]? = nil,
-                previousPageImages: [PageImage]? = nil,
-                tapes: [TapeStrip]? = nil,
-                previousTapes: [TapeStrip]? = nil,
-                bookmarks: Set<Int>? = nil,
-                previousBookmarks: Set<Int>? = nil,
-                actionName: String) {
-        let oldPages = previousPageCount ?? model.pageCount
-        let newPages = pageCount ?? model.pageCount
-        let oldMap = previousPDFPageMap ?? model.pdfPageMap
-        let newMap = pdfPageMap ?? model.pdfPageMap
-        let oldStickies = previousStickies ?? stickyOverlay.notes
-        let newStickies = stickies ?? stickyOverlay.notes
-        let oldBoxes = previousTextBoxes ?? textOverlay.boxes
-        let newBoxes = textBoxes ?? textOverlay.boxes
-        let oldImages = previousPageImages ?? imagesDisplay.items
-        let newImages = pageImages ?? imagesDisplay.items
-        let oldTapes = previousTapes ?? tapeOverlay.strips
-        let newTapes = tapes ?? tapeOverlay.strips
-        let oldBookmarks = previousBookmarks ?? model.bookmarkedPages
-        let newBookmarks = bookmarks ?? model.bookmarkedPages
+    // MARK: Undoable edits
 
+    /// The page count and the PDF page map, which always change together.
+    struct PageState: Equatable {
+        var count: Int
+        var pdfPageMap: [Int?]?
+    }
+
+    /// The parts of the note one undoable edit changes. A part left nil is not
+    /// touched by the edit, nor by its undo and redo, so undoing an older edit
+    /// never reverts later work on another layer.
+    struct NoteEdit {
+        var drawing: PKDrawing?
+        var pages: PageState?
+        var stickies: [StickyNote]?
+        var textBoxes: [PageTextBox]?
+        var images: [PageImage]?
+        var tapes: [TapeStrip]?
+        var bookmarks: Set<Int>?
+    }
+
+    private var currentPages: PageState {
+        PageState(count: model.pageCount, pdfPageMap: model.pdfPageMap)
+    }
+
+    /// Replaces the ink as one undoable step.
+    func commit(_ newDrawing: PKDrawing, previous: PKDrawing, actionName: String) {
+        commit(NoteEdit(drawing: newDrawing), undo: NoteEdit(drawing: previous), actionName: actionName)
+    }
+
+    /// Applies `edit` as one undoable step; `undo` holds the same parts as
+    /// they were before. Undo applies `undo` and registers `edit` as the redo.
+    func commit(_ edit: NoteEdit, undo: NoteEdit, actionName: String) {
         noteUndoManager.registerUndo(withTarget: self) { target in
-            target.commit(previous,
-                          previous: newDrawing,
-                          pageCount: oldPages,
-                          previousPageCount: newPages,
-                          pdfPageMap: oldMap,
-                          previousPDFPageMap: newMap,
-                          stickies: oldStickies,
-                          previousStickies: newStickies,
-                          textBoxes: oldBoxes,
-                          previousTextBoxes: newBoxes,
-                          pageImages: oldImages,
-                          previousPageImages: newImages,
-                          tapes: oldTapes,
-                          previousTapes: newTapes,
-                          bookmarks: oldBookmarks,
-                          previousBookmarks: newBookmarks,
-                          actionName: actionName)
+            target.commit(undo, undo: edit, actionName: actionName)
         }
         noteUndoManager.setActionName(actionName)
+        apply(edit)
+    }
 
-        if newPages != model.pageCount {
-            model.pageCount = newPages
-            updateContentSize()
-            let maxY = max(0, canvasView.contentSize.height - canvasView.bounds.height)
-            if canvasView.contentOffset.y > maxY { canvasView.contentOffset.y = maxY }
+    private func apply(_ edit: NoteEdit) {
+        if let pages = edit.pages {
+            if pages.count != model.pageCount {
+                model.pageCount = pages.count
+                updateContentSize()
+                let maxY = max(0, canvasView.contentSize.height - canvasView.bounds.height)
+                if canvasView.contentOffset.y > maxY { canvasView.contentOffset.y = maxY }
+            }
+            if model.pdfPageMap != pages.pdfPageMap {
+                model.pdfPageMap = pages.pdfPageMap
+                model.store.setPDFPageMap(pages.pdfPageMap, for: model.noteID)
+            }
         }
-        if model.pdfPageMap != newMap {
-            model.pdfPageMap = newMap
-            model.store.setPDFPageMap(newMap, for: model.noteID)
+        if let stickies = edit.stickies, stickies != stickyOverlay.notes {
+            stickyOverlay.setNotes(stickies)
+            model.stickyCount = stickies.count
+            model.store.saveStickies(stickies, for: model.noteID)
         }
-        if stickyOverlay.notes != newStickies {
-            stickyOverlay.setNotes(newStickies)
-            model.stickyCount = newStickies.count
-            model.store.saveStickies(newStickies, for: model.noteID)
-        }
-        if textOverlay.boxes != newBoxes {
-            textOverlay.setBoxes(newBoxes)
-            model.store.saveTextBoxes(newBoxes, for: model.noteID)
+        if let boxes = edit.textBoxes, boxes != textOverlay.boxes {
+            textOverlay.setBoxes(boxes)
+            model.store.saveTextBoxes(boxes, for: model.noteID)
             overlayVersion &+= 1
         }
-        if imagesDisplay.items != newImages {
-            imagesDisplay.setItems(newImages)
-            imagesEditOverlay.setItems(newImages)
-            model.imageCount = newImages.count
-            model.store.savePageImages(newImages, for: model.noteID)
+        if let images = edit.images, images != imagesDisplay.items {
+            imagesDisplay.setItems(images)
+            imagesEditOverlay.setItems(images)
+            model.imageCount = images.count
+            model.store.savePageImages(images, for: model.noteID)
             overlayVersion &+= 1
         }
-        if tapeOverlay.strips != newTapes {
-            tapeOverlay.setStrips(newTapes)
-            model.tapeCount = newTapes.count
-            model.store.saveTapes(newTapes, for: model.noteID)
+        if var tapes = edit.tapes {
+            // Peeling tape is viewing, not editing: it isn't undone, so keep
+            // each strip's current peel state when strips come back.
+            let revealed = Dictionary(tapeOverlay.strips.map { ($0.id, $0.isRevealed) }, uniquingKeysWith: { a, _ in a })
+            for i in tapes.indices {
+                if let isRevealed = revealed[tapes[i].id] { tapes[i].isRevealed = isRevealed }
+            }
+            if tapes != tapeOverlay.strips {
+                tapeOverlay.setStrips(tapes)
+                model.tapeCount = tapes.count
+                model.store.saveTapes(tapes, for: model.noteID)
+            }
         }
-        if model.bookmarkedPages != newBookmarks {
-            model.bookmarkedPages = newBookmarks
-            model.store.setBookmarkedPages(newBookmarks, for: model.noteID)
+        if let bookmarks = edit.bookmarks, bookmarks != model.bookmarkedPages {
+            model.bookmarkedPages = bookmarks
+            model.store.setBookmarkedPages(bookmarks, for: model.noteID)
         }
-
-        isApplyingInternalChange = true
-        noteUndoManager.disableUndoRegistration()
-        if model.annotationsHidden || model.inkHidden {
-            hiddenDrawing = newDrawing
-        } else {
-            canvasView.drawing = newDrawing
+        if let drawing = edit.drawing {
+            isApplyingInternalChange = true
+            noteUndoManager.disableUndoRegistration()
+            if model.annotationsHidden || model.inkHidden {
+                hiddenDrawing = drawing
+            } else {
+                canvasView.drawing = drawing
+            }
+            noteUndoManager.enableUndoRegistration()
+            previousDrawing = drawing
+            isApplyingInternalChange = false
         }
-        noteUndoManager.enableUndoRegistration()
-        previousDrawing = newDrawing
-        isApplyingInternalChange = false
-
-        growPagesIfNeeded()
+        if edit.drawing != nil || edit.pages != nil {
+            growPagesIfNeeded()
+        }
         refreshPaper()
         scheduleSave()
         updateUndoState()
@@ -808,35 +806,41 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         scrollToPage(max(0, model.pageCount - 1), animated: true)
     }
 
+    /// Every page-indexed layer as it is now, for the undo side of a page edit.
+    private var pageLayersNow: NoteEdit {
+        NoteEdit(pages: currentPages,
+                 stickies: stickyOverlay.notes,
+                 textBoxes: textOverlay.boxes,
+                 images: imagesDisplay.items,
+                 tapes: tapeOverlay.strips,
+                 bookmarks: model.bookmarkedPages)
+    }
+
+    /// Every page-indexed layer with a blank page inserted after page `index`.
+    /// The ink is left to the caller.
+    private func layersWithPage(insertedAfter index: Int) -> NoteEdit {
+        var map = model.pdfPageMap
+        if var m = map {
+            while m.count < model.pageCount { m.append(nil) }
+            m.insert(nil, at: min(index + 1, m.count))
+            map = m
+        }
+        func shifted(_ page: Int) -> Int { page > index ? page + 1 : page }
+        return NoteEdit(pages: PageState(count: model.pageCount + 1, pdfPageMap: map),
+                        stickies: stickyOverlay.notes.map { var c = $0; c.pageIndex = shifted(c.pageIndex); return c },
+                        textBoxes: textOverlay.boxes.map { var c = $0; c.pageIndex = shifted(c.pageIndex); return c },
+                        images: imagesDisplay.items.map { var c = $0; c.pageIndex = shifted(c.pageIndex); return c },
+                        tapes: tapeOverlay.strips.map { var c = $0; c.pageIndex = shifted(c.pageIndex); return c },
+                        bookmarks: Set(model.bookmarkedPages.map(shifted)))
+    }
+
     func commitInsertSpaceOverflow(newDrawing: PKDrawing, previous: PKDrawing, after index: Int) {
         guard model.pageCount < PageLayout.maxPages else { return }
-        var newMap = model.pdfPageMap
-        if var map = newMap {
-            while map.count < model.pageCount { map.append(nil) }
-            map.insert(nil, at: min(index + 1, map.count))
-            newMap = map
-        }
-        let oldStickies = stickyOverlay.notes
-        let newStickies = oldStickies.map { n -> StickyNote in var c = n; if c.pageIndex > index { c.pageIndex += 1 }; return c }
-        let oldBoxes = textOverlay.boxes
-        let newBoxes = oldBoxes.map { b -> PageTextBox in var c = b; if c.pageIndex > index { c.pageIndex += 1 }; return c }
-        let oldImages = imagesDisplay.items
-        let newImages = oldImages.map { i -> PageImage in var c = i; if c.pageIndex > index { c.pageIndex += 1 }; return c }
-        let oldTapes = tapeOverlay.strips
-        let newTapes = oldTapes.map { t -> TapeStrip in var c = t; if c.pageIndex > index { c.pageIndex += 1 }; return c }
-        let oldBookmarks = model.bookmarkedPages
-        let newBookmarks = Set(oldBookmarks.map { $0 > index ? $0 + 1 : $0 })
-
-        commit(newDrawing,
-               previous: previous,
-               pageCount: model.pageCount + 1,
-               pdfPageMap: newMap, previousPDFPageMap: model.pdfPageMap,
-               stickies: newStickies, previousStickies: oldStickies,
-               textBoxes: newBoxes, previousTextBoxes: oldBoxes,
-               pageImages: newImages, previousPageImages: oldImages,
-               tapes: newTapes, previousTapes: oldTapes,
-               bookmarks: newBookmarks, previousBookmarks: oldBookmarks,
-               actionName: "Insert Space")
+        var edit = layersWithPage(insertedAfter: index)
+        edit.drawing = newDrawing
+        var undo = pageLayersNow
+        undo.drawing = previous
+        commit(edit, undo: undo, actionName: "Insert Space")
     }
 
     func insertPage(after index: Int) {
@@ -849,52 +853,12 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             s.transform = s.transform.concatenating(shift)
             return s
         }
-
-        var newMap = model.pdfPageMap
-        if var map = newMap {
-            while map.count < model.pageCount { map.append(nil) }
-            map.insert(nil, at: min(index + 1, map.count))
-            newMap = map
-        }
-
-        let oldStickies = stickyOverlay.notes
-        let newStickies = oldStickies.map { note -> StickyNote in
-            var copy = note
-            if copy.pageIndex > index { copy.pageIndex += 1 }
-            return copy
-        }
-        let oldBoxes = textOverlay.boxes
-        let newBoxes = oldBoxes.map { box -> PageTextBox in
-            var copy = box
-            if copy.pageIndex > index { copy.pageIndex += 1 }
-            return copy
-        }
-        let oldImages = imagesDisplay.items
-        let newImages = oldImages.map { img -> PageImage in
-            var copy = img
-            if copy.pageIndex > index { copy.pageIndex += 1 }
-            return copy
-        }
-        let oldTapes = tapeOverlay.strips
-        let newTapes = oldTapes.map { t -> TapeStrip in
-            var copy = t
-            if copy.pageIndex > index { copy.pageIndex += 1 }
-            return copy
-        }
-        let oldBookmarks = model.bookmarkedPages
-        let newBookmarks = Set(oldBookmarks.map { $0 > index ? $0 + 1 : $0 })
-
+        var edit = layersWithPage(insertedAfter: index)
+        edit.drawing = PKDrawing(strokes: strokes)
+        var undo = pageLayersNow
+        undo.drawing = old
         selection.clear()
-        commit(PKDrawing(strokes: strokes),
-               previous: old,
-               pageCount: model.pageCount + 1,
-               pdfPageMap: newMap, previousPDFPageMap: model.pdfPageMap,
-               stickies: newStickies, previousStickies: oldStickies,
-               textBoxes: newBoxes, previousTextBoxes: oldBoxes,
-               pageImages: newImages, previousPageImages: oldImages,
-               tapes: newTapes, previousTapes: oldTapes,
-               bookmarks: newBookmarks, previousBookmarks: oldBookmarks,
-               actionName: "Insert Page")
+        commit(edit, undo: undo, actionName: "Insert Page")
         scrollToPage(index + 1, animated: true)
     }
 
@@ -926,87 +890,58 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             newMap = map
         }
 
-        let oldStickies = stickyOverlay.notes
-        var newStickies: [StickyNote] = []
-        for note in oldStickies {
-            if note.pageIndex < index { newStickies.append(note) }
-            else if note.pageIndex == index {
-                newStickies.append(note)
-                var dup = note; dup.id = UUID(); dup.pageIndex = index + 1
-                newStickies.append(dup)
-            } else {
-                var shifted = note; shifted.pageIndex += 1
-                newStickies.append(shifted)
-            }
-        }
-
-        let oldBoxes = textOverlay.boxes
-        var newBoxes: [PageTextBox] = []
-        for box in oldBoxes {
-            if box.pageIndex <= index {
-                newBoxes.append(box)
-                if box.pageIndex == index {
-                    var dup = box; dup.id = UUID(); dup.pageIndex = index + 1
-                    newBoxes.append(dup)
+        /// Items on later pages move down a page; items on the page get a copy on the new one.
+        func duplicated<T>(_ items: [T], page: KeyPath<T, Int>, copy: (T) -> T, shift: (T) -> T) -> [T] {
+            var out: [T] = []
+            for item in items {
+                let p = item[keyPath: page]
+                if p < index {
+                    out.append(item)
+                } else if p == index {
+                    out.append(item)
+                    out.append(copy(item))
+                } else {
+                    out.append(shift(item))
                 }
-            } else {
-                var shifted = box; shifted.pageIndex += 1
-                newBoxes.append(shifted)
             }
+            return out
         }
 
-        let oldImages = imagesDisplay.items
-        var newImages: [PageImage] = []
-        for img in oldImages {
-            if img.pageIndex <= index {
-                newImages.append(img)
-                if img.pageIndex == index {
-                    let dupID = UUID()
-                    let dupFile = "\(dupID.uuidString).png"
-                    if let cached = imagesDisplay.cachedImages[img.id] {
-                        imagesDisplay.cacheImage(cached, for: dupID)
-                        model.store.writePageImageData(cached, fileName: dupFile, for: model.noteID)
-                    } else {
-                        model.store.copyPageImage(from: img.fileName, to: dupFile, for: model.noteID)
-                    }
-                    var dup = img; dup.id = dupID; dup.fileName = dupFile; dup.pageIndex = index + 1
-                    newImages.append(dup)
-                }
-            } else {
-                var shifted = img; shifted.pageIndex += 1
-                newImages.append(shifted)
-            }
-        }
+        let newStickies = duplicated(stickyOverlay.notes, page: \.pageIndex,
+                                     copy: { var d = $0; d.id = UUID(); d.pageIndex = index + 1; return d },
+                                     shift: { var d = $0; d.pageIndex += 1; return d })
+        let newBoxes = duplicated(textOverlay.boxes, page: \.pageIndex,
+                                  copy: { var d = $0; d.id = UUID(); d.pageIndex = index + 1; return d },
+                                  shift: { var d = $0; d.pageIndex += 1; return d })
+        let newImages = duplicated(imagesDisplay.items, page: \.pageIndex,
+                                   copy: { img in
+                                       let dupID = UUID()
+                                       let dupFile = "\(dupID.uuidString).png"
+                                       if let cached = imagesDisplay.cachedImages[img.id] {
+                                           imagesDisplay.cacheImage(cached, for: dupID)
+                                           model.store.writePageImageData(cached, fileName: dupFile, for: model.noteID)
+                                       } else {
+                                           model.store.copyPageImage(from: img.fileName, to: dupFile, for: model.noteID)
+                                       }
+                                       var d = img; d.id = dupID; d.fileName = dupFile; d.pageIndex = index + 1
+                                       return d
+                                   },
+                                   shift: { var d = $0; d.pageIndex += 1; return d })
+        let newTapes = duplicated(tapeOverlay.strips, page: \.pageIndex,
+                                  copy: { var d = $0; d.id = UUID(); d.pageIndex = index + 1; return d },
+                                  shift: { var d = $0; d.pageIndex += 1; return d })
 
-        let oldTapes = tapeOverlay.strips
-        var newTapes: [TapeStrip] = []
-        for tape in oldTapes {
-            if tape.pageIndex <= index {
-                newTapes.append(tape)
-                if tape.pageIndex == index {
-                    var dup = tape; dup.id = UUID(); dup.pageIndex = index + 1
-                    newTapes.append(dup)
-                }
-            } else {
-                var shifted = tape; shifted.pageIndex += 1
-                newTapes.append(shifted)
-            }
-        }
-
-        let oldBookmarks = model.bookmarkedPages
-        let newBookmarks = Set(oldBookmarks.map { $0 > index ? $0 + 1 : $0 })
-
+        let edit = NoteEdit(drawing: PKDrawing(strokes: result),
+                            pages: PageState(count: model.pageCount + 1, pdfPageMap: newMap),
+                            stickies: newStickies,
+                            textBoxes: newBoxes,
+                            images: newImages,
+                            tapes: newTapes,
+                            bookmarks: Set(model.bookmarkedPages.map { $0 > index ? $0 + 1 : $0 }))
+        var undo = pageLayersNow
+        undo.drawing = old
         selection.clear()
-        commit(PKDrawing(strokes: result),
-               previous: old,
-               pageCount: model.pageCount + 1,
-               pdfPageMap: newMap, previousPDFPageMap: model.pdfPageMap,
-               stickies: newStickies, previousStickies: oldStickies,
-               textBoxes: newBoxes, previousTextBoxes: oldBoxes,
-               pageImages: newImages, previousPageImages: oldImages,
-               tapes: newTapes, previousTapes: oldTapes,
-               bookmarks: newBookmarks, previousBookmarks: oldBookmarks,
-               actionName: "Duplicate Page")
+        commit(edit, undo: undo, actionName: "Duplicate Page")
         scrollToPage(index + 1, animated: true)
     }
 
@@ -1034,53 +969,33 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             newMap = map
         }
 
-        let oldStickies = stickyOverlay.notes
-        let newStickies = oldStickies.compactMap { note -> StickyNote? in
-            if note.pageIndex == index { return nil }
-            var copy = note
-            if copy.pageIndex > index { copy.pageIndex -= 1 }
-            return copy
+        /// Items on the page go; items on later pages move up a page.
+        func removed<T>(_ items: [T], page: WritableKeyPath<T, Int>) -> [T] {
+            items.compactMap { item in
+                let p = item[keyPath: page]
+                if p == index { return nil }
+                var copy = item
+                if p > index { copy[keyPath: page] = p - 1 }
+                return copy
+            }
         }
-        let oldBoxes = textOverlay.boxes
-        let newBoxes = oldBoxes.compactMap { box -> PageTextBox? in
-            if box.pageIndex == index { return nil }
-            var copy = box
-            if copy.pageIndex > index { copy.pageIndex -= 1 }
-            return copy
-        }
-        // Keep deleted image files on disk while the action stays undoable.
-        let oldImages = imagesDisplay.items
-        let newImages = oldImages.compactMap { img -> PageImage? in
-            if img.pageIndex == index { return nil }
-            var copy = img
-            if copy.pageIndex > index { copy.pageIndex -= 1 }
-            return copy
-        }
-        let oldTapes = tapeOverlay.strips
-        let newTapes = oldTapes.compactMap { t -> TapeStrip? in
-            if t.pageIndex == index { return nil }
-            var copy = t
-            if copy.pageIndex > index { copy.pageIndex -= 1 }
-            return copy
-        }
-        let oldBookmarks = model.bookmarkedPages
-        let newBookmarks = Set(oldBookmarks.compactMap { p -> Int? in
-            if p == index { return nil }
-            return p > index ? p - 1 : p
-        })
 
-        let pages = max(1, model.pageCount - 1)
+        // Image files stay on disk while the deletion can be undone; files no
+        // item refers to are removed when the note closes.
+        let edit = NoteEdit(drawing: PKDrawing(strokes: kept),
+                            pages: PageState(count: max(1, model.pageCount - 1), pdfPageMap: newMap),
+                            stickies: removed(stickyOverlay.notes, page: \.pageIndex),
+                            textBoxes: removed(textOverlay.boxes, page: \.pageIndex),
+                            images: removed(imagesDisplay.items, page: \.pageIndex),
+                            tapes: removed(tapeOverlay.strips, page: \.pageIndex),
+                            bookmarks: Set(model.bookmarkedPages.compactMap { p -> Int? in
+                                if p == index { return nil }
+                                return p > index ? p - 1 : p
+                            }))
+        var undo = pageLayersNow
+        undo.drawing = old
         selection.clear()
-        commit(PKDrawing(strokes: kept),
-               previous: old,
-               pageCount: pages,
-               pdfPageMap: newMap, previousPDFPageMap: model.pdfPageMap,
-               stickies: newStickies, previousStickies: oldStickies,
-               textBoxes: newBoxes, previousTextBoxes: oldBoxes,
-               pageImages: newImages, previousPageImages: oldImages,
-               tapes: newTapes, previousTapes: oldTapes,
-               bookmarks: newBookmarks, previousBookmarks: oldBookmarks,
-               actionName: "Delete Page")
+        commit(edit, undo: undo, actionName: "Delete Page")
     }
 
     // MARK: Undo state
