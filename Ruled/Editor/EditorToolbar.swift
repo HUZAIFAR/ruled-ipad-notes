@@ -512,6 +512,14 @@ struct EditorToolbar: View {
                 Button { model.tool = .tape } label: {
                     Label("Study Tape", systemImage: "rectangle.fill.on.rectangle.angled.fill")
                 }
+                if model.tapeCount > 0 {
+                    Button { model.canvas?.coverAllTapes() } label: {
+                        Label("Cover All Tape", systemImage: "eye.slash")
+                    }
+                    Button { model.canvas?.revealAllTapes() } label: {
+                        Label("Reveal All Tape", systemImage: "eye")
+                    }
+                }
                 Button { model.tool = .laser } label: {
                     Label("Laser Pointer", systemImage: "cursorarrow.rays")
                 }
@@ -571,19 +579,6 @@ struct EditorToolbar: View {
                     .disabled(model.stickyCount == 0)
                 } label: {
                     Label("Sticky Notes", systemImage: "note.text")
-                }
-
-                if model.tapeCount > 0 {
-                    Menu {
-                        Button { model.canvas?.coverAllTapes() } label: {
-                            Label("Cover All Tape", systemImage: "eye.slash")
-                        }
-                        Button { model.canvas?.revealAllTapes() } label: {
-                            Label("Reveal All Tape", systemImage: "eye")
-                        }
-                    } label: {
-                        Label("Study Tape", systemImage: "rectangle.fill.on.rectangle.angled.fill")
-                    }
                 }
 
                 Menu {
