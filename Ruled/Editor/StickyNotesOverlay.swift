@@ -123,27 +123,34 @@ final class StickyNotesOverlay: UIView {
     }
 
     func updateVisibility() {
+        guard isHidden != areHidden else { return }
         isHidden = areHidden
-        if areHidden { dismissKeyboard() }
+        if areHidden {
+            dismissKeyboard()
+        } else {
+            layoutNotes()  // positions weren't updated while hidden
+        }
     }
 
+    /// Runs on every scroll/zoom frame: cheap rect math per note, and views
+    /// are only touched when they are (or just stopped being) on screen.
     func layoutNotes() {
+        guard !notes.isEmpty, !isHidden else { return }
         let z = max(host.zoomScale, 0.01)
         let origin = canvasView.bounds.origin
+        let visible = bounds.insetBy(dx: -80, dy: -80)
         for note in notes {
             guard let view = views[note.id] else { continue }
             let page = PageLayout.pageRect(note.pageIndex)
-            let canvasX = page.minX + note.x
-            let canvasY = page.minY + note.y
-            let screenX = canvasX * z - origin.x
-            let screenY = canvasY * z - origin.y
+            let screenX = (page.minX + note.x) * z - origin.x
+            let screenY = (page.minY + note.y) * z - origin.y
 
             let unscaledSize = view.unscaledSize(for: note)
             let visibleRect = CGRect(x: screenX, y: screenY,
                                      width: unscaledSize.width * z,
                                      height: unscaledSize.height * z)
-            let offscreen = !visibleRect.intersects(bounds.insetBy(dx: -80, dy: -80)) && activeNoteID != note.id
-            view.isHidden = offscreen
+            let offscreen = !visibleRect.intersects(visible) && activeNoteID != note.id
+            if view.isHidden != offscreen { view.isHidden = offscreen }
             if offscreen { continue }
 
             view.applyZoom(z, topLeft: CGPoint(x: screenX, y: screenY), size: unscaledSize)
@@ -420,39 +427,55 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
         collapsedButton.isHidden = !collapsed
         collapsedButton.backgroundColor = bg
         collapsedIcon.tintColor = accent
-        let trimmedTitle = note.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let preview = trimmedTitle.isEmpty
-            ? note.text.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .newlines).first ?? ""
-            : trimmedTitle
+        let preview = Self.preview(title: note.title, text: note.text)
         collapsedLabel.text = preview
         collapsedLabel.isHidden = preview.isEmpty
         accessibilityLabel = collapsed ? "Sticky note: \(preview.isEmpty ? "empty" : preview). Tap to expand." : "Sticky note"
     }
 
+    /// Measured collapsed-pill size, keyed by the title/text it was measured
+    /// for (string equality is O(1) while the note's strings are unchanged).
+    private var collapsedMeasure: (title: String, text: String, size: CGSize)?
+
     func unscaledSize(for note: StickyNote) -> CGSize {
-        if note.isCollapsed {
-            let trimmedTitle = note.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let preview = trimmedTitle.isEmpty
-                ? note.text.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .newlines).first ?? ""
-                : trimmedTitle
-            if preview.isEmpty {
-                return CGSize(width: StickyNote.collapsedSize, height: StickyNote.collapsedSize)
-            }
+        guard note.isCollapsed else { return CGSize(width: note.width, height: note.height) }
+        if let m = collapsedMeasure, m.title == note.title, m.text == note.text { return m.size }
+        let preview = Self.preview(title: note.title, text: note.text)
+        let size: CGSize
+        if preview.isEmpty {
+            size = CGSize(width: StickyNote.collapsedSize, height: StickyNote.collapsedSize)
+        } else {
             let textW = (preview as NSString).size(withAttributes: [.font: UIFont.systemFont(ofSize: 12, weight: .semibold)]).width
-            return CGSize(width: min(148, max(StickyNote.collapsedSize + 24, textW + 42)), height: StickyNote.collapsedSize)
+            size = CGSize(width: min(148, max(StickyNote.collapsedSize + 24, textW + 42)), height: StickyNote.collapsedSize)
         }
-        return CGSize(width: note.width, height: note.height)
+        collapsedMeasure = (note.title, note.text, size)
+        return size
+    }
+
+    static func preview(title: String, text: String) -> String {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmedTitle.isEmpty else { return trimmedTitle }
+        // Only the first line matters; don't split a long note into all its lines.
+        let firstLine = text.drop(while: { $0.isWhitespace || $0.isNewline }).prefix(while: { !$0.isNewline })
+        return String(firstLine.prefix(200)).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var lastAppliedSize: CGSize = .zero
+    private var lastPlacement: (zoom: CGFloat, topLeft: CGPoint)?
 
     func applyZoom(_ zoom: CGFloat, topLeft: CGPoint, size: CGSize) {
         if lastAppliedSize != size {
             lastAppliedSize = size
+            lastPlacement = nil
             transform = .identity
             bounds = CGRect(origin: .zero, size: size)
             layoutInternal(size: size)
+            // An explicit shadow path spares Core Animation an offscreen pass to
+            // derive the shadow from the view's contents every frame.
+            layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
         }
+        if let last = lastPlacement, last.zoom == zoom, last.topLeft == topLeft { return }
+        lastPlacement = (zoom, topLeft)
         transform = CGAffineTransform(scaleX: zoom, y: zoom)
         center = CGPoint(x: topLeft.x + size.width * zoom / 2,
                          y: topLeft.y + size.height * zoom / 2)

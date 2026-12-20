@@ -12,8 +12,13 @@ final class TextBoxesOverlay: UIView {
 
     var areHidden = false {
         didSet {
+            guard areHidden != oldValue else { return }
             isHidden = areHidden
-            if areHidden { dismissEditing() }
+            if areHidden {
+                dismissEditing()
+            } else {
+                layoutBoxes()  // positions weren't updated while hidden
+            }
         }
     }
 
@@ -154,9 +159,13 @@ final class TextBoxesOverlay: UIView {
         for v in views.values { v.setEditingChrome(false) }
     }
 
+    /// Runs on every scroll/zoom frame: cheap rect math per box, and views are
+    /// only touched when they are (or just stopped being) on screen.
     func layoutBoxes() {
+        guard !boxes.isEmpty, !isHidden else { return }
         let z = max(host.zoomScale, 0.01)
         let origin = canvasView.bounds.origin
+        let visible = bounds.insetBy(dx: -80, dy: -80)
         for box in boxes {
             guard let view = views[box.id] else { continue }
             let page = PageLayout.pageRect(box.pageIndex)
@@ -164,8 +173,8 @@ final class TextBoxesOverlay: UIView {
             let sy = (page.minY + box.y) * z - origin.y
             let size = CGSize(width: box.width, height: box.height)
             let rect = CGRect(x: sx, y: sy, width: size.width * z, height: size.height * z)
-            let offscreen = !rect.intersects(bounds.insetBy(dx: -80, dy: -80)) && activeID != box.id
-            view.isHidden = offscreen
+            let offscreen = !rect.intersects(visible) && activeID != box.id
+            if view.isHidden != offscreen { view.isHidden = offscreen }
             if !offscreen {
                 view.applyZoom(z, topLeft: CGPoint(x: sx, y: sy), size: size)
             }
@@ -473,9 +482,16 @@ private final class TextBoxView: UIView, UITextViewDelegate {
     }
 
     private var lastAppliedSize: CGSize = .zero
+    private var lastPlacement: (zoom: CGFloat, topLeft: CGPoint, containerWidth: CGFloat)?
 
     func applyZoom(_ zoom: CGFloat, topLeft: CGPoint, size: CGSize) {
         let safeZoom = max(zoom, 0.01)
+        let containerWidth = superview?.bounds.width ?? 744
+        if lastAppliedSize == size, let last = lastPlacement,
+           last.zoom == zoom, last.topLeft == topLeft, last.containerWidth == containerWidth {
+            return
+        }
+        lastPlacement = (zoom, topLeft, containerWidth)
         if lastAppliedSize != size {
             lastAppliedSize = size
             transform = .identity
@@ -501,7 +517,7 @@ private final class TextBoxView: UIView, UITextViewDelegate {
         let barY: CGFloat = topLeft.y < (barH + 10) * safeZoom ? size.height + 6 : -barH - 6
         let rawBarX = (size.width - barW) / 2
         let minBarX = (8 - topLeft.x) / safeZoom
-        let maxBarX = ((superview?.bounds.width ?? 744) - 8 - topLeft.x) / safeZoom - barW
+        let maxBarX = (containerWidth - 8 - topLeft.x) / safeZoom - barW
         let barX = maxBarX >= minBarX ? min(max(rawBarX, minBarX), maxBarX) : rawBarX
         toolbar.frame = CGRect(x: barX, y: barY, width: barW, height: barH)
         stack.frame = toolbar.bounds.insetBy(dx: 6, dy: 2)
