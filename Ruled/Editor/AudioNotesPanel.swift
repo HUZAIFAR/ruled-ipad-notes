@@ -25,6 +25,8 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     private var player: AVAudioPlayer?
     private var timer: Timer?
     private var isRequestingPermission = false
+    /// The app's idle-timer setting before recording kept the screen awake.
+    private var idleTimerWasDisabled: Bool?
 
     init(noteID: UUID, store: LibraryStore) {
         self.noteID = noteID
@@ -41,6 +43,10 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
                        name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
         nc.addObserver(self, selector: #selector(handleBackground(_:)),
                        name: UIApplication.didEnterBackgroundNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleForeground(_:)),
+                       name: UIApplication.willEnterForegroundNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleTerminate(_:)),
+                       name: UIApplication.willTerminateNotification, object: nil)
     }
 
     @objc private func handleInterruption(_ note: Notification) {
@@ -71,11 +77,39 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         }
     }
 
+    /// Recording keeps going in the background and with the screen locked
+    /// (UIBackgroundModes: audio), so a lecture isn't cut off. Playback stops:
+    /// there are no lock-screen controls to pause it from.
     @objc private func handleBackground(_ note: Notification) {
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
             self.isRequestingPermission = false
-            if self.isRecording { self.stopRecording() }
             if self.playingID != nil { self.stopPlayback() }
+            self.stopTimer()  // nothing on screen to update; resumed in the foreground
+        }
+    }
+
+    @objc private func handleForeground(_ note: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isRecording else { return }
+            if let rec = self.recorder { self.recordingElapsed = rec.currentTime }
+            self.startTimer()
+        }
+    }
+
+    /// The system is ending the app (it was running in the background, e.g.
+    /// recording): finish the file so it stays playable.
+    @objc private func handleTerminate(_ note: Notification) {
+        if isRecording { stopRecording() }
+    }
+
+    private func keepScreenAwake(_ awake: Bool) {
+        if awake {
+            if idleTimerWasDisabled == nil { idleTimerWasDisabled = UIApplication.shared.isIdleTimerDisabled }
+            UIApplication.shared.isIdleTimerDisabled = true
+        } else if let previous = idleTimerWasDisabled {
+            UIApplication.shared.isIdleTimerDisabled = previous
+            idleTimerWasDisabled = nil
         }
     }
 
@@ -87,6 +121,9 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
             recorder.delegate = nil
             recorder.stop()
             finishIndexEntry(fileName: fileName, duration: duration)
+            if let previous = idleTimerWasDisabled {
+                DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = previous }
+            }
         } else {
             recorder?.delegate = nil
             recorder?.stop()
@@ -251,6 +288,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
             isRecording = true
             isPaused = false
             recordingElapsed = 0
+            keepScreenAwake(true)
             startTimer()
         } catch {
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
@@ -268,6 +306,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         isRecording = false
         isPaused = false
         stopTimer()
+        keepScreenAwake(false)
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
 
         finishIndexEntry(fileName: fileName, duration: duration)
