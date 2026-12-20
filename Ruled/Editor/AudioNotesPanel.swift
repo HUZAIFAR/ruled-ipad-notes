@@ -280,7 +280,8 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
             stopPlayback()
             return
         }
-        stopRecording()
+        // Never end a recording as a side effect of tapping Play.
+        guard !isRecording else { return }
         errorMessage = nil
         guard let url = SafeFileName.url(in: store.audioFolderURL(for: noteID), recording.fileName) else {
             errorMessage = "Couldn’t play this recording."
@@ -491,7 +492,7 @@ struct AudioNotesPanel: View {
                                             .foregroundStyle(Color.accentColor)
                                     }
                                     .buttonStyle(.plain)
-                                    .disabled(inProgress || unplayable)
+                                    .disabled(audio.isRecording || inProgress || unplayable)
 
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(rec.title)
