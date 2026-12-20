@@ -34,6 +34,31 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
     /// edited until the tape is peeled; the tap goes to the tape instead.
     var isCoveredByTape: ((CGPoint) -> Bool)?
 
+    /// Called once per finished user action with the boxes before and after it
+    /// and an Undo menu name, so the host can register undo. Everything done to
+    /// a box while it is open for editing (typing, style, move, resize) is one
+    /// step, reported when editing ends ("Add Text Box" for a new box,
+    /// "Delete Text Box" if it is deleted, else "Edit Text Box"). `onChange`
+    /// still reports every change for saving; this is never called while
+    /// `setBoxes` applies host state.
+    var onUndoableChange: ((_ before: [PageTextBox], _ after: [PageTextBox], _ actionName: String) -> Void)?
+
+    /// Boxes when the current editing session began, and its Undo name.
+    private var session: (before: [PageTextBox], actionName: String)?
+
+    private func beginSession(before: [PageTextBox], actionName: String) {
+        guard !isApplyingExternalState, session == nil else { return }
+        session = (before, actionName)
+    }
+
+    private func endSession(actionName override: String? = nil) {
+        guard let current = session else { return }
+        session = nil
+        flushPendingChanges()
+        guard current.before != boxes else { return }
+        onUndoableChange?(current.before, boxes, override ?? current.actionName)
+    }
+
     /// Name of the canvas tap that activates/dismisses boxes, so other canvas
     /// gestures (tape peeling) can wait for it to fail.
     static let tapGestureName = "ruled.textBoxes.tap"
@@ -208,6 +233,10 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
             }
         }
         cancelPendingTextSave()  // the host saves the state it hands us
+        if session != nil {
+            // Editing continues on top of the host's state; undo returns to it.
+            session = activeID == nil ? nil : (newBoxes, session!.actionName)
+        }
         boxes = newBoxes
         syncViews()
         isApplyingExternalState = false
@@ -221,6 +250,8 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
             y: pagePoint.y - PageTextBox.defaultSize.height / 2
         )
         box.clampToPage()
+        if activeID != nil { dismissEditing() }
+        beginSession(before: boxes, actionName: "Add Text Box")
         boxes.append(box)
         activeID = box.id
         syncViews()
@@ -246,6 +277,7 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
             onChange?(boxes, true)
         }
         for v in views.values { v.setEditingChrome(false) }
+        endSession()
     }
 
     /// Runs on every scroll/zoom frame: cheap rect math per box, and views are
@@ -299,6 +331,10 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
     }
 
     private func activate(_ id: UUID) {
+        if activeID != id {
+            endSession()
+            beginSession(before: boxes, actionName: "Edit Text Box")
+        }
         activeID = id
         for (vid, v) in views { v.setEditingChrome(vid == id) }
         if let v = views[id] { bringSubviewToFront(v) }
@@ -346,12 +382,18 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
     }
 
     private func delete(_ id: UUID) {
+        let before = boxes
         endEditing(true)
         boxes.removeAll { $0.id == id }
         views.removeValue(forKey: id)?.removeFromSuperview()
         if activeID == id { activeID = nil }
         cancelPendingTextSave()
         onChange?(boxes, true)
+        if session != nil {
+            endSession(actionName: "Delete Text Box")
+        } else {
+            onUndoableChange?(before, boxes, "Delete Text Box")
+        }
     }
 }
 

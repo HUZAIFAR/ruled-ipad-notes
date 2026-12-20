@@ -20,6 +20,23 @@ final class StickyNotesOverlay: UIView {
 
     var onChange: (([StickyNote], _ actionName: String?) -> Void)?
 
+    /// Called once per finished user action (add, delete, move, resize, color,
+    /// collapse/expand, a text-editing session) with the notes before and after
+    /// it and an Undo menu name, so the host can register undo. `onChange` still
+    /// reports every change for saving; this is never called while `setNotes`
+    /// applies host state.
+    var onUndoableChange: ((_ before: [StickyNote], _ after: [StickyNote], _ actionName: String) -> Void)?
+
+    /// Notes at the start of the current drag/resize gesture.
+    private var gestureBefore: [StickyNote]?
+    /// Notes when the current text-editing session began.
+    private var textSessionBefore: [StickyNote]?
+
+    private func reportUndoable(from before: [StickyNote], _ actionName: String) {
+        guard before != notes else { return }
+        onUndoableChange?(before, notes, actionName)
+    }
+
     init(host: CanvasViewController) {
         self.host = host
         super.init(frame: .zero)
@@ -58,6 +75,8 @@ final class StickyNotesOverlay: UIView {
         }
         textSaveWork?.cancel()  // the host saves the state it hands us
         textSaveWork = nil
+        gestureBefore = nil
+        if textSessionBefore != nil { textSessionBefore = newNotes }  // later edits undo back to this state
         notes = newNotes
         syncViews()
         isApplyingExternalState = false
@@ -73,6 +92,7 @@ final class StickyNotesOverlay: UIView {
             isCollapsed: false
         )
         note.clampToPage()
+        let before = notes
         notes.append(note)
         syncViews()
         layoutNotes()
@@ -82,10 +102,12 @@ final class StickyNotesOverlay: UIView {
             v.focusText()
         }
         onChange?(notes, "Add Sticky Note")
+        reportUndoable(from: before, "Add Sticky Note")
         return note
     }
 
     func collapseAll() {
+        let before = notes
         var changed = false
         for i in notes.indices where !notes[i].isCollapsed {
             notes[i].isCollapsed = true
@@ -99,9 +121,11 @@ final class StickyNotesOverlay: UIView {
             self.layoutNotes()
         }
         onChange?(notes, "Collapse Sticky Notes")
+        reportUndoable(from: before, "Collapse Sticky Notes")
     }
 
     func expandAll() {
+        let before = notes
         var changed = false
         for i in notes.indices where notes[i].isCollapsed {
             notes[i].isCollapsed = false
@@ -115,6 +139,7 @@ final class StickyNotesOverlay: UIView {
             self.layoutNotes()
         }
         onChange?(notes, "Expand Sticky Notes")
+        reportUndoable(from: before, "Expand Sticky Notes")
     }
 
     func dismissKeyboard() {
@@ -188,6 +213,8 @@ final class StickyNotesOverlay: UIView {
                 v.onResize = { [weak self] id, deltaScreen, ended in self?.resize(id, deltaScreen: deltaScreen, ended: ended) }
                 v.onDelete = { [weak self] id in self?.delete(id) }
                 v.onBringToFront = { [weak self] id in self?.bringToFront(id) }
+                v.onBeginEditing = { [weak self] _ in self?.beginTextSession() }
+                v.onEndEditing = { [weak self] _ in self?.endTextSessionSoon() }
                 addSubview(v)
                 views[note.id] = v
             }
@@ -201,8 +228,11 @@ final class StickyNotesOverlay: UIView {
     }
 
     private func toggleCollapse(_ id: UUID) {
-        guard let i = notes.firstIndex(where: { $0.id == id }) else { return }
+        guard notes.contains(where: { $0.id == id }) else { return }
         dismissKeyboard()
+        endTextSession()
+        guard let i = notes.firstIndex(where: { $0.id == id }) else { return }
+        let before = notes
         notes[i].isCollapsed.toggle()
         notes[i].clampToPage()
         notes[i].modified = Date()
@@ -211,6 +241,32 @@ final class StickyNotesOverlay: UIView {
             self.layoutNotes()
         }
         onChange?(notes, nil)
+        reportUndoable(from: before, notes[i].isCollapsed ? "Collapse Sticky Note" : "Expand Sticky Note")
+    }
+
+    // MARK: Text-editing sessions (one undo step per session)
+
+    private func beginTextSession() {
+        guard !isApplyingExternalState, textSessionBefore == nil else { return }
+        textSessionBefore = notes
+    }
+
+    /// Moving between a note's title and body ends one field and begins the
+    /// other in the same turn of the run loop; only end the session if nothing
+    /// is being edited afterwards.
+    private func endTextSessionSoon() {
+        guard !isApplyingExternalState else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.views.values.contains(where: { $0.isEditingText }) else { return }
+            self.endTextSession()
+        }
+    }
+
+    private func endTextSession() {
+        guard let before = textSessionBefore else { return }
+        textSessionBefore = nil
+        flushPendingChanges()
+        reportUndoable(from: before, "Edit Sticky Note")
     }
 
     private func updateText(_ id: UUID, title: String, text: String) {
@@ -229,15 +285,18 @@ final class StickyNotesOverlay: UIView {
     }
 
     private func updateColor(_ id: UUID, color: StickyColor) {
-        guard let i = notes.firstIndex(where: { $0.id == id }) else { return }
+        guard let i = notes.firstIndex(where: { $0.id == id }), notes[i].color != color else { return }
+        let before = notes
         notes[i].color = color
         notes[i].modified = Date()
         views[id]?.configure(with: notes[i])
         onChange?(notes, "Change Sticky Color")
+        reportUndoable(from: before, "Change Sticky Color")
     }
 
     private func move(_ id: UUID, deltaScreen: CGPoint, ended: Bool) {
         guard let i = notes.firstIndex(where: { $0.id == id }) else { return }
+        if gestureBefore == nil { gestureBefore = notes }
         let z = max(host.zoomScale, 0.01)
         notes[i].x += deltaScreen.x / z
         notes[i].y += deltaScreen.y / z
@@ -246,11 +305,14 @@ final class StickyNotesOverlay: UIView {
         layoutNotes()
         if ended {
             onChange?(notes, "Move Sticky Note")
+            if let before = gestureBefore { reportUndoable(from: before, "Move Sticky Note") }
+            gestureBefore = nil
         }
     }
 
     private func resize(_ id: UUID, deltaScreen: CGPoint, ended: Bool) {
         guard let i = notes.firstIndex(where: { $0.id == id }) else { return }
+        if gestureBefore == nil { gestureBefore = notes }
         let z = max(host.zoomScale, 0.01)
         notes[i].width += deltaScreen.x / z
         notes[i].height += deltaScreen.y / z
@@ -259,13 +321,18 @@ final class StickyNotesOverlay: UIView {
         layoutNotes()
         if ended {
             onChange?(notes, "Resize Sticky Note")
+            if let before = gestureBefore { reportUndoable(from: before, "Resize Sticky Note") }
+            gestureBefore = nil
         }
     }
 
     private func delete(_ id: UUID) {
-        guard let i = notes.firstIndex(where: { $0.id == id }) else { return }
+        guard notes.contains(where: { $0.id == id }) else { return }
         if activeNoteID == id { activeNoteID = nil }
         dismissKeyboard()
+        endTextSession()
+        guard let i = notes.firstIndex(where: { $0.id == id }) else { return }
+        let before = notes
         notes.remove(at: i)
         if let v = views.removeValue(forKey: id) {
             UIView.animate(withDuration: 0.16, animations: {
@@ -274,6 +341,7 @@ final class StickyNotesOverlay: UIView {
             }, completion: { _ in v.removeFromSuperview() })
         }
         onChange?(notes, "Delete Sticky Note")
+        reportUndoable(from: before, "Delete Sticky Note")
     }
 }
 
@@ -289,6 +357,8 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
     var onResize: ((UUID, CGPoint, _ ended: Bool) -> Void)?
     var onDelete: ((UUID) -> Void)?
     var onBringToFront: ((UUID) -> Void)?
+    var onBeginEditing: ((UUID) -> Void)?
+    var onEndEditing: ((UUID) -> Void)?
 
     private let headerView = UIView()
     private let titleField = UITextField()
@@ -563,6 +633,7 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
 
     func textViewDidBeginEditing(_ textView: UITextView) {
         onBringToFront?(note.id)
+        onBeginEditing?(note.id)
     }
 
     func textViewDidChange(_ textView: UITextView) {
@@ -571,6 +642,15 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
 
     func textFieldDidBeginEditing(_ textField: UITextField) {
         onBringToFront?(note.id)
+        onBeginEditing?(note.id)
+    }
+
+    func textViewDidEndEditing(_ textView: UITextView) {
+        onEndEditing?(note.id)
+    }
+
+    func textFieldDidEndEditing(_ textField: UITextField) {
+        onEndEditing?(note.id)
     }
 
     func textFieldShouldReturn(_ textField: UITextField) -> Bool {

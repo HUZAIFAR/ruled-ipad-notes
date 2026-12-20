@@ -472,7 +472,22 @@ final class PageImagesEditOverlay: UIView {
     }
 
     var onChange: (([PageImage], _ ended: Bool) -> Void)?
+    /// Called when the user removes an image. If the host registers undo for
+    /// deletes, it must keep the image file until the deletion can no longer be
+    /// undone (e.g. sweep unreferenced files when the note closes).
     var onDelete: ((PageImage) -> Void)?
+    /// Called once per finished move, resize or delete with the images before
+    /// and after it and an Undo menu name, so the host can register undo.
+    var onUndoableChange: ((_ before: [PageImage], _ after: [PageImage], _ actionName: String) -> Void)?
+
+    /// Images at the start of the current drag/resize gesture.
+    private var gestureBefore: [PageImage]?
+
+    private func finishGesture(_ actionName: String) {
+        defer { gestureBefore = nil }
+        guard let before = gestureBefore, before != items else { return }
+        onUndoableChange?(before, items, actionName)
+    }
 
     init(host: CanvasViewController) {
         self.host = host
@@ -498,6 +513,7 @@ final class PageImagesEditOverlay: UIView {
 
     func setItems(_ newItems: [PageImage]) {
         items = newItems
+        gestureBefore = nil
         let keep = Set(newItems.map(\.id))
         for (id, v) in handleViews where !keep.contains(id) {
             v.removeFromSuperview()
@@ -533,16 +549,19 @@ final class PageImagesEditOverlay: UIView {
 
     private func move(_ id: UUID, deltaScreen: CGPoint, ended: Bool) {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
+        if gestureBefore == nil { gestureBefore = items }
         let z = max(host.zoomScale, 0.01)
         items[i].x += deltaScreen.x / z
         items[i].y += deltaScreen.y / z
         items[i].clampToPage()
         layoutHandles()
         onChange?(items, ended)
+        if ended { finishGesture("Move Image") }
     }
 
     private func resize(_ id: UUID, deltaScreen: CGPoint, ended: Bool) {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
+        if gestureBefore == nil { gestureBefore = items }
         let z = max(host.zoomScale, 0.01)
         let w = max(items[i].width, 1), h = max(items[i].height, 1)
         let diagSq = w * w + h * h
@@ -558,10 +577,12 @@ final class PageImagesEditOverlay: UIView {
         items[i].clampToPage()
         layoutHandles()
         onChange?(items, ended)
+        if ended { finishGesture("Resize Image") }
     }
 
     private func delete(_ id: UUID) {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
+        let before = items
         let removed = items.remove(at: i)
         handleViews.removeValue(forKey: id)?.removeFromSuperview()
         if items.isEmpty {
@@ -569,6 +590,7 @@ final class PageImagesEditOverlay: UIView {
         }
         onDelete?(removed)
         onChange?(items, true)
+        onUndoableChange?(before, items, "Delete Image")
     }
 }
 
@@ -625,14 +647,22 @@ private final class ImageHandleView: UIView {
         border.frame = bounds
         border.path = UIBezierPath(rect: bounds).cgPath
         CATransaction.commit()
-        deleteButton.frame = CGRect(x: bounds.maxX - 14, y: -10, width: 22, height: 22)
+        // Delete sits on the top-left corner, diagonally opposite the resize
+        // knob, so a resize grab on a small or zoomed-out image can't hit it.
+        deleteButton.frame = CGRect(x: -11, y: -11, width: 22, height: 22)
         resizeKnob.frame = CGRect(x: bounds.maxX - 11, y: bounds.maxY - 11, width: 22, height: 22)
     }
 
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        for v in [deleteButton, resizeKnob] {
-            let local = convert(point, to: v)
-            if v.bounds.insetBy(dx: -8, dy: -8).contains(local) { return v }
+        // With generous touch slop the two controls can overlap on a tiny image:
+        // pick whichever center is closer, never delete by default.
+        let candidates = [resizeKnob, deleteButton].filter {
+            $0.bounds.insetBy(dx: -8, dy: -8).contains(convert(point, to: $0))
+        }
+        if let nearest = candidates.min(by: {
+            hypot($0.center.x - point.x, $0.center.y - point.y) < hypot($1.center.x - point.x, $1.center.y - point.y)
+        }) {
+            return nearest
         }
         return super.hitTest(point, with: event)
     }

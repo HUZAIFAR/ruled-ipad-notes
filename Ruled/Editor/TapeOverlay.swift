@@ -38,6 +38,10 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
     }
 
     var onChange: (([TapeStrip]) -> Void)?
+    /// Called when a strip is added or removed, with the strips before and
+    /// after and an Undo menu name, so the host can register undo. Peeling and
+    /// re-covering (one strip or all) are study actions and aren't reported.
+    var onUndoableChange: ((_ before: [TapeStrip], _ after: [TapeStrip], _ actionName: String) -> Void)?
 
     init(host: CanvasViewController) {
         self.host = host
@@ -179,11 +183,13 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
         let (page, pt) = pageAndPoint(from: g)
         let pad = 8 / max(host.zoomScale, 0.25)
         if let idx = strips.lastIndex(where: { $0.pageIndex == page && $0.contains(pagePoint: pt, padding: pad) }) {
+            let before = strips
             strips.remove(at: idx)
             previewStrip = nil
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             setNeedsDisplay()
             onChange?(strips)
+            onUndoableChange?(before, strips, "Remove Tape")
             host.model.showToast("Tape removed")
         }
     }
@@ -245,9 +251,11 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
         case .ended:
             restoreCanvasPan()
             if let s = previewStrip, s.length >= 16 {
+                let before = strips
                 strips.append(s)
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 onChange?(strips)
+                onUndoableChange?(before, strips, "Add Tape")
             }
             previewStrip = nil
             didMoveDuringDraw = false
