@@ -1395,8 +1395,9 @@ final class LibraryStore: ObservableObject {
         /// Layers whose files exist but couldn't be read this session, with
         /// whether a copy of the file was kept.
         var unreadable: [UUID: [NoteLayer: Bool]] = [:]
-        /// Files already copied aside this session.
-        var copiedAside: Set<String> = []
+        /// Copies made this session of files whose bytes couldn't be read,
+        /// by the file's path (copies of readable bytes are found by name).
+        var copiedAside: [String: String] = [:]
     }
     private let layerState = OSAllocatedUnfairLock(initialState: LayerState())
     private let noteIDs = OSAllocatedUnfairLock(initialState: Set<UUID>())
@@ -1465,8 +1466,16 @@ final class LibraryStore: ObservableObject {
         do {
             let list = try JSONDecoder().decode(LossyArray<T>.self, from: data)
             if list.dropped > 0 {
-                let copy = copyAside(url, data: data)
-                NSLog("Ruled: \(list.dropped) of a note's \(layer.label) couldn't be read; kept a copy (\(copy ?? "none"))")
+                // The next save leaves the damaged entries out, so it may only
+                // happen once a copy of them is safe beside the file.
+                if let copy = copyAside(url, data: data) {
+                    NSLog("Ruled: \(list.dropped) of a note's \(layer.label) couldn't be read; kept a copy (\(copy))")
+                } else {
+                    layerState.withLock { state in
+                        state.unreadable[id, default: [:]][layer] = state.unreadable[id]?[layer] ?? false
+                    }
+                    NSLog("Ruled: \(list.dropped) of a note's \(layer.label) couldn't be read and no copy could be kept; not saving it until relaunch")
+                }
             }
             return list.elements
         } catch {
@@ -1502,23 +1511,30 @@ final class LibraryStore: ObservableObject {
     }
 
     /// Keeps a copy of a file that couldn't be fully read beside it, named
-    /// `<file>.unreadable-<fingerprint of its bytes>` (or a timestamp when
-    /// the bytes couldn't be read), at most once per file per session and
-    /// once per distinct content. Returns the copy's name, if one exists.
+    /// `<file>.unreadable-<fingerprint of its bytes>`, once per distinct
+    /// content (an earlier launch's copy counts). When the bytes themselves
+    /// couldn't be read, tries a timestamped file copy, once per session.
+    /// Returns the copy's name, or nil when no copy exists.
     @discardableResult
     private func copyAside(_ url: URL, data: Data?) -> String? {
-        let suffix = data.map(Self.fingerprint) ?? "\(Int(Date().timeIntervalSince1970))"
-        let copy = url.deletingLastPathComponent()
-            .appendingPathComponent(url.lastPathComponent + ".unreadable-" + suffix)
         let fm = FileManager.default
-        if fm.fileExists(atPath: copy.path) { return copy.lastPathComponent }
-        guard layerState.withLock({ $0.copiedAside.insert(url.path).inserted }) else { return nil }
-        do {
-            if let data {
+        let folder = url.deletingLastPathComponent()
+        if let data {
+            let copy = folder.appendingPathComponent(url.lastPathComponent + ".unreadable-" + Self.fingerprint(data))
+            if fm.fileExists(atPath: copy.path) { return copy.lastPathComponent }
+            do {
                 try data.write(to: copy, options: .atomic)
-            } else {
-                try fm.copyItem(at: url, to: copy)
+                return copy.lastPathComponent
+            } catch {
+                NSLog("Ruled: couldn't keep a copy of an unreadable file (\(error))")
+                return nil
             }
+        }
+        if let earlier = layerState.withLock({ $0.copiedAside[url.path] }) { return earlier }
+        let copy = folder.appendingPathComponent(url.lastPathComponent + ".unreadable-\(Int(Date().timeIntervalSince1970))")
+        do {
+            try fm.copyItem(at: url, to: copy)
+            layerState.withLock { $0.copiedAside[url.path] = copy.lastPathComponent }
             return copy.lastPathComponent
         } catch {
             NSLog("Ruled: couldn't keep a copy of an unreadable file (\(error))")
