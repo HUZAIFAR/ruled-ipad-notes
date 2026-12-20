@@ -2,6 +2,7 @@ import SwiftUI
 
 struct EditorToolbar: View {
     @ObservedObject var model: NoteEditorModel
+    @ObservedObject var audio: AudioNotesController
     let onClose: () -> Void
     let onRename: () -> Void
     let onDeletePage: () -> Void
@@ -372,6 +373,8 @@ struct EditorToolbar: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(model.isCurrentPageBookmarked ? "Remove bookmark" : "Bookmark page")
+
+            AudioNotesButton(audio: audio)
 
             if pages == .buttons {
                 iconButton("arrow.up.to.line", label: "First page", disabled: false) { model.canvas?.goToFirstPage() }

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct NoteEditorView: View {
     @StateObject private var model: NoteEditorModel
+    @StateObject private var audio: AudioNotesController
     @Environment(\.dismiss) private var dismiss
     @State private var renaming = false
     @State private var renameText = ""
@@ -12,11 +13,13 @@ struct NoteEditorView: View {
 
     init(note: NoteMeta, store: LibraryStore) {
         _model = StateObject(wrappedValue: NoteEditorModel(note: note, store: store))
+        _audio = StateObject(wrappedValue: AudioNotesController(noteID: note.id, store: store))
     }
 
     var body: some View {
         VStack(spacing: 0) {
             EditorToolbar(model: model,
+                          audio: audio,
                           onClose: close,
                           onRename: { renameText = model.title; renaming = true },
                           onDeletePage: { confirmDeletePage = true },
@@ -113,6 +116,8 @@ struct NoteEditorView: View {
     }
 
     private func close() {
+        audio.stopRecording()
+        audio.stopPlayback()
         model.canvas?.flushSave()
         dismiss()
     }

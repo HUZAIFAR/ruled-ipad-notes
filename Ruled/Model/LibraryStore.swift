@@ -14,6 +14,7 @@ import UIKit
 ///       TextBoxes/<id>.json     optional typed text boxes per note
 ///       Images/<id>/            optional inserted photos/diagrams per note
 ///       Tapes/<id>.json         optional Active Recall study tape strips per note
+///       Audio/<id>/             optional lecture/voice recordings per note
 ///       Thumbnails/<id>.png     first-page preview for the library grid
 final class LibraryStore: ObservableObject {
     @Published private(set) var index = LibraryIndex()
@@ -27,6 +28,7 @@ final class LibraryStore: ObservableObject {
     let textBoxesURL: URL
     let imagesURL: URL
     let tapesURL: URL
+    let audioURL: URL
     let thumbnailsURL: URL
     private var indexURL: URL { rootURL.appendingPathComponent("library.json") }
     private let ioQueue = DispatchQueue(label: "ruled.library.io", qos: .utility)
@@ -40,8 +42,9 @@ final class LibraryStore: ObservableObject {
         textBoxesURL = self.rootURL.appendingPathComponent("TextBoxes", isDirectory: true)
         imagesURL = self.rootURL.appendingPathComponent("Images", isDirectory: true)
         tapesURL = self.rootURL.appendingPathComponent("Tapes", isDirectory: true)
+        audioURL = self.rootURL.appendingPathComponent("Audio", isDirectory: true)
         thumbnailsURL = self.rootURL.appendingPathComponent("Thumbnails", isDirectory: true)
-        for dir in [self.rootURL, notesURL, pdfsURL, stickiesURL, textBoxesURL, imagesURL, tapesURL, thumbnailsURL] {
+        for dir in [self.rootURL, notesURL, pdfsURL, stickiesURL, textBoxesURL, imagesURL, tapesURL, audioURL, thumbnailsURL] {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
         load()
@@ -272,7 +275,8 @@ final class LibraryStore: ObservableObject {
                      (stickiesURL(for: id), stickiesURL(for: copy.id)),
                      (textBoxesURL(for: id), textBoxesURL(for: copy.id)),
                      (imagesFolderURL(for: id), imagesFolderURL(for: copy.id)),
-                     (tapesURL(for: id), tapesURL(for: copy.id))]
+                     (tapesURL(for: id), tapesURL(for: copy.id)),
+                     (audioFolderURL(for: id), audioFolderURL(for: copy.id))]
         if original.hasPDF {
             pairs.append((pdfURL(for: id), pdfURL(for: copy.id)))
         }
@@ -357,6 +361,8 @@ final class LibraryStore: ObservableObject {
     func imagesFolderURL(for id: UUID) -> URL { imagesURL.appendingPathComponent(id.uuidString, isDirectory: true) }
     func imagesIndexURL(for id: UUID) -> URL { imagesFolderURL(for: id).appendingPathComponent("images.json") }
     func tapesURL(for id: UUID) -> URL { tapesURL.appendingPathComponent("\(id.uuidString).json") }
+    func audioFolderURL(for id: UUID) -> URL { audioURL.appendingPathComponent(id.uuidString, isDirectory: true) }
+    func audioIndexURL(for id: UUID) -> URL { audioFolderURL(for: id).appendingPathComponent("audio.json") }
     func thumbnailURL(for id: UUID) -> URL { thumbnailsURL.appendingPathComponent("\(id.uuidString).png") }
 
     enum PDFImportError: LocalizedError {
@@ -536,6 +542,37 @@ final class LibraryStore: ObservableObject {
         }
     }
 
+    func loadAudioRecordings(for id: UUID) -> [AudioRecording] {
+        guard let data = try? Data(contentsOf: audioIndexURL(for: id)),
+              let items = try? JSONDecoder().decode([AudioRecording].self, from: data) else {
+            return []
+        }
+        return items
+    }
+
+    func saveAudioRecordings(_ items: [AudioRecording], for id: UUID) {
+        let folder = audioFolderURL(for: id)
+        let indexURL = audioIndexURL(for: id)
+        ioQueue.async {
+            if items.isEmpty {
+                try? FileManager.default.removeItem(at: indexURL)
+                return
+            }
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            guard let data = try? encoder.encode(items) else { return }
+            try? data.write(to: indexURL, options: .atomic)
+        }
+    }
+
+    func deleteAudioFile(_ fileName: String, for id: UUID) {
+        let fileURL = audioFolderURL(for: id).appendingPathComponent(fileName)
+        ioQueue.async {
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+    }
+
     func loadDrawing(for id: UUID) -> PKDrawing {
         guard let data = try? Data(contentsOf: drawingURL(for: id)),
               let drawing = try? PKDrawing(data: data) else { return PKDrawing() }
@@ -677,7 +714,7 @@ final class LibraryStore: ObservableObject {
         NoteViewState.forget(ids)
         let urls = ids.flatMap { [drawingURL(for: $0), pdfURL(for: $0), stickiesURL(for: $0),
                                   textBoxesURL(for: $0), imagesFolderURL(for: $0),
-                                  tapesURL(for: $0), thumbnailURL(for: $0)] }
+                                  tapesURL(for: $0), audioFolderURL(for: $0), thumbnailURL(for: $0)] }
         ioQueue.async {
             for url in urls { try? FileManager.default.removeItem(at: url) }
         }

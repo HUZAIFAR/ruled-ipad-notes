@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Ruled records voice and lecture audio attached to your notes while you write.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Ruled sends the note you’re writing to your computer (Mac or Windows), so your AI coding session there can read it.</string>
 	<key>NSBonjourServices</key>

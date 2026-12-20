@@ -1,0 +1,340 @@
+import AVFoundation
+import SwiftUI
+
+/// Records and plays back lecture/voice notes attached to a note while writing.
+final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDelegate, AVAudioRecorderDelegate {
+    let noteID: UUID
+    let store: LibraryStore
+
+    @Published private(set) var recordings: [AudioRecording] = []
+    @Published private(set) var isRecording = false
+    @Published private(set) var isPaused = false
+    @Published private(set) var recordingElapsed: TimeInterval = 0
+    @Published private(set) var playingID: UUID?
+    @Published private(set) var playbackTime: TimeInterval = 0
+    @Published private(set) var playbackDuration: TimeInterval = 0
+    @Published var errorMessage: String?
+
+    private var recorder: AVAudioRecorder?
+    private var activeFileName: String?
+    private var player: AVAudioPlayer?
+    private var timer: Timer?
+
+    init(noteID: UUID, store: LibraryStore) {
+        self.noteID = noteID
+        self.store = store
+        super.init()
+        recordings = store.loadAudioRecordings(for: noteID)
+    }
+
+    deinit {
+        stopTimer()
+        recorder?.stop()
+        player?.stop()
+    }
+
+    func toggleRecord() {
+        if isRecording {
+            stopRecording()
+        } else {
+            startRecording()
+        }
+    }
+
+    func pauseOrResumeRecording() {
+        guard isRecording, let recorder else { return }
+        if isPaused {
+            recorder.record()
+            isPaused = false
+        } else {
+            recorder.pause()
+            isPaused = true
+        }
+    }
+
+    func startRecording() {
+        stopPlayback()
+        AVAudioApplication.requestRecordPermission { [weak self] granted in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard granted else {
+                    self.errorMessage = "Allow Microphone access in Settings › Ruled to record audio notes."
+                    return
+                }
+                self.beginRecordingSession()
+            }
+        }
+    }
+
+    private func beginRecordingSession() {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
+            try session.setActive(true)
+        } catch {
+            errorMessage = error.localizedDescription
+            return
+        }
+
+        let folder = store.audioFolderURL(for: noteID)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let fileName = "\(UUID().uuidString).m4a"
+        let url = folder.appendingPathComponent(fileName)
+
+        let settings: [String: Any] = [
+            AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+            AVSampleRateKey: 44100.0,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
+        ]
+        do {
+            let rec = try AVAudioRecorder(url: url, settings: settings)
+            rec.delegate = self
+            rec.record()
+            recorder = rec
+            activeFileName = fileName
+            isRecording = true
+            isPaused = false
+            recordingElapsed = 0
+            startTimer()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func stopRecording() {
+        guard isRecording, let recorder, let fileName = activeFileName else { return }
+        let duration = max(recorder.currentTime, recordingElapsed)
+        recorder.stop()
+        self.recorder = nil
+        activeFileName = nil
+        isRecording = false
+        isPaused = false
+        stopTimer()
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+
+        let title = "Recording \(recordings.count + 1)"
+        let item = AudioRecording(title: title, fileName: fileName, created: Date(), duration: duration)
+        recordings.insert(item, at: 0)
+        store.saveAudioRecordings(recordings, for: noteID)
+        recordingElapsed = 0
+    }
+
+    func togglePlayback(_ recording: AudioRecording) {
+        if playingID == recording.id {
+            stopPlayback()
+            return
+        }
+        stopRecording()
+        let url = store.audioFolderURL(for: noteID).appendingPathComponent(recording.fileName)
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+            try AVAudioSession.sharedInstance().setActive(true)
+            let p = try AVAudioPlayer(contentsOf: url)
+            p.delegate = self
+            p.play()
+            player = p
+            playingID = recording.id
+            playbackDuration = max(p.duration, recording.duration)
+            playbackTime = 0
+            startTimer()
+        } catch {
+            errorMessage = "Couldn’t play this recording."
+        }
+    }
+
+    func seek(to time: TimeInterval) {
+        guard let player else { return }
+        player.currentTime = min(max(0, time), player.duration)
+        playbackTime = player.currentTime
+    }
+
+    func stopPlayback() {
+        player?.stop()
+        player = nil
+        playingID = nil
+        playbackTime = 0
+        playbackDuration = 0
+        if !isRecording { stopTimer() }
+    }
+
+    func delete(_ recording: AudioRecording) {
+        if playingID == recording.id { stopPlayback() }
+        recordings.removeAll { $0.id == recording.id }
+        store.deleteAudioFile(recording.fileName, for: noteID)
+        store.saveAudioRecordings(recordings, for: noteID)
+    }
+
+    func rename(_ recording: AudioRecording, to newTitle: String) {
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let i = recordings.firstIndex(where: { $0.id == recording.id }) else { return }
+        recordings[i].title = trimmed
+        store.saveAudioRecordings(recordings, for: noteID)
+    }
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        DispatchQueue.main.async { self.stopPlayback() }
+    }
+
+    private func startTimer() {
+        stopTimer()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if self.isRecording, let rec = self.recorder {
+                self.recordingElapsed = rec.currentTime
+            } else if let p = self.player, p.isPlaying {
+                self.playbackTime = p.currentTime
+            }
+        }
+    }
+
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+}
+
+/// Toolbar button & popover for lecture audio recording/playback.
+struct AudioNotesButton: View {
+    @ObservedObject var audio: AudioNotesController
+    @State private var showPanel = false
+
+    var body: some View {
+        Button { showPanel = true } label: {
+            Image(systemName: audio.isRecording ? "waveform" : "mic")
+                .font(.system(size: 17, weight: audio.isRecording ? .semibold : .regular))
+                .foregroundStyle(audio.isRecording ? Color.red : Color.accentColor)
+                .frame(width: 34, height: 36)
+                .overlay(alignment: .topTrailing) {
+                    if audio.isRecording {
+                        Circle()
+                            .fill(Color.red)
+                            .frame(width: 8, height: 8)
+                            .offset(x: -2, y: 6)
+                    } else if !audio.recordings.isEmpty {
+                        Text("\(audio.recordings.count)")
+                            .font(.system(size: 9, weight: .bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.accentColor))
+                            .offset(x: 2, y: 2)
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+        .popover(isPresented: $showPanel, arrowEdge: .top) {
+            AudioNotesPanel(audio: audio)
+                .presentationCompactAdaptation(.popover)
+        }
+        .accessibilityLabel(audio.isRecording ? "Recording audio note" : "Audio notes")
+    }
+}
+
+private struct AudioNotesPanel: View {
+    @ObservedObject var audio: AudioNotesController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("Audio Notes")
+                    .font(.headline)
+                Spacer()
+                if audio.isRecording {
+                    Text(formatTime(audio.recordingElapsed))
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.red)
+                }
+            }
+
+            // Record controls
+            HStack(spacing: 10) {
+                Button { audio.toggleRecord() } label: {
+                    Label(audio.isRecording ? "Stop" : "Record",
+                          systemImage: audio.isRecording ? "stop.fill" : "mic.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(audio.isRecording ? .red : .accentColor)
+
+                if audio.isRecording {
+                    Button { audio.pauseOrResumeRecording() } label: {
+                        Image(systemName: audio.isPaused ? "play.fill" : "pause.fill")
+                            .frame(width: 36, height: 34)
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel(audio.isPaused ? "Resume" : "Pause")
+                }
+            }
+
+            if let error = audio.errorMessage {
+                Text(error)
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider()
+
+            if audio.recordings.isEmpty {
+                Text("No recordings yet. Tap Record to capture audio while you take notes.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach(audio.recordings) { rec in
+                            let playing = audio.playingID == rec.id
+                            VStack(spacing: 6) {
+                                HStack(spacing: 10) {
+                                    Button { audio.togglePlayback(rec) } label: {
+                                        Image(systemName: playing ? "stop.circle.fill" : "play.circle.fill")
+                                            .font(.system(size: 26))
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(rec.title)
+                                            .font(.subheadline.weight(.medium))
+                                            .lineLimit(1)
+                                        Text("\(rec.formattedDuration) · \(rec.created.formatted(.dateTime.month(.abbreviated).day().hour().minute()))")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Button(role: .destructive) { audio.delete(rec) } label: {
+                                        Image(systemName: "trash")
+                                            .font(.subheadline)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+
+                                if playing && audio.playbackDuration > 0 {
+                                    Slider(
+                                        value: Binding(get: { audio.playbackTime }, set: { audio.seek(to: $0) }),
+                                        in: 0...audio.playbackDuration
+                                    )
+                                }
+                            }
+                            .padding(10)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(Color(uiColor: .secondarySystemBackground)))
+                        }
+                    }
+                }
+                .frame(maxHeight: 260)
+            }
+        }
+        .padding(18)
+        .frame(width: 340)
+    }
+
+    private func formatTime(_ t: TimeInterval) -> String {
+        let total = max(0, Int(t))
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+}
