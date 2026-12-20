@@ -153,8 +153,28 @@ final class LibraryExporter: ObservableObject {
                 for url in urls { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
                 return
             }
-            self.notice = notice
-            SharePresenter.present(urls)
+            if let notice {
+                // Say what's missing before the share sheet, so the user
+                // doesn't take an incomplete export for a full backup.
+                self.pendingShare = urls
+                self.notice = notice
+            } else {
+                SharePresenter.present(urls)
+            }
+        }
+    }
+
+    /// Files waiting for the user to read `notice` first.
+    private var pendingShare: [URL] = []
+
+    /// Called when the user dismisses `notice`: shares the export, or not.
+    func finishAfterNotice(share: Bool) {
+        let urls = pendingShare
+        pendingShare = []
+        notice = nil
+        if share, !urls.isEmpty {
+            // Let the alert finish closing before presenting.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { SharePresenter.present(urls) }
         }
     }
 

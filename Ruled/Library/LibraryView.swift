@@ -39,7 +39,7 @@ struct LibraryRootView: View {
             if let job = exporter.job {
                 ZStack {
                     Color.black.opacity(0.15).ignoresSafeArea()
-                    ExportProgressCard(job: job)
+                    ExportProgressCard(job: job, onCancel: exporter.cancel)
                 }
                 .transition(.opacity)
             }
@@ -78,6 +78,14 @@ struct LibraryRootView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(store.lastSaveError?.description ?? "")
+        }
+        .alert("Not everything was exported", isPresented: Binding(
+            get: { exporter.notice != nil },
+            set: { if !$0 && exporter.notice != nil { exporter.finishAfterNotice(share: false) } })) {
+            Button("Don’t Share", role: .cancel) { exporter.finishAfterNotice(share: false) }
+            Button("Share Anyway") { exporter.finishAfterNotice(share: true) }
+        } message: {
+            Text(exporter.notice ?? "")
         }
         .alert("Couldn't export", isPresented: Binding(get: { exporter.errorMessage != nil },
                                                       set: { if !$0 { exporter.errorMessage = nil } })) {
