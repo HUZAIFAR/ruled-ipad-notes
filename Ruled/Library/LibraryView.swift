@@ -117,6 +117,54 @@ private struct MissingNoteView: View {
     }
 }
 
+/// Everything the grid derives from the library index.
+private struct DerivedLibrary {
+    var searching = false
+    var folders: [Folder] = []
+    var notes: [NoteMeta] = []
+    var itemCounts: [UUID: Int] = [:]
+    var audioNotes: Set<UUID> = []
+}
+
+/// Memoises `DerivedLibrary`. Reference type on purpose: filling it during a
+/// render must not invalidate the view. While `frozen` (a note is open over
+/// the library) it keeps serving the last result, and recomputes when the
+/// note closes.
+private final class DerivedCache {
+    private struct Key: Equatable {
+        var folderID: UUID?
+        var sort: LibrarySort
+        var query: String
+    }
+    private var key: Key?
+    private var cached = DerivedLibrary()
+
+    func value(folderID: UUID?, sort: LibrarySort, query: String, frozen: Bool,
+               store: LibraryStore) -> DerivedLibrary {
+        let newKey = Key(folderID: folderID, sort: sort, query: query)
+        if frozen, key == newKey { return cached }
+
+        var result = DerivedLibrary()
+        result.searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if result.searching {
+            let found = store.search(query)
+            result.folders = found.folders
+            result.notes = found.notes
+        } else {
+            result.folders = store.folders(in: folderID, sort: sort)
+            result.notes = store.notes(in: folderID, sort: sort)
+        }
+        // One pass over the index instead of one per folder card.
+        for folder in store.index.folders { if let p = folder.parentID { result.itemCounts[p, default: 0] += 1 } }
+        for note in store.index.notes { if let f = note.folderID { result.itemCounts[f, default: 0] += 1 } }
+        result.audioNotes = Set(result.notes.filter { store.hasAudio(for: $0.id) }.map(\.id))
+
+        key = newKey
+        cached = result
+        return result
+    }
+}
+
 private enum LibraryItem: Identifiable, Equatable {
     case folder(Folder)
     case note(NoteMeta)
@@ -208,13 +256,18 @@ struct FolderView: View {
     @State private var mergeInProgress = false
     @State private var mergeError: String?
 
+    /// Sorted lists and counts for the grid. Kept between renders so the
+    /// autosaves of an open note don't redo them behind the editor.
+    @State private var derivedCache = DerivedCache()
+
     private let columns = [GridItem(.adaptive(minimum: 150, maximum: 210), spacing: 26, alignment: .top)]
 
     var body: some View {
-        let searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let found = store.search(query)
-        let folders = searching ? found.folders : store.folders(in: folderID, sort: sort)
-        let notes = searching ? found.notes : store.notes(in: folderID, sort: sort)
+        let derived = derivedCache.value(folderID: folderID, sort: sort, query: query,
+                                         frozen: openNote != nil, store: store)
+        let searching = derived.searching
+        let folders = derived.folders
+        let notes = derived.notes
 
         ScrollView {
             LazyVGrid(columns: columns, alignment: .leading, spacing: 30) {
@@ -228,7 +281,7 @@ struct FolderView: View {
 
                 ForEach(folders) { folder in
                     NavigationLink(value: folder.id) {
-                        FolderCard(folder: folder, itemCount: store.itemCount(in: folder.id),
+                        FolderCard(folder: folder, itemCount: derived.itemCounts[folder.id] ?? 0,
                                    location: searching ? store.locationName(of: folder.parentID) : nil)
                     }
                     .buttonStyle(.plain)
@@ -246,7 +299,7 @@ struct FolderView: View {
                                  location: searching ? store.locationName(of: note.folderID) : nil,
                                  sharedWith: sharedSessions[note.id.uuidString]?.title,
                                  sharedProvider: sharedSessions[note.id.uuidString]?.provider,
-                                 hasAudio: store.hasAudio(for: note.id))
+                                 hasAudio: derived.audioNotes.contains(note.id))
                         .overlay(alignment: .topTrailing) {
                             if merging { MergeBadge(position: mergeSelection.firstIndex(of: note.id).map { $0 + 1 }) }
                         }

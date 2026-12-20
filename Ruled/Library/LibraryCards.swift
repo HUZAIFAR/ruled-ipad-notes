@@ -158,9 +158,11 @@ struct NoteCard: View {
         return parts.joined(separator: ", ")
     }
 
+    private static let dateStyle = Date.FormatStyle().month(.abbreviated).day().hour().minute()
+
     private var subtitle: String {
         if let location { return location }
-        let date = note.modified.formatted(.dateTime.month(.abbreviated).day().hour().minute())
+        let date = note.modified.formatted(Self.dateStyle)
         return note.pageCount > 1 ? "\(date) · \(note.pageCount) pp" : date
     }
 }
