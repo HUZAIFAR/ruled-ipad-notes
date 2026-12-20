@@ -46,14 +46,33 @@ final class TextBoxesOverlay: UIView {
         dismissEditing()
     }
 
+    /// Typing is saved after a short pause instead of on every keystroke
+    /// (each save JSON-encodes every box, writes the file, and nudges Live).
+    private static let textSaveDelay: TimeInterval = 0.6
     private var textSaveWork: DispatchWorkItem?
 
     /// Flushes any debounced text-box edits immediately.
     func flushPendingChanges() {
         guard let work = textSaveWork else { return }
         work.cancel()
-        textSaveWork = nil
+        textSaveWork = nil  // cleared first: onChange → host save may call back in here
         onChange?(boxes, true)
+    }
+
+    private func cancelPendingTextSave() {
+        textSaveWork?.cancel()
+        textSaveWork = nil
+    }
+
+    private func scheduleTextSave() {
+        textSaveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.textSaveWork = nil
+            self.onChange?(self.boxes, true)
+        }
+        textSaveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.textSaveDelay, execute: work)
     }
 
     // Pure passthrough: NEVER mutate state inside hitTest (hover/accessibility queries trigger it).
@@ -105,6 +124,7 @@ final class TextBoxesOverlay: UIView {
 
     func dismissEditing() {
         endEditing(true)
+        flushPendingChanges()
         activeID = nil
         // Prune completely empty transparent boxes so accidental taps don't leave invisible ghosts.
         let before = boxes.count
@@ -148,6 +168,8 @@ final class TextBoxesOverlay: UIView {
                 let v = TextBoxView(box: box)
                 v.onActivate = { [weak self] id in self?.activate(id) }
                 v.onUpdate = { [weak self] updated in self?.update(updated) }
+                v.onTextChange = { [weak self] id, text in self?.updateText(id, text: text) }
+                v.onEndEditing = { [weak self] _ in self?.flushPendingChanges() }
                 v.onMove = { [weak self] id, delta, ended in self?.move(id, deltaScreen: delta, ended: ended) }
                 v.onResize = { [weak self] id, delta, ended in self?.resize(id, deltaScreen: delta, ended: ended) }
                 v.onDelete = { [weak self] id in self?.delete(id) }
@@ -163,13 +185,22 @@ final class TextBoxesOverlay: UIView {
         if let v = views[id] { bringSubviewToFront(v) }
     }
 
+    /// Style changes (font, colors, background) commit immediately.
     private func update(_ updated: PageTextBox) {
         guard let i = boxes.firstIndex(where: { $0.id == updated.id }) else { return }
         var copy = updated
         copy.clampToPage()
         boxes[i] = copy
         views[copy.id]?.configure(with: copy, active: activeID == copy.id)
+        cancelPendingTextSave()
         onChange?(boxes, true)
+    }
+
+    /// Keystrokes only update the model; the write happens after a pause.
+    private func updateText(_ id: UUID, text: String) {
+        guard let i = boxes.firstIndex(where: { $0.id == id }), boxes[i].text != text else { return }
+        boxes[i].text = text
+        scheduleTextSave()
     }
 
     private func move(_ id: UUID, deltaScreen: CGPoint, ended: Bool) {
@@ -179,6 +210,7 @@ final class TextBoxesOverlay: UIView {
         boxes[i].y += deltaScreen.y / z
         boxes[i].clampToPage()
         layoutBoxes()
+        if ended { cancelPendingTextSave() }
         onChange?(boxes, ended)
     }
 
@@ -189,6 +221,7 @@ final class TextBoxesOverlay: UIView {
         boxes[i].height += deltaScreen.y / z
         boxes[i].clampToPage()
         layoutBoxes()
+        if ended { cancelPendingTextSave() }
         onChange?(boxes, ended)
     }
 
@@ -197,6 +230,7 @@ final class TextBoxesOverlay: UIView {
         boxes.removeAll { $0.id == id }
         views.removeValue(forKey: id)?.removeFromSuperview()
         if activeID == id { activeID = nil }
+        cancelPendingTextSave()
         onChange?(boxes, true)
     }
 }
@@ -208,6 +242,8 @@ private final class TextBoxView: UIView, UITextViewDelegate {
 
     var onActivate: ((UUID) -> Void)?
     var onUpdate: ((PageTextBox) -> Void)?
+    var onTextChange: ((UUID, String) -> Void)?
+    var onEndEditing: ((UUID) -> Void)?
     var onMove: ((UUID, CGPoint, _ ended: Bool) -> Void)?
     var onResize: ((UUID, CGPoint, _ ended: Bool) -> Void)?
     var onDelete: ((UUID) -> Void)?
@@ -352,13 +388,41 @@ private final class TextBoxView: UIView, UITextViewDelegate {
 
     func configure(with box: PageTextBox, active: Bool) {
         self.box = box
-        backgroundColor = box.background.uiColor
-        textView.font = box.uiFont
-        textView.textColor = box.color.uiColor
+        applyStyleIfNeeded()
         if !textView.isFirstResponder && textView.text != box.text {
             textView.text = box.text
         }
         setEditingChrome(active)
+    }
+
+    private struct Style: Equatable {
+        var fontSize: CGFloat
+        var isBold: Bool
+        var isItalic: Bool
+        var color: TextBoxColor
+        var background: TextBoxBackground
+
+        init(_ box: PageTextBox) {
+            fontSize = box.fontSize
+            isBold = box.isBold
+            isItalic = box.isItalic
+            color = box.color
+            background = box.background
+        }
+    }
+
+    private var appliedStyle: Style?
+
+    /// Re-assigning font/textColor resets the text view's typing attributes and
+    /// breaks an in-progress IME composition (Japanese, Chinese, Korean, dictation),
+    /// so only touch them when the style really changed and nothing is being composed.
+    private func applyStyleIfNeeded() {
+        let style = Style(box)
+        guard style != appliedStyle, textView.markedTextRange == nil else { return }
+        appliedStyle = style
+        backgroundColor = box.background.uiColor
+        textView.font = box.uiFont
+        textView.textColor = box.color.uiColor
     }
 
     func setEditingChrome(_ visible: Bool) {
@@ -442,6 +506,12 @@ private final class TextBoxView: UIView, UITextViewDelegate {
 
     func textViewDidChange(_ textView: UITextView) {
         box.text = textView.text ?? ""
-        onUpdate?(box)
+        applyStyleIfNeeded()  // a style change deferred during composition
+        onTextChange?(box.id, box.text)
+    }
+
+    func textViewDidEndEditing(_ textView: UITextView) {
+        applyStyleIfNeeded()
+        onEndEditing?(box.id)
     }
 }
