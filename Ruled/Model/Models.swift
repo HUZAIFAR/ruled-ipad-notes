@@ -88,12 +88,6 @@ struct NoteMeta: Codable, Identifiable, Hashable {
     var pdfPageMap: [Int?]? = nil
     /// 0-based page indices bookmarked by the user.
     var bookmarkedPages: Set<Int> = []
-
-    /// The 0-based PDF page displayed behind note page `index`, or `nil` if paper.
-    func pdfPageIndex(for notePage: Int) -> Int? {
-        guard hasPDF, let map = pdfPageMap, notePage >= 0, notePage < map.count else { return nil }
-        return map[notePage]
-    }
 }
 
 // Decoding lives in extensions so the memberwise initializers stay available.
