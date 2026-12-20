@@ -170,16 +170,23 @@ struct EditorToolbar: View {
 
             divider(tight: tight)
 
-            ZStack(alignment: .leading) {
-                inkOptions(.pen, tight: tight).shown(model.tool == .pen)
-                inkOptions(.highlighter, tight: tight).shown(model.tool == .highlighter)
-                eraserOptions(tight: tight).shown(model.tool == .eraser)
-            }
-            .overlay(alignment: .leading) {
-                selectionOptions(tight: tight).shown(model.tool == .box)
-                tapeOptions(tight: tight).shown(model.tool == .tape)
-                hint("Touch where you need space, then drag down").shown(model.tool == .space)
-                hint("Point over the page — laser trail fades out").shown(model.tool == .laser)
+            Group {
+                switch model.tool {
+                case .pen:
+                    inkOptions(.pen, tight: tight)
+                case .highlighter:
+                    inkOptions(.highlighter, tight: tight)
+                case .eraser:
+                    eraserOptions(tight: tight)
+                case .box:
+                    selectionOptions(tight: tight)
+                case .tape:
+                    tapeOptions(tight: tight)
+                case .space:
+                    hint("Touch where you need space, then drag down")
+                case .laser:
+                    hint("Point over the page — laser trail fades out")
+                }
             }
         }
     }
@@ -208,6 +215,7 @@ struct EditorToolbar: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(pen ? ink.name : "\(ink.name) highlighter")
+                .accessibilityAddTraits(colorIndex == index ? .isSelected : [])
             }
 
             divider(tight: tight)
@@ -225,6 +233,26 @@ struct EditorToolbar: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("\(width.name) \(pen ? "pen" : "highlighter")")
+                .accessibilityAddTraits(widthIndex == width.id ? .isSelected : [])
+            }
+
+            if pen {
+                divider(tight: tight)
+                Button {
+                    model.scribbleToErase.toggle()
+                    model.showToast(model.scribbleToErase ? "Scribble to Erase on" : "Scribble to Erase off")
+                } label: {
+                    Image(systemName: "scribble.variable")
+                        .font(.system(size: 16, weight: model.scribbleToErase ? .semibold : .regular))
+                        .foregroundStyle(model.scribbleToErase ? Color.accentColor : Color.secondary.opacity(0.6))
+                        .frame(width: 32, height: 32)
+                        .background(selection(model.scribbleToErase))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Scribble to Erase")
+                .accessibilityValue(model.scribbleToErase ? "On" : "Off")
+                .accessibilityAddTraits(model.scribbleToErase ? .isSelected : [])
             }
         }
     }
@@ -264,6 +292,7 @@ struct EditorToolbar: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("\(size.name) eraser")
+                .accessibilityAddTraits(model.eraserSizeIndex == size.id ? .isSelected : [])
             }
         }
     }
@@ -281,9 +310,11 @@ struct EditorToolbar: View {
                             .frame(width: 20, height: 20)
                     }
                     .frame(width: 30, height: 34)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("\(choice.label) tape")
+                .accessibilityAddTraits(model.tapeColor == choice ? .isSelected : [])
             }
             hint("Drag over answers · tap to peel · hold to delete")
         }
@@ -304,6 +335,7 @@ struct EditorToolbar: View {
                             .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
             .padding(3)
@@ -332,22 +364,28 @@ struct EditorToolbar: View {
             if showsHistory { history }
 
             // Eye toggle: hide or show all annotations cleanly.
+            let anyHidden = model.annotationsHidden || model.inkHidden
             Button {
                 withAnimation(.easeInOut(duration: 0.16)) {
-                    model.annotationsHidden.toggle()
+                    if anyHidden {
+                        model.annotationsHidden = false
+                        model.inkHidden = false
+                    } else {
+                        model.annotationsHidden = true
+                    }
                 }
             } label: {
-                Image(systemName: model.annotationsHidden ? "eye.slash.fill" : "eye")
-                    .font(.system(size: 17, weight: model.annotationsHidden ? .semibold : .regular))
-                    .foregroundStyle(model.annotationsHidden ? Color.white : Color.accentColor)
+                Image(systemName: anyHidden ? "eye.slash.fill" : "eye")
+                    .font(.system(size: 17, weight: anyHidden ? .semibold : .regular))
+                    .foregroundStyle(anyHidden ? Color.white : Color.accentColor)
                     .frame(width: 34, height: 32)
                     .background(
                         RoundedRectangle(cornerRadius: 8)
-                            .fill(model.annotationsHidden ? Color.orange : Color.clear)
+                            .fill(anyHidden ? Color.orange : Color.clear)
                     )
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(model.annotationsHidden ? "Show writing" : "Hide writing")
+            .accessibilityLabel(anyHidden ? "Show writing" : "Hide writing")
 
             // Bookmark current page
             Button { model.toggleCurrentPageBookmark() } label: {
@@ -562,6 +600,7 @@ struct EditorToolbar: View {
                 Button(role: .destructive) { onDeletePage() } label: {
                     Label("Delete Page \(model.currentPage)", systemImage: "trash")
                 }
+                .disabled(model.pageCount <= 1)
             }
         } label: {
             Image(systemName: "ellipsis.circle")

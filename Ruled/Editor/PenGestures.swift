@@ -55,29 +55,12 @@ enum PenGestures {
         return total
     }
 
-    /// Counts sharp back-and-forth reversals along the stroke's dominant axis
-    /// (works for horizontal, vertical, and diagonal scribbles).
-    static func dominantAxisReversals(of pts: [CGPoint]) -> Int {
+    /// Counts sharp back-and-forth reversals along an axis (`axisX`, `axisY`),
+    /// normalized by `zoomScale` so gestures feel identical at any zoom level.
+    private static func axisReversals(of pts: [CGPoint], axisX: CGFloat, axisY: CGFloat,
+                                      minExcursion: CGFloat) -> Int {
         guard pts.count >= 4 else { return 0 }
-        let box = boundingBox(of: pts)
-        let n = CGFloat(pts.count)
-        let meanX = pts.reduce(CGFloat(0)) { $0 + $1.x } / n
-        let meanY = pts.reduce(CGFloat(0)) { $0 + $1.y } / n
-        var cxx: CGFloat = 0, cyy: CGFloat = 0, cxy: CGFloat = 0
-        for p in pts {
-            let dx = p.x - meanX, dy = p.y - meanY
-            cxx += dx * dx
-            cyy += dy * dy
-            cxy += dx * dy
-        }
-        // Principal eigenvector of the 2×2 covariance matrix.
-        let angle = 0.5 * atan2(2 * cxy, cxx - cyy)
-        let ax = cos(angle), ay = sin(angle)
-
-        let projected = pts.map { ($0.x - meanX) * ax + ($0.y - meanY) * ay }
-        // Cap excursion threshold so long horizontal scratch-outs across sentences still register tight zigzags.
-        let minDim = min(box.width, box.height)
-        let minExcursion = min(20.0, max(5.5, 0.22 * minDim))
+        let projected = pts.map { $0.x * axisX + $0.y * axisY }
 
         var reversals = 0
         var direction = 0 // -1 or +1
@@ -114,6 +97,37 @@ enum PenGestures {
         return reversals
     }
 
+    /// Counts sharp back-and-forth reversals along the stroke's dominant or minor axis
+    /// (works for horizontal, vertical, diagonal, and wide sawtooth scribbles).
+    static func dominantAxisReversals(of pts: [CGPoint], zoomScale: CGFloat = 1.0,
+                                      includeMinorAxis: Bool = false) -> Int {
+        guard pts.count >= 4 else { return 0 }
+        let z = max(zoomScale, 0.25)
+        let box = boundingBox(of: pts)
+        let n = CGFloat(pts.count)
+        let meanX = pts.reduce(CGFloat(0)) { $0 + $1.x } / n
+        let meanY = pts.reduce(CGFloat(0)) { $0 + $1.y } / n
+        var cxx: CGFloat = 0, cyy: CGFloat = 0, cxy: CGFloat = 0
+        for p in pts {
+            let dx = p.x - meanX, dy = p.y - meanY
+            cxx += dx * dx
+            cyy += dy * dy
+            cxy += dx * dy
+        }
+        // Principal eigenvector of the 2×2 covariance matrix.
+        let angle = 0.5 * atan2(2 * cxy, cxx - cyy)
+        let ax = cos(angle), ay = sin(angle)
+
+        // Zoom-normalized excursion threshold: tight enough for intentional zigzags,
+        // large enough to ignore pen jitter and normal cursive strokes.
+        let minDim = min(box.width, box.height)
+        let minExcursion = min(22.0 / z, max(7.0 / z, 0.24 * minDim))
+        let major = axisReversals(of: pts, axisX: ax, axisY: ay, minExcursion: minExcursion)
+        if !includeMinorAxis { return major }
+        let minor = axisReversals(of: pts, axisX: -ay, axisY: ax, minExcursion: minExcursion)
+        return max(major, minor)
+    }
+
     // MARK: - Scribble to Erase
 
     /// If `candidate` is a scribble-out gesture overlapping existing ink in
@@ -122,33 +136,38 @@ enum PenGestures {
     static func detectScribble(stroke candidate: PKStroke, in existing: [PKStroke], zoomScale: CGFloat = 1.0) -> [Int]? {
         guard !existing.isEmpty else { return nil }
         let z = max(zoomScale, 0.25)
-        let pts = downsample(points(of: candidate, minStep: 2.0 / z), maxCount: 160)
-        guard pts.count >= 6 else { return nil }
+        let pts = downsample(points(of: candidate, minStep: 2.0 / z), maxCount: 240)
+        guard pts.count >= 8 else { return nil }
 
         let box = boundingBox(of: pts)
         let maxDim = max(box.width, box.height)
-        guard maxDim * z >= 16 else { return nil }
+        guard maxDim * z >= 22 else { return nil }
 
         let length = pathLength(of: pts)
-        guard length * z >= 52 else { return nil }
+        guard length * z >= 95 else { return nil }
 
         let diag = max(hypot(box.width, box.height), 1)
         let endGap = hypot(pts.last!.x - pts.first!.x, pts.last!.y - pts.first!.y)
-        let reversals = dominantAxisReversals(of: pts)
+        // Checking both axes catches wide horizontal / tall vertical sawtooth scratch-outs.
+        let reversals = dominantAxisReversals(of: pts, zoomScale: z, includeMinorAxis: true)
+        let density = length / diag
 
-        let isDenseZigZag = reversals >= 4 && length / diag >= 2.15 && endGap < length * 0.55
-        let isHeavyScrub = reversals >= 3 && length / diag >= 3.1 && endGap < length * 0.45
+        // Tuned conservatively so normal letters ("m", "w", "W", "mm", "3", "8", braces,
+        // cursive words) never trigger erasing, while real back-and-forth scratch-outs still do.
+        let isDenseZigZag = reversals >= 6 && density >= 2.35 && endGap < length * 0.55
+        let isHeavyScrub = reversals >= 5 && density >= 3.85 && endGap < length * 0.45
         guard isDenseZigZag || isHeavyScrub else { return nil }
 
-        let pad = 8.0 / z
+        let pad = 3.0 / z
         let hitBox = box.insetBy(dx: -pad, dy: -pad)
-        let hitThreshold: CGFloat = 11.0 / z
+        let hitThreshold: CGFloat = 4.5 / z
         var hits: [Int] = []
 
         for (index, stroke) in existing.enumerated() {
             let bounds = stroke.renderBounds
             guard !bounds.isNull, bounds.intersects(hitBox) else { continue }
-            if scribble(pts, intersects: stroke, threshold: hitThreshold) {
+            let isHighlighter = stroke.ink.inkType == .marker
+            if scribble(pts, intersects: stroke, threshold: hitThreshold, requireCrossing: isHighlighter) {
                 hits.append(index)
             }
         }
@@ -161,23 +180,31 @@ enum PenGestures {
         return (0..<maxCount).map { pts[Int((Double($0) * step).rounded())] }
     }
 
-    private static func scribble(_ scribblePts: [CGPoint], intersects stroke: PKStroke, threshold: CGFloat) -> Bool {
+    private static func scribble(_ scribblePts: [CGPoint], intersects stroke: PKStroke,
+                                 threshold: CGFloat, requireCrossing: Bool = false) -> Bool {
         let sPts = downsample(points(of: stroke, minStep: 4.0), maxCount: 100)
         guard !sPts.isEmpty else { return false }
 
         // Check actual segment crossings first (handles tall lines crossed by a horizontal scribble).
         if sPts.count >= 2 && scribblePts.count >= 2 {
+            var crossings = 0
             for i in 1..<sPts.count {
                 let a = sPts[i - 1], b = sPts[i]
                 for j in 1..<scribblePts.count {
                     if segmentsIntersect(a, b, scribblePts[j - 1], scribblePts[j]) {
-                        return true
+                        crossings += 1
+                        if !requireCrossing || crossings >= 2 {
+                            return true
+                        }
                     }
                 }
             }
         }
 
-        // Also check proximity so dots / small letters nestled inside the scratch get erased.
+        // For highlighter strokes, require >=2 actual crossings so writing over highlights doesn't wipe them.
+        if requireCrossing { return false }
+
+        // Proximity fallback only with tight threshold so dots / small letters inside the scratch get erased.
         for p in sPts {
             for j in 1..<scribblePts.count {
                 if distanceFromPoint(p, toSegment: scribblePts[j - 1], scribblePts[j]) <= threshold {
@@ -197,26 +224,27 @@ enum PenGestures {
 
     /// Detects a closed loop drawn around existing strokes (Circle to Lasso).
     /// Returns nil for normal letters like "o", "0", or empty circles.
-    static func detectLassoLoop(stroke candidate: PKStroke, in existing: [PKStroke]) -> LassoMatch? {
+    static func detectLassoLoop(stroke candidate: PKStroke, in existing: [PKStroke], zoomScale: CGFloat = 1.0) -> LassoMatch? {
         guard !existing.isEmpty else { return nil }
-        let pts = points(of: candidate, minStep: 3.0)
+        let z = max(zoomScale, 0.25)
+        let pts = points(of: candidate, minStep: 3.0 / z)
         guard pts.count >= 10 else { return nil }
 
         let box = boundingBox(of: pts)
         let maxDim = max(box.width, box.height)
-        guard maxDim >= 44, min(box.width, box.height) >= 32 else { return nil }
+        guard maxDim * z >= 44, min(box.width, box.height) * z >= 32 else { return nil }
 
         // Must be closed (or nearly closed).
         let endGap = hypot(pts.last!.x - pts.first!.x, pts.last!.y - pts.first!.y)
-        guard endGap <= max(46, 0.34 * maxDim) else { return nil }
+        guard endGap <= max(46.0 / z, 0.34 * maxDim) else { return nil }
 
         // Must not be a scribble.
-        guard dominantAxisReversals(of: pts) < 4 else { return nil }
+        guard dominantAxisReversals(of: pts, zoomScale: z, includeMinorAxis: true) < 4 else { return nil }
 
         // Must enclose a meaningful open area.
         let area = abs(signedPolygonArea(pts))
         let boxArea = max(box.width * box.height, 1)
-        guard area >= 1000, area / boxArea >= 0.30 else { return nil }
+        guard area * z * z >= 1000, area / boxArea >= 0.30 else { return nil }
 
         // Total signed turning angle should wind around close to a full loop (~2π).
         let turn = abs(totalTurningAngle(of: pts))
@@ -273,12 +301,13 @@ enum PenGestures {
 
     /// Recognizes basic geometric shapes (line, circle, ellipse, triangle,
     /// rectangle/quad) and returns a clean `PKStroke` with the original ink.
-    static func recognizeShape(from stroke: PKStroke) -> PKStroke? {
-        let pts = points(of: stroke, minStep: 2.0)
+    static func recognizeShape(from stroke: PKStroke, zoomScale: CGFloat = 1.0) -> PKStroke? {
+        let z = max(zoomScale, 0.25)
+        let pts = points(of: stroke, minStep: 2.0 / z)
         guard pts.count >= 4 else { return nil }
         let box = boundingBox(of: pts)
         let maxDim = max(box.width, box.height)
-        guard maxDim >= 24 else { return nil }
+        guard maxDim * z >= 24 else { return nil }
 
         let length = pathLength(of: pts)
         let start = pts.first!, end = pts.last!
@@ -296,18 +325,18 @@ enum PenGestures {
         let opacity = min(max(totalA / count, 0.1), 1.0)
 
         // 1. Straight line
-        if direct >= 24 && direct / max(length, 1) >= 0.89 {
+        if direct * z >= 24 && direct / max(length, 1) >= 0.89 {
             return makeStroke(from: interpolateLine(from: start, to: end), ink: stroke.ink,
                               width: width, opacity: opacity)
         }
 
         // Remaining shapes must be closed loops.
-        guard direct <= max(38, 0.30 * maxDim), pts.count >= 8 else { return nil }
+        guard direct <= max(38.0 / z, 0.30 * maxDim), pts.count >= 8 else { return nil }
 
         // 2. Polygon simplification (RDP) — check corners BEFORE radial circle check
         // so hand-drawn squares and rectangles don't snap to circles!
         let closed = pts + [pts[0]]
-        let epsilon = max(8, 0.08 * maxDim)
+        let epsilon = max(8.0 / z, 0.08 * maxDim)
         var simplified = rdpSimplify(closed, epsilon: epsilon)
         if simplified.count > 1, hypot(simplified.last!.x - simplified.first!.x,
                                        simplified.last!.y - simplified.first!.y) < epsilon {
@@ -327,7 +356,7 @@ enum PenGestures {
         let circularity = (4 * CGFloat.pi * polyArea) / max(length * length, 1)
 
         // Triangles & rectangles/quads take priority when corners are crisp and circularity isn't very round.
-        if simplified.count == 3 {
+        if simplified.count == 3 && circularity < 0.82 {
             let tri = interpolateClosedPolygon(simplified)
             return makeStroke(from: tri, ink: stroke.ink, width: width, opacity: opacity)
         }
@@ -348,7 +377,7 @@ enum PenGestures {
         }
 
         // Smooth circle / ellipse
-        if stdDev < 0.22 && min(rx, ry) >= 10 {
+        if stdDev < 0.22 && min(rx, ry) * z >= 10 {
             let aspect = rx / ry
             let finalRX: CGFloat
             let finalRY: CGFloat
@@ -371,6 +400,7 @@ enum PenGestures {
         while changed && current.count > 3 {
             changed = false
             var next: [CGPoint] = []
+            var remaining = current.count
             for i in 0..<current.count {
                 let prev = current[(i - 1 + current.count) % current.count]
                 let curr = current[i]
@@ -381,8 +411,9 @@ enum PenGestures {
                 let l2 = max(hypot(v2.x, v2.y), 0.001)
                 let dot = min(1, max(-1, (v1.x * v2.x + v1.y * v2.y) / (l1 * l2)))
                 let turn = acos(dot)
-                if turn < angleTolerance {
+                if remaining > 3 && turn < angleTolerance {
                     changed = true
+                    remaining -= 1
                 } else {
                     next.append(curr)
                 }
