@@ -26,6 +26,10 @@ struct EditorToolbar: View {
                 .ignoresSafeArea(edges: .top)
         )
         .background { cornerInsetReader }
+        .onChange(of: model.tool) { _, tool in
+            // The long hint lives in a toast so the options row stays narrow.
+            if tool == .tape { model.showToast("Drag over answers · tap to peel · hold to delete") }
+        }
     }
 
     // MARK: Variants
@@ -170,23 +174,41 @@ struct EditorToolbar: View {
 
             divider(tight: tight)
 
+            options(tight: tight)
+        }
+    }
+
+    /// The options beside the tool buttons. Every tool's options are laid out
+    /// (invisibly) at once, so the section is always as wide as the widest and
+    /// the tool buttons, and the rest of the toolbar, never shift or re-wrap
+    /// when the tool changes.
+    private func options(tight: Bool) -> some View {
+        ZStack(alignment: .leading) {
             Group {
-                switch model.tool {
-                case .pen:
-                    inkOptions(.pen, tight: tight)
-                case .highlighter:
-                    inkOptions(.highlighter, tight: tight)
-                case .eraser:
-                    eraserOptions(tight: tight)
-                case .box:
-                    selectionOptions(tight: tight)
-                case .tape:
-                    tapeOptions(tight: tight)
-                case .space:
-                    hint("Touch where you need space, then drag down")
-                case .laser:
-                    hint("Point over the page — laser trail fades out")
-                }
+                inkOptions(.pen, tight: tight)
+                inkOptions(.highlighter, tight: tight)
+                eraserOptions(tight: tight)
+                selectionOptions(tight: tight)
+                tapeOptions(tight: tight)
+            }
+            .hidden()
+            .accessibilityHidden(true)
+
+            switch model.tool {
+            case .pen:
+                inkOptions(.pen, tight: tight)
+            case .highlighter:
+                inkOptions(.highlighter, tight: tight)
+            case .eraser:
+                eraserOptions(tight: tight)
+            case .box:
+                selectionOptions(tight: tight)
+            case .tape:
+                tapeOptions(tight: tight)
+            case .space:
+                hint("Touch, then drag down")
+            case .laser:
+                hint("Point to show a fading trail")
             }
         }
     }
@@ -316,7 +338,6 @@ struct EditorToolbar: View {
                 .accessibilityLabel("\(choice.label) tape")
                 .accessibilityAddTraits(model.tapeColor == choice ? .isSelected : [])
             }
-            hint("Drag over answers · tap to peel · hold to delete")
         }
     }
 
