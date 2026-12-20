@@ -173,7 +173,14 @@ struct PagesOverview: View {
         dismiss()
     }
 
+    /// Goes through the canvas so the change is undoable, like the toolbar's
+    /// bookmark button; otherwise undoing a page edit could bring back the
+    /// bookmarks from before this change.
     private func toggleBookmark(_ index: Int) {
+        if let canvas = model.canvas {
+            canvas.toggleBookmark(index)
+            return
+        }
         if model.bookmarkedPages.contains(index) {
             model.bookmarkedPages.remove(index)
         } else {
