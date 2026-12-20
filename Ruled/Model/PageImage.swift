@@ -28,8 +28,8 @@ struct PageImage: Codable, Identifiable, Equatable {
     }
 
     func drawInExportContext(_ ctx: CGContext, folderURL: URL) {
-        let url = folderURL.appendingPathComponent(fileName)
-        guard let image = UIImage(contentsOfFile: url.path) else { return }
+        guard let url = SafeFileName.url(in: folderURL, fileName),
+              let image = UIImage(contentsOfFile: url.path) else { return }
         UIGraphicsPushContext(ctx)
         image.draw(in: CGRect(x: x, y: y, width: width, height: height))
         UIGraphicsPopContext()
@@ -59,5 +59,24 @@ extension PageImage: FiniteForSaving {
         copy.width = width.finite(or: 240)
         copy.height = height.finite(or: 240)
         return copy
+    }
+}
+
+/// File names stored in JSON (images, audio) are only trusted when they are a
+/// single plain path component, so a damaged or hand-edited index can never
+/// make the app read or play a file outside the note's own folder.
+enum SafeFileName {
+    static func isValid(_ name: String) -> Bool {
+        !name.isEmpty
+            && name != "."
+            && name != ".."
+            && !name.contains("/")
+            && !name.contains("\\")
+            && !name.contains("\0")
+            && name == (name as NSString).lastPathComponent
+    }
+
+    static func url(in folder: URL, _ name: String) -> URL? {
+        isValid(name) ? folder.appendingPathComponent(name, isDirectory: false) : nil
     }
 }

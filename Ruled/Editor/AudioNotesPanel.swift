@@ -201,7 +201,10 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         }
         stopRecording()
         errorMessage = nil
-        let url = store.audioFolderURL(for: noteID).appendingPathComponent(recording.fileName)
+        guard let url = SafeFileName.url(in: store.audioFolderURL(for: noteID), recording.fileName) else {
+            errorMessage = "Couldn’t play this recording."
+            return
+        }
         do {
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
             try AVAudioSession.sharedInstance().setActive(true)

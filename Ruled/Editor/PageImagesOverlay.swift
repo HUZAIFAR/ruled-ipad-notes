@@ -38,8 +38,8 @@ final class PageImagesDisplayView: UIView {
             cache = cache.filter { keep.contains($0.key) }
             missingIDs = missingIDs.intersection(keep)
             for item in newItems where cache[item.id] == nil && !missingIDs.contains(item.id) {
-                let url = folderURL.appendingPathComponent(item.fileName)
-                if let img = UIImage(contentsOfFile: url.path) {
+                if let url = SafeFileName.url(in: folderURL, item.fileName),
+                   let img = UIImage(contentsOfFile: url.path) {
                     cache[item.id] = img
                 } else {
                     missingIDs.insert(item.id)
