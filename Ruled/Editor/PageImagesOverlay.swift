@@ -1,18 +1,116 @@
+import ImageIO
 import PencilKit
 import UIKit
 
+/// Decodes page images without ever holding a full-size photo in memory.
+/// Every function is thread-safe.
+enum PageImageLoader {
+    /// Longest side, in pixels, of any image that is stored or kept for display.
+    static let maxPixelSize: CGFloat = 2048
+
+    /// Decodes an image file straight to a bitmap whose longest side is at most
+    /// `maxPixelSize`, with EXIF orientation applied. ImageIO scales while decoding,
+    /// so the full-size image is never materialized.
+    static func downsampledCGImage(at url: URL, maxPixelSize: Int) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return nil
+        }
+        return thumbnail(of: source, maxPixelSize: maxPixelSize)
+    }
+
+    static func downsampledCGImage(data: Data, maxPixelSize: Int) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return nil
+        }
+        return thumbnail(of: source, maxPixelSize: maxPixelSize)
+    }
+
+    private static func thumbnail(of source: CGImageSource, maxPixelSize: Int) -> CGImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(1, maxPixelSize),
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+    }
+
+    /// For inserting a picked photo: decode the picker's file (from
+    /// `NSItemProvider.loadFileRepresentation`) directly to an upright image no
+    /// larger than 2048 px, at scale 1, without decoding the full photo first.
+    static func imageForInsert(fileAt url: URL) -> UIImage? {
+        downsampledCGImage(at: url, maxPixelSize: Int(maxPixelSize)).map { UIImage(cgImage: $0) }
+    }
+
+    /// Returns an upright (`.up`) image whose longest side is at most `maxPixelSize`
+    /// pixels. Returns `image` itself when it already is, so this is free for
+    /// images that came through `imageForInsert(fileAt:)` or from disk.
+    static func normalized(_ image: UIImage, maxPixelSize: CGFloat = maxPixelSize) -> UIImage {
+        let pixelW = image.cgImage.map { CGFloat($0.width) } ?? image.size.width * image.scale
+        let pixelH = image.cgImage.map { CGFloat($0.height) } ?? image.size.height * image.scale
+        let longest = max(pixelW, pixelH)
+        guard longest.isFinite, longest > 0, image.size.width > 0, image.size.height > 0 else { return image }
+        if image.imageOrientation == .up, image.cgImage != nil, longest <= maxPixelSize {
+            return image
+        }
+        let factor = min(1, maxPixelSize / longest)
+        let target = CGSize(width: max(1, (image.size.width * image.scale * factor).rounded()),
+                            height: max(1, (image.size.height * image.scale * factor).rounded()))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = false
+        format.preferredRange = .standard
+        return UIGraphicsImageRenderer(size: target, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+    }
+
+    /// A full-resolution image straight from the file whose pixels are decoded only
+    /// when it is drawn and are not kept afterwards. Opening it is cheap (header
+    /// only), so export and Live can render it off the main thread.
+    static func lazyImage(at url: URL) -> CGImage? {
+        let noCache = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, noCache),
+              CGImageSourceGetCount(source) > 0 else { return nil }
+        return CGImageSourceCreateImageAtIndex(source, 0, noCache)
+    }
+}
+
 /// Renders inserted images beneath PencilKit ink so handwriting stays on top.
+///
+/// One `CALayer` per image on screen, positioned (not redrawn) as the canvas
+/// scrolls and zooms; Core Animation scales the bitmap on the GPU. Bitmaps are
+/// decoded off the main thread at a size that fits the image on screen and kept
+/// in an `NSCache` that is emptied on memory warnings.
 final class PageImagesDisplayView: UIView {
     private unowned let host: CanvasViewController
     private var canvasView: PKCanvasView { host.canvasView }
     private let folderURL: URL
 
     private(set) var items: [PageImage] = []
-    private var cache: [UUID: UIImage] = [:]
-    var cachedImages: [UUID: UIImage] { cache }
+
+    /// Decoded display bitmaps (cost = decoded bytes).
+    private let cache = NSCache<NSUUID, DecodedPageImage>()
+    /// Just-inserted or duplicated images whose file may still be queued for
+    /// writing. Dropped as soon as the file decodes from disk.
+    private var pendingImages: [UUID: UIImage] = [:]
+    private var layers: [UUID: PageImageLayer] = [:]
+    private var reusableLayers: [PageImageLayer] = []
+    private var inFlight: [UUID: Int] = [:]
+    private var failures: [UUID: (count: Int, at: CFTimeInterval)] = [:]
+    private var retryScheduled = false
+    private let wanted = WantedImageIDs()
+    private let decodeQueue = DispatchQueue(label: "ruled.page-images.decode", qos: .userInitiated)
+
+    /// False when the note has no images (or they're hidden): the per-frame
+    /// scroll/zoom refresh can skip this view entirely.
+    var needsRedrawOnScroll: Bool { !items.isEmpty && !isHidden }
 
     var areHidden = false {
-        didSet { isHidden = areHidden }
+        didSet {
+            isHidden = areHidden
+            updateVisibleLayers()
+        }
     }
 
     init(host: CanvasViewController, folderURL: URL) {
@@ -21,54 +119,341 @@ final class PageImagesDisplayView: UIView {
         super.init(frame: .zero)
         isUserInteractionEnabled = false
         backgroundColor = .clear
-        contentMode = .redraw
         autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        cache.totalCostLimit = 48 * 1024 * 1024
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(releaseMemory),
+                       name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+        nc.addObserver(self, selector: #selector(releaseCachedBitmaps),
+                       name: UIApplication.didEnterBackgroundNotification, object: nil)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    private var itemsByID: Set<UUID> = []
-    private var missingIDs: Set<UUID> = []
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    // MARK: Items
 
     func setItems(_ newItems: [PageImage]) {
-        items = newItems
         let keep = Set(newItems.map(\.id))
-        if keep != itemsByID {
-            itemsByID = keep
-            cache = cache.filter { keep.contains($0.key) }
-            missingIDs = missingIDs.intersection(keep)
-            for item in newItems where cache[item.id] == nil && !missingIDs.contains(item.id) {
-                if let url = SafeFileName.url(in: folderURL, item.fileName),
-                   let img = UIImage(contentsOfFile: url.path) {
-                    cache[item.id] = img
-                } else {
-                    missingIDs.insert(item.id)
-                }
+        for old in items where !keep.contains(old.id) {
+            cache.removeObject(forKey: old.id as NSUUID)
+        }
+        items = newItems
+        pendingImages = pendingImages.filter { keep.contains($0.key) }
+        failures = [:]  // retry anything that failed before (e.g. a file that was still being written)
+        updateVisibleLayers()
+    }
+
+    /// Shows `image` for `id` right away (used when inserting or duplicating
+    /// before the file is on disk). Rotated or oversized images are redrawn
+    /// upright at ≤ 2048 px first, so the full-size photo is never retained.
+    func cacheImage(_ image: UIImage, for id: UUID) {
+        pendingImages[id] = PageImageLoader.normalized(image)
+        failures[id] = nil
+        updateVisibleLayers()
+    }
+
+    /// Full-resolution images for export, Live and page duplication: an image
+    /// read lazily from the file (decoded only when drawn, off the main thread)
+    /// or, while its file is still being written, the upright inserted image.
+    /// Never the reduced display bitmaps.
+    var cachedImages: [UUID: UIImage] {
+        var result: [UUID: UIImage] = [:]
+        for item in items {
+            if let url = SafeFileName.url(in: folderURL, item.fileName),
+               let cg = PageImageLoader.lazyImage(at: url) {
+                result[item.id] = UIImage(cgImage: cg)
+            } else if let pending = pendingImages[item.id] {
+                result[item.id] = pending
             }
         }
-        setNeedsDisplay()
+        return result
     }
 
-    func cacheImage(_ image: UIImage, for id: UUID) {
-        cache[id] = image
-        missingIDs.remove(id)
-        setNeedsDisplay()
+    // MARK: Per-frame layout
+
+    /// The canvas calls this on every scroll/zoom frame (via `refreshPaper()`).
+    /// There is nothing to draw — the layers are repositioned instead — and it
+    /// returns immediately when the note has no visible images.
+    override func setNeedsDisplay() {
+        updateVisibleLayers()
     }
 
-    override func draw(_ rect: CGRect) {
-        guard !isHidden, !items.isEmpty else { return }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        updateVisibleLayers()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        updateVisibleLayers()
+    }
+
+    func updateVisibleLayers() {
+        guard !items.isEmpty, !isHidden, window != nil, bounds.width > 0 else {
+            if !layers.isEmpty { recycleAll() }
+            return
+        }
         let z = max(host.zoomScale, 0.01)
         let origin = canvasView.bounds.origin
+        let visible = bounds.insetBy(dx: -64, dy: -64)
+        let screenScale = max(1, window?.screen.scale ?? traitCollection.displayScale)
+        var onScreen = Set<UUID>()
+        var decodes: [(PageImage, Int)] = []
+
         for item in items {
-            guard let img = cache[item.id] else { continue }
             let page = PageLayout.pageRect(item.pageIndex)
-            let onScreen = CGRect(x: (page.minX + item.x) * z - origin.x,
-                                  y: (page.minY + item.y) * z - origin.y,
-                                  width: item.width * z,
-                                  height: item.height * z)
-            guard onScreen.intersects(rect) else { continue }
-            img.draw(in: onScreen)
+            let rect = CGRect(x: (page.minX + item.x) * z - origin.x,
+                              y: (page.minY + item.y) * z - origin.y,
+                              width: item.width * z,
+                              height: item.height * z)
+            guard rect.intersects(visible) else { continue }
+            onScreen.insert(item.id)
+            let layer = layers[item.id] ?? makeLayer(for: item.id)
+            if layer.frame != rect { layer.frame = rect }
+
+            let needed = Self.pixelBucket(for: max(rect.width, rect.height) * screenScale)
+            if let entry = cache.object(forKey: item.id as NSUUID) {
+                layer.show(entry)
+                if entry.pixelMax < needed && !entry.isFullResolution {
+                    decodes.append((item, needed))
+                }
+            } else {
+                // Evicted or not decoded yet: keep whatever the layer shows (or a
+                // placeholder) until the bitmap is ready.
+                decodes.append((item, max(needed, layer.shownPixelMax)))
+            }
         }
+
+        for (id, layer) in layers where !onScreen.contains(id) {
+            layers[id] = nil
+            recycle(layer)
+        }
+        wanted.set(onScreen)  // before queuing, so the decode queue never skips these
+        for (item, bucket) in decodes {
+            requestDecode(item, bucket: bucket)
+        }
+    }
+
+    /// Decode sizes are bucketed so zooming doesn't re-decode on every frame.
+    private static func pixelBucket(for pixels: CGFloat) -> Int {
+        var bucket = 256
+        while CGFloat(bucket) < pixels && CGFloat(bucket) < PageImageLoader.maxPixelSize { bucket *= 2 }
+        return min(bucket, Int(PageImageLoader.maxPixelSize))
+    }
+
+    private func makeLayer(for id: UUID) -> PageImageLayer {
+        let layer = reusableLayers.popLast() ?? PageImageLayer()
+        layer.contentsScale = window?.screen.scale ?? traitCollection.displayScale
+        layer.showPlaceholder()
+        self.layer.addSublayer(layer)
+        layers[id] = layer
+        return layer
+    }
+
+    private func recycle(_ layer: PageImageLayer) {
+        layer.removeFromSuperlayer()
+        layer.clear()
+        if reusableLayers.count < 8 { reusableLayers.append(layer) }
+    }
+
+    private func recycleAll() {
+        for layer in layers.values { recycle(layer) }
+        layers.removeAll()
+        wanted.set([])
+    }
+
+    // MARK: Decoding
+
+    private func requestDecode(_ item: PageImage, bucket: Int, allowPending: Bool = true) {
+        let id = item.id
+        if let current = inFlight[id], current >= bucket { return }
+        if let failure = failures[id] {
+            // A file still being written gets a few spaced-out retries; a missing one gives up.
+            if failure.count >= 5 || CACurrentMediaTime() - failure.at < 0.5 { return }
+        }
+        inFlight[id] = bucket
+        let url = SafeFileName.url(in: folderURL, item.fileName)
+        let pending = allowPending ? pendingImages[id] : nil
+        let wanted = self.wanted
+        decodeQueue.async { [weak self] in
+            var image: CGImage?
+            var fromDisk = false
+            if wanted.contains(id) {
+                if let url, let cg = PageImageLoader.downsampledCGImage(at: url, maxPixelSize: bucket) {
+                    image = cg
+                    fromDisk = true
+                } else if let pending {
+                    image = PageImageLoader.normalized(pending, maxPixelSize: CGFloat(bucket)).cgImage
+                }
+            }
+            let skipped = !wanted.contains(id)
+            DispatchQueue.main.async {
+                self?.finishDecode(id: id, bucket: bucket, image: image, fromDisk: fromDisk, skipped: skipped)
+            }
+        }
+    }
+
+    private func finishDecode(id: UUID, bucket: Int, image: CGImage?, fromDisk: Bool, skipped: Bool) {
+        if inFlight[id] == bucket { inFlight[id] = nil }
+        guard items.contains(where: { $0.id == id }) else { return }
+        if skipped {
+            // Scrolled away before decoding started; if it's back on screen, try again.
+            if layers[id] != nil { scheduleRetry() }
+            return
+        }
+        guard let image else {
+            let count = (failures[id]?.count ?? 0) + 1
+            failures[id] = (count, CACurrentMediaTime())
+            scheduleRetry()
+            return
+        }
+        failures[id] = nil
+        if fromDisk {
+            pendingImages[id] = nil
+        } else {
+            schedulePendingRefresh(id)
+        }
+        let pixelMax = max(image.width, image.height)
+        if let existing = cache.object(forKey: id as NSUUID),
+           existing.pixelMax >= pixelMax, !(fromDisk && !existing.isFromDisk) {
+            return
+        }
+        let entry = DecodedPageImage(image: image,
+                                     pixelMax: pixelMax,
+                                     isFullResolution: fromDisk && pixelMax < bucket,
+                                     isFromDisk: fromDisk)
+        cache.setObject(entry, forKey: id as NSUUID, cost: image.bytesPerRow * image.height)
+        layers[id]?.show(entry)
+    }
+
+    /// A bitmap made from the in-memory inserted image is swapped for one decoded
+    /// from disk once the file has been written, so the inserted image can go.
+    private func schedulePendingRefresh(_ id: UUID, attempt: Int = 0) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            guard let self, self.pendingImages[id] != nil,
+                  let item = self.items.first(where: { $0.id == id }) else { return }
+            guard let url = SafeFileName.url(in: self.folderURL, item.fileName),
+                  FileManager.default.fileExists(atPath: url.path) else {
+                if attempt < 10 { self.schedulePendingRefresh(id, attempt: attempt + 1) }
+                return
+            }
+            if self.layers[id] != nil {
+                let shown = self.cache.object(forKey: id as NSUUID)?.pixelMax ?? 1024
+                self.requestDecode(item, bucket: Self.pixelBucket(for: CGFloat(shown)), allowPending: false)
+            } else {
+                self.pendingImages[id] = nil
+                self.cache.removeObject(forKey: id as NSUUID)
+            }
+        }
+    }
+
+    private func scheduleRetry() {
+        guard !retryScheduled else { return }
+        retryScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self else { return }
+            self.retryScheduled = false
+            self.updateVisibleLayers()
+        }
+    }
+
+    // MARK: Memory
+
+    @objc private func releaseMemory() {
+        releaseCachedBitmaps()
+        reusableLayers.removeAll()
+        // The inserted image is only needed until its file exists.
+        for (id, _) in pendingImages {
+            if let item = items.first(where: { $0.id == id }),
+               let url = SafeFileName.url(in: folderURL, item.fileName),
+               FileManager.default.fileExists(atPath: url.path) {
+                pendingImages[id] = nil
+            }
+        }
+    }
+
+    /// On-screen layers keep their bitmaps; everything else can be re-decoded.
+    @objc private func releaseCachedBitmaps() {
+        cache.removeAllObjects()
+    }
+}
+
+/// A decoded display bitmap and how much detail it holds.
+private final class DecodedPageImage {
+    let image: CGImage
+    let pixelMax: Int
+    /// The file is no larger than this, so a bigger decode can't add detail.
+    let isFullResolution: Bool
+    let isFromDisk: Bool
+
+    init(image: CGImage, pixelMax: Int, isFullResolution: Bool, isFromDisk: Bool) {
+        self.image = image
+        self.pixelMax = pixelMax
+        self.isFullResolution = isFullResolution
+        self.isFromDisk = isFromDisk
+    }
+}
+
+/// One on-screen image. Implicit animations are off so scrolling never lags.
+private final class PageImageLayer: CALayer {
+    private(set) var shownPixelMax = 0
+    private weak var shown: DecodedPageImage?
+
+    override init() {
+        super.init()
+        contentsGravity = .resize
+        minificationFilter = .trilinear
+        masksToBounds = true
+    }
+
+    override init(layer: Any) {
+        super.init(layer: layer)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func action(forKey event: String) -> CAAction? { nil }
+
+    func show(_ entry: DecodedPageImage) {
+        guard shown !== entry else { return }
+        shown = entry
+        shownPixelMax = entry.pixelMax
+        contents = entry.image
+        backgroundColor = nil
+    }
+
+    func showPlaceholder() {
+        backgroundColor = UIColor(white: 0.5, alpha: 0.12).cgColor
+    }
+
+    func clear() {
+        shown = nil
+        shownPixelMax = 0
+        contents = nil
+        backgroundColor = nil
+    }
+}
+
+/// The image IDs currently on screen, readable from the decode queue so work
+/// for images scrolled away is skipped.
+private final class WantedImageIDs {
+    private let lock = NSLock()
+    private var ids: Set<UUID> = []
+
+    func set(_ newIDs: Set<UUID>) {
+        lock.lock()
+        if ids != newIDs { ids = newIDs }
+        lock.unlock()
+    }
+
+    func contains(_ id: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return ids.contains(id)
     }
 }
 
