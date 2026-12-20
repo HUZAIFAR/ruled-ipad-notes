@@ -7,14 +7,15 @@ struct EditorToolbar: View {
     let onRename: () -> Void
     let onDeletePage: () -> Void
     let onShowPages: () -> Void
+    let onShowAudio: () -> Void
 
     @State private var cornerInset = CGSize.zero
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
-            singleRow(titleWidth: 140)
-            singleRow(titleWidth: 96)
-            twoRows(titleWidth: 220)
+            singleRow(titleWidth: 160)
+            singleRow(titleWidth: 100)
+            twoRows(titleWidth: 240)
             twoRows(titleWidth: 160)
             narrowRows
             narrowestRows
@@ -32,12 +33,12 @@ struct EditorToolbar: View {
     private func singleRow(titleWidth: CGFloat) -> some View {
         HStack(spacing: 0) {
             leading(titleWidth: titleWidth)
-            Spacer(minLength: 8)
+            Spacer(minLength: 10)
             tools(tight: true)
-            Spacer(minLength: 8)
+            Spacer(minLength: 10)
             actions(pages: .buttons, tight: true)
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 12)
         .padding(.leading, cornerPadding(rowTop: 0))
         .frame(height: 54)
     }
@@ -158,31 +159,14 @@ struct EditorToolbar: View {
         }
     }
 
+    /// Minimalist primary tool strip: Pen, Highlighter, Eraser, Lasso/Box.
+    /// All secondary tools live neatly inside the ••• menu.
     private func tools(tight: Bool = false) -> some View {
         HStack(spacing: toolSpacing(tight)) {
             toolButton(.pen, icon: "pencil.tip", label: "Pen")
             toolButton(.highlighter, icon: "highlighter", label: "Highlighter")
             toolButton(.eraser, icon: "eraser", label: "Eraser")
             toolButton(.box, icon: model.selectionMode.symbol, label: "Select (\(model.selectionMode.label))")
-            toolIcon("checkmark.rectangle", label: "Select all", selected: false) { model.canvas?.selectAll() }
-            toolButton(.space, icon: "arrow.up.and.down.text.horizontal", label: "Insert space")
-            toolIcon("textbox", label: "Add text box", selected: false) {
-                model.canvas?.addTextBox()
-            }
-            toolIcon("photo.badge.plus", label: "Insert image", selected: false) {
-                model.canvas?.pickImage()
-            }
-            toolIcon("note.text.badge.plus", label: "Add sticky note", selected: false) {
-                model.canvas?.addStickyNote()
-            }
-            toolIcon("ruler", label: "Ruler", selected: model.rulerActive) {
-                model.rulerActive.toggle()
-                if model.rulerActive && model.tool != .pen && model.tool != .highlighter && model.tool != .eraser {
-                    model.backToInk()
-                }
-            }
-            toolButton(.tape, icon: "rectangle.fill.on.rectangle.angled.fill", label: "Study tape")
-            toolButton(.laser, icon: "cursorarrow.rays", label: "Laser pointer")
 
             divider(tight: tight)
 
@@ -325,7 +309,7 @@ struct EditorToolbar: View {
             .padding(3)
             .background(Capsule().fill(Color.black.opacity(0.06)))
 
-            hint(model.selectionMode == .lasso ? "Circle ink to select & edit" : "Drag a box to select & edit")
+            hint(model.selectionMode == .lasso ? "Circle ink to select" : "Drag a box to select")
         }
     }
 
@@ -342,11 +326,12 @@ struct EditorToolbar: View {
         iconButton("arrow.uturn.forward", label: "Redo", disabled: !model.canRedo) { model.canvas?.redo() }
     }
 
+    /// Minimalist primary actions: Undo/Redo, Eye, Bookmark, Page Chip, •••, Live, Share.
     private func actions(history showsHistory: Bool = true, pages: PageControls, tight: Bool = false) -> some View {
-        HStack(spacing: tight ? 0 : 4) {
+        HStack(spacing: tight ? 1 : 4) {
             if showsHistory { history }
 
-            // Eye toggle: hide or show writing & sticky notes (ideal for studying PDFs!).
+            // Eye toggle: hide or show all annotations cleanly.
             Button {
                 withAnimation(.easeInOut(duration: 0.16)) {
                     model.annotationsHidden.toggle()
@@ -369,123 +354,91 @@ struct EditorToolbar: View {
                 Image(systemName: model.isCurrentPageBookmarked ? "bookmark.fill" : "bookmark")
                     .font(.system(size: 17, weight: .regular))
                     .foregroundStyle(model.isCurrentPageBookmarked ? Color.orange : Color.accentColor)
-                    .frame(width: 32, height: 36)
+                    .frame(width: 34, height: 36)
             }
             .buttonStyle(.plain)
             .accessibilityLabel(model.isCurrentPageBookmarked ? "Remove bookmark" : "Bookmark page")
 
-            AudioNotesButton(audio: audio)
-
-            if pages == .buttons {
-                iconButton("arrow.up.to.line", label: "First page", disabled: false) { model.canvas?.goToFirstPage() }
-                    .padding(.leading, tight ? 2 : 4)
-                pageChip
-                iconButton("arrow.down.to.line", label: "Last page", disabled: false) { model.canvas?.goToLastPage() }
-                iconButton("doc.badge.plus", label: "Add page",
-                           disabled: model.pageCount >= PageLayout.maxPages) { model.canvas?.addPage() }
-            } else if pages == .chip {
+            if pages == .buttons || pages == .chip {
                 pageChip
             }
 
+            moreMenu(pages: pages)
+
+            LiveButton()
+
             Menu {
-                if pages != .buttons {
-                    Button { model.canvas?.goToFirstPage() } label: {
-                        Label("First Page", systemImage: "arrow.up.to.line")
+                Section("Share whole note") {
+                    Button { model.canvas?.share(.pdf) } label: {
+                        Label("PDF (with writing)", systemImage: "doc.richtext")
                     }
-                    Button { model.canvas?.goToLastPage() } label: {
-                        Label("Last Page", systemImage: "arrow.down.to.line")
+                    Button { model.canvas?.share(.pdfClean) } label: {
+                        Label("Clean PDF (without writing)", systemImage: "doc")
                     }
-                    Button { model.canvas?.addPage() } label: {
-                        Label("Add Page", systemImage: "doc.badge.plus")
+                    Button { model.canvas?.share(.png) } label: {
+                        Label("PNG Images", systemImage: "photo.on.rectangle")
                     }
-                    .disabled(model.pageCount >= PageLayout.maxPages)
-                    Divider()
                 }
+            } label: {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: 18, weight: .regular))
+                    .frame(width: 36, height: 38)
+            }
+            .background(GeometryReader { geo in
+                Color.clear
+                    .onAppear { model.shareButtonFrame = geo.frame(in: .global) }
+                    .onChange(of: geo.frame(in: .global)) { _, frame in model.shareButtonFrame = frame }
+            })
+            .accessibilityLabel("Share")
+        }
+    }
 
-                // Templates
-                Menu {
-                    Picker("Style", selection: $model.paperStyle) {
-                        ForEach(PaperStyle.allCases) { style in
-                            Label(style.label, systemImage: style.symbol).tag(style)
-                        }
-                    }
-                    Divider()
-                    Picker("Paper Color", selection: $model.paperColor) {
-                        ForEach(PaperColor.allCases) { tint in
-                            Text(tint.label).tag(tint)
-                        }
-                    }
-                } label: {
-                    Label("Page Template", systemImage: "doc.text")
+    // MARK: Secondary Tools & Options Menu (•••)
+
+    private func moreMenu(pages: PageControls) -> some View {
+        Menu {
+            // Insert
+            Section("Insert") {
+                Button { model.canvas?.addTextBox() } label: {
+                    Label("Text Box", systemImage: "textbox")
                 }
-
-                // Natural Pen Gestures
-                Menu {
-                    Toggle(isOn: $model.scribbleToErase) {
-                        Label("Scribble to Erase", systemImage: "scribble.variable")
-                    }
-                    Toggle(isOn: $model.circleToLasso) {
-                        Label("Circle to Lasso", systemImage: "lasso")
-                    }
-                    Toggle(isOn: $model.shapeSnapping) {
-                        Label("Hold to Snap Shapes", systemImage: "square.on.circle")
-                    }
-                } label: {
-                    Label("Pen Gestures", systemImage: "hand.point.up.left")
+                Button { model.canvas?.pickImage() } label: {
+                    Label("Image from Photos", systemImage: "photo.badge.plus")
                 }
+                Button { model.canvas?.addStickyNote() } label: {
+                    Label("Sticky Note", systemImage: "note.text.badge.plus")
+                }
+                Button { model.canvas?.selectAll() } label: {
+                    Label("Select All Ink", systemImage: "checkmark.rectangle")
+                }
+                Button { model.tool = .space } label: {
+                    Label("Insert Space", systemImage: "arrow.up.and.down.text.horizontal")
+                }
+            }
 
-                // Study Tape
-                Menu {
-                    Button { model.canvas?.coverAllTapes() } label: {
-                        Label("Cover All Tape", systemImage: "eye.slash")
-                    }
-                    .disabled(model.tapeCount == 0)
-                    Button { model.canvas?.revealAllTapes() } label: {
-                        Label("Reveal All Tape", systemImage: "eye")
-                    }
-                    .disabled(model.tapeCount == 0)
-                } label: {
+            // Tools
+            Section("Tools") {
+                Button { model.tool = .tape } label: {
                     Label("Study Tape", systemImage: "rectangle.fill.on.rectangle.angled.fill")
                 }
-
-                // Sticky Notes
-                Menu {
-                    Menu("Add Sticky Note") {
-                        ForEach(StickyColor.allCases) { color in
-                            Button {
-                                model.stickyDefaultColor = color
-                                model.canvas?.addStickyNote(color: color)
-                            } label: {
-                                Text(color.label)
-                            }
-                        }
-                    }
-                    Button { model.canvas?.collapseAllStickies() } label: {
-                        Label("Collapse All Notes", systemImage: "arrow.down.right.and.arrow.up.left")
-                    }
-                    .disabled(model.stickyCount == 0)
-                    Button { model.canvas?.expandAllStickies() } label: {
-                        Label("Expand All Notes", systemImage: "arrow.up.left.and.arrow.down.right")
-                    }
-                    .disabled(model.stickyCount == 0)
-                    Divider()
-                    Toggle(isOn: $model.stickiesHidden) {
-                        Label("Hide Sticky Notes", systemImage: "note.text")
-                    }
-                } label: {
-                    Label("Sticky Notes", systemImage: "note.text")
+                Button { model.tool = .laser } label: {
+                    Label("Laser Pointer", systemImage: "cursorarrow.rays")
                 }
-
+                Toggle(isOn: $model.rulerActive) {
+                    Label("Ruler", systemImage: "ruler")
+                }
                 Toggle(isOn: $model.arrangingImages) {
                     Label("Arrange Images", systemImage: "photo.on.rectangle.angled")
                 }
                 .disabled(model.imageCount == 0)
-
-                Toggle(isOn: $model.rulerActive) {
-                    Label("Ruler", systemImage: "ruler")
+                Button(action: onShowAudio) {
+                    Label(audio.isRecording ? "Audio Notes (Recording…)" : "Audio Notes",
+                          systemImage: audio.isRecording ? "waveform" : "mic")
                 }
+            }
 
-                // Per-layer visibility controls
+            // Overlays & Layers
+            Section("Organize") {
                 Menu {
                     Toggle(isOn: $model.annotationsHidden) {
                         Label("Hide All Layers", systemImage: "eye.slash")
@@ -510,12 +463,88 @@ struct EditorToolbar: View {
                     Label("Layers", systemImage: "square.3.layers.3d")
                 }
 
+                if model.stickyCount > 0 {
+                    Menu {
+                        ForEach(StickyColor.allCases) { color in
+                            Button {
+                                model.stickyDefaultColor = color
+                                model.canvas?.addStickyNote(color: color)
+                            } label: {
+                                Text("New \(color.label) Note")
+                            }
+                        }
+                        Divider()
+                        Button { model.canvas?.collapseAllStickies() } label: {
+                            Label("Collapse All Notes", systemImage: "arrow.down.right.and.arrow.up.left")
+                        }
+                        Button { model.canvas?.expandAllStickies() } label: {
+                            Label("Expand All Notes", systemImage: "arrow.up.left.and.arrow.down.right")
+                        }
+                    } label: {
+                        Label("Sticky Notes", systemImage: "note.text")
+                    }
+                }
+
+                if model.tapeCount > 0 {
+                    Menu {
+                        Button { model.canvas?.coverAllTapes() } label: {
+                            Label("Cover All Tape", systemImage: "eye.slash")
+                        }
+                        Button { model.canvas?.revealAllTapes() } label: {
+                            Label("Reveal All Tape", systemImage: "eye")
+                        }
+                    } label: {
+                        Label("Study Tape", systemImage: "rectangle.fill.on.rectangle.angled.fill")
+                    }
+                }
+
+                Menu {
+                    Picker("Style", selection: $model.paperStyle) {
+                        ForEach(PaperStyle.allCases) { style in
+                            Label(style.label, systemImage: style.symbol).tag(style)
+                        }
+                    }
+                    Divider()
+                    Picker("Paper Color", selection: $model.paperColor) {
+                        ForEach(PaperColor.allCases) { tint in
+                            Text(tint.label).tag(tint)
+                        }
+                    }
+                } label: {
+                    Label("Page Template", systemImage: "doc.text")
+                }
+
+                Menu {
+                    Toggle(isOn: $model.scribbleToErase) {
+                        Label("Scribble to Erase", systemImage: "scribble.variable")
+                    }
+                    Toggle(isOn: $model.shapeSnapping) {
+                        Label("Hold to Snap Shapes", systemImage: "square.on.circle")
+                    }
+                    Toggle(isOn: $model.circleToLasso) {
+                        Label("Circle to Lasso", systemImage: "lasso")
+                    }
+                } label: {
+                    Label("Pen Gestures", systemImage: "hand.point.up.left")
+                }
+
                 Toggle(isOn: $model.fingerDrawing) {
                     Label("Draw with Finger", systemImage: "hand.draw")
                 }
+            }
 
-                Divider()
-                Button { onRename() } label: { Label("Rename", systemImage: "pencil") }
+            // Pages
+            Section("Pages") {
+                Button { model.canvas?.goToFirstPage() } label: {
+                    Label("First Page", systemImage: "arrow.up.to.line")
+                }
+                Button { model.canvas?.goToLastPage() } label: {
+                    Label("Last Page", systemImage: "arrow.down.to.line")
+                }
+                Button { model.canvas?.addPage() } label: {
+                    Label("Add Page at End", systemImage: "doc.badge.plus")
+                }
+                .disabled(model.pageCount >= PageLayout.maxPages)
                 Button { model.canvas?.duplicatePage(model.currentPage - 1) } label: {
                     Label("Duplicate Page \(model.currentPage)", systemImage: "plus.square.on.square")
                 }
@@ -524,42 +553,25 @@ struct EditorToolbar: View {
                     Label("Insert Page After Page \(model.currentPage)", systemImage: "plus.rectangle.on.rectangle")
                 }
                 .disabled(model.pageCount >= PageLayout.maxPages)
+                Button { onRename() } label: { Label("Rename Note", systemImage: "pencil") }
                 Button(role: .destructive) { onDeletePage() } label: {
                     Label("Delete Page \(model.currentPage)", systemImage: "trash")
                 }
-            } label: {
-                Image(systemName: "ellipsis.circle")
-                    .font(.system(size: 19, weight: .regular))
-                    .frame(width: 36, height: 38)
             }
-            .accessibilityLabel("More")
-
-            LiveButton()
-
-            Menu {
-                Section("Share whole note") {
-                    Button { model.canvas?.share(.pdf) } label: {
-                        Label("PDF (with writing)", systemImage: "doc.richtext")
-                    }
-                    Button { model.canvas?.share(.pdfClean) } label: {
-                        Label("Clean PDF (without writing)", systemImage: "doc")
-                    }
-                    Button { model.canvas?.share(.png) } label: {
-                        Label("PNG Images", systemImage: "photo.on.rectangle")
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.system(size: 19, weight: .regular))
+                .frame(width: 36, height: 38)
+                .overlay(alignment: .topTrailing) {
+                    if audio.isRecording {
+                        Circle()
+                            .fill(Color.red)
+                            .frame(width: 8, height: 8)
+                            .offset(x: -4, y: 7)
                     }
                 }
-            } label: {
-                Image(systemName: "square.and.arrow.up")
-                    .font(.system(size: 19, weight: .regular))
-                    .frame(width: 36, height: 38)
-            }
-            .background(GeometryReader { geo in
-                Color.clear
-                    .onAppear { model.shareButtonFrame = geo.frame(in: .global) }
-                    .onChange(of: geo.frame(in: .global)) { _, frame in model.shareButtonFrame = frame }
-            })
-            .accessibilityLabel("Share")
         }
+        .accessibilityLabel("More tools and options")
     }
 
     // MARK: Pieces
@@ -573,7 +585,7 @@ struct EditorToolbar: View {
                 .foregroundStyle(.primary)
                 .lineLimit(1)
                 .fixedSize()
-                .padding(.horizontal, 7)
+                .padding(.horizontal, 8)
                 .frame(height: 28)
                 .background(Capsule().fill(Color.black.opacity(0.06)))
                 .frame(height: 38)
@@ -585,14 +597,14 @@ struct EditorToolbar: View {
     }
 
     private func toolSpacing(_ tight: Bool) -> CGFloat {
-        tight ? 2 : 6
+        tight ? 3 : 6
     }
 
     private func divider(tight: Bool) -> some View {
         Rectangle()
             .fill(Color.black.opacity(0.12))
             .frame(width: 1, height: 24)
-            .padding(.horizontal, tight ? 3 : 5)
+            .padding(.horizontal, tight ? 4 : 6)
     }
 
     private func selection(_ selected: Bool) -> some View {
@@ -609,7 +621,7 @@ struct EditorToolbar: View {
             Image(systemName: icon)
                 .font(.system(size: 18, weight: selected ? .semibold : .regular))
                 .foregroundStyle(selected ? Color.white : Color.primary)
-                .frame(width: 36, height: 36)
+                .frame(width: 38, height: 36)
                 .background(
                     RoundedRectangle(cornerRadius: 10)
                         .fill(selected ? Color.accentColor : Color.clear)

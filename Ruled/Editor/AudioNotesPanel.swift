@@ -231,7 +231,7 @@ struct AudioNotesButton: View {
     }
 }
 
-private struct AudioNotesPanel: View {
+struct AudioNotesPanel: View {
     @ObservedObject var audio: AudioNotesController
 
     var body: some View {

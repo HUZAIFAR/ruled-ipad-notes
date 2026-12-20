@@ -8,6 +8,7 @@ struct NoteEditorView: View {
     @State private var renameText = ""
     @State private var confirmDeletePage = false
     @State private var showPages = false
+    @State private var showAudio = false
     @State private var showPageBadge = false
     @State private var hideBadgeWork: DispatchWorkItem?
 
@@ -23,7 +24,8 @@ struct NoteEditorView: View {
                           onClose: close,
                           onRename: { renameText = model.title; renaming = true },
                           onDeletePage: { confirmDeletePage = true },
-                          onShowPages: { showPages = true })
+                          onShowPages: { showPages = true },
+                          onShowAudio: { showAudio = true })
             ZStack(alignment: .bottom) {
                 CanvasRepresentable(model: model)
                     .ignoresSafeArea(edges: .bottom)
@@ -40,6 +42,23 @@ struct NoteEditorView: View {
                             .allowsHitTesting(false)
                     }
 
+                    if audio.isRecording {
+                        Button { showAudio = true } label: {
+                            HStack(spacing: 6) {
+                                Circle().fill(Color.white).frame(width: 8, height: 8)
+                                Text("Recording audio · Tap to view")
+                                    .font(.system(size: 13.5, weight: .semibold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Capsule().fill(Color.red))
+                            .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+
                     if model.arrangingImages {
                         Button {
                             withAnimation(.easeInOut(duration: 0.16)) {
@@ -47,6 +66,25 @@ struct NoteEditorView: View {
                             }
                         } label: {
                             Label("Done arranging images", systemImage: "checkmark.circle.fill")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(Capsule().fill(Color.accentColor))
+                                .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    } else if model.tool == .tape || model.tool == .laser || model.tool == .space {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                model.backToInk()
+                            }
+                        } label: {
+                            let label = model.tool == .tape ? "Study Tape · Done"
+                                      : model.tool == .laser ? "Laser Pointer · Done"
+                                      : "Insert Space · Done"
+                            Label(label, systemImage: "checkmark.circle.fill")
                                 .font(.system(size: 13.5, weight: .semibold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 14)
@@ -86,6 +124,9 @@ struct NoteEditorView: View {
                 .padding(.bottom, 18)
                 .animation(.easeInOut(duration: 0.18), value: model.statusToast)
                 .animation(.easeInOut(duration: 0.18), value: model.annotationsHidden)
+                .animation(.easeInOut(duration: 0.18), value: model.tool)
+                .animation(.easeInOut(duration: 0.18), value: model.arrangingImages)
+                .animation(.easeInOut(duration: 0.18), value: audio.isRecording)
 
                 if let progress = model.exportProgress {
                     ExportProgressView(progress: progress)
@@ -112,6 +153,18 @@ struct NoteEditorView: View {
         }
         .sheet(isPresented: $showPages) {
             PagesOverview(model: model)
+        }
+        .sheet(isPresented: $showAudio) {
+            NavigationStack {
+                AudioNotesPanel(audio: audio)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { showAudio = false }
+                        }
+                    }
+            }
+            .presentationDetents([.medium])
         }
     }
 
