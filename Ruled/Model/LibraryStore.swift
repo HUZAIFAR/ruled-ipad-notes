@@ -1005,15 +1005,30 @@ final class LibraryStore: ObservableObject {
         saveList(items, .tapes, to: tapesURL(for: id), of: id)
     }
 
+    /// Whether the note has recordings, for the library card's badge. Checks
+    /// the disk once per note, then answers from memory; saves and loads keep
+    /// the answer current.
     func hasAudio(for id: UUID) -> Bool {
-        FileManager.default.fileExists(atPath: audioIndexURL(for: id).path)
+        if let known = audioPresence.withLock({ $0[id] }) { return known }
+        let exists = FileManager.default.fileExists(atPath: audioIndexURL(for: id).path)
+        audioPresence.withLock { $0[id] = exists }
+        return exists
     }
 
+    /// Known answers for `hasAudio(for:)`.
+    private let audioPresence = OSAllocatedUnfairLock(initialState: [UUID: Bool]())
+
     func loadAudioRecordings(for id: UUID) -> [AudioRecording] {
-        afterPendingWrites { readList(AudioRecording.self, .audio, at: audioIndexURL(for: id), of: id) }
+        let items = afterPendingWrites { readList(AudioRecording.self, .audio, at: audioIndexURL(for: id), of: id) }
+        // An audio.json that couldn't be (fully) read still counts.
+        let present = !items.isEmpty || FileManager.default.fileExists(atPath: audioIndexURL(for: id).path)
+        audioPresence.withLock { $0[id] = present }
+        return items
     }
 
     func saveAudioRecordings(_ items: [AudioRecording], for id: UUID) {
+        guard mayWrite(.audio, of: id) else { return }
+        audioPresence.withLock { $0[id] = !items.isEmpty }
         saveList(items, .audio, to: audioIndexURL(for: id), of: id)
     }
 
@@ -1576,6 +1591,9 @@ final class LibraryStore: ObservableObject {
         }
         thumbnailQueue.async { [self] in
             for id in ids { thumbnailInputs[id] = nil }
+        }
+        audioPresence.withLock { presence in
+            for id in ids { presence[id] = nil }
         }
         let listPaths = Set(ids.flatMap { [stickiesURL(for: $0), textBoxesURL(for: $0), imagesIndexURL(for: $0),
                                           tapesURL(for: $0), audioIndexURL(for: $0)].map(\.path) })
