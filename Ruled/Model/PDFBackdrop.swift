@@ -39,9 +39,14 @@ final class PDFBackdrop {
     static let reopenJump = 24
     /// Pixels per point of the quick preview shown while the sharp bitmap renders.
     static let previewScale: CGFloat = 0.5
-    /// Longest a single full render may be expected to take; heavier pages
-    /// render at a lower scale (a 5000 pt poster page took 2.9 s at 2×).
+    /// Longest a whole-page render of a heavy page may be expected to take;
+    /// heavy pages render at a lower scale (a 5000 pt poster page took 2.9 s
+    /// at 2×).
     static let renderTimeBudget: Double = 1.0
+    /// Whole-page renders costing more than this many milliseconds per
+    /// megapixel mark a page as heavy. Ordinary pages cost 15–80 (photos,
+    /// dense vector art, fixed costs included); the poster page 2,200.
+    static let heavyCostPerMegapixel: Double = 300
 
     /// One document per render lane, each used by one thread at a time.
     private final class DocumentHandle {
@@ -52,7 +57,7 @@ final class PDFBackdrop {
     }
 
     private let handles = PageRenderQueue.Lane.allCases.map { _ in DocumentHandle() }
-    /// Measured render cost per page, in milliseconds per megapixel.
+    /// Measured whole-page render cost per page, in milliseconds per megapixel.
     private var costs: [Int: Double] = [:]
     private let costLock = NSLock()
 
@@ -102,31 +107,38 @@ final class PDFBackdrop {
         let image = PageBitmap.render(region: region, scale: scale) { ctx in
             Self.draw(page, in: ctx, target: CGRect(origin: .zero, size: PageLayout.pageSize))
         }
-        // Remember what slow pages cost, to keep their next renders in budget.
-        // (Fast renders are dominated by fixed costs such as image decoding,
-        // which a per-pixel figure would overstate.)
-        let seconds = CACurrentMediaTime() - start
+        // Remember what whole pages cost, to spot heavy ones. (Rendering a
+        // zoomed-in part of a page costs far more per pixel: every path is
+        // still processed and curves are flattened finer.)
         let megapixels = Double(region.width * region.height * scale * scale) / 1_000_000
-        if seconds > 0.15, megapixels > 0 {
+        if region.size == PageLayout.pageSize, megapixels > 0 {
+            let cost = (CACurrentMediaTime() - start) * 1000 / megapixels
             costLock.lock()
-            costs[pdfPageIndex] = seconds * 1000 / megapixels
+            costs[pdfPageIndex] = cost
             costLock.unlock()
         }
         return image
     }
 
-    /// Highest scale (pixels per point) at which rendering `area` square
-    /// points of this page should fit in `renderTimeBudget`, from what earlier
-    /// renders of the page cost; `desired` unless the page has been slow.
-    func affordableScale(for pdfPageIndex: Int, desired: CGFloat,
-                         area: CGFloat = PageLayout.pageSize.width * PageLayout.pageSize.height) -> CGFloat {
+    /// What a whole-page render of the page cost last time, in milliseconds
+    /// per megapixel, or nil if it hasn't rendered yet.
+    func renderCost(of pdfPageIndex: Int) -> Double? {
         costLock.lock()
-        let cost = costs[pdfPageIndex]
-        costLock.unlock()
-        guard let cost, cost > 0 else { return desired }
+        defer { costLock.unlock() }
+        return costs[pdfPageIndex]
+    }
+
+    func isHeavy(_ pdfPageIndex: Int) -> Bool {
+        (renderCost(of: pdfPageIndex) ?? 0) > Self.heavyCostPerMegapixel
+    }
+
+    /// Highest scale (pixels per point) at which a whole-page render of a
+    /// heavy page should fit in `renderTimeBudget`; `desired` for other pages.
+    func affordableScale(for pdfPageIndex: Int, desired: CGFloat) -> CGFloat {
+        guard let cost = renderCost(of: pdfPageIndex), cost > Self.heavyCostPerMegapixel else { return desired }
         let maxMegapixels = Self.renderTimeBudget * 1000 / cost
-        let maxScale = (maxMegapixels * 1_000_000 / Double(area)).squareRoot()
-        return min(desired, CGFloat(maxScale))
+        let pageArea = Double(PageLayout.pageSize.width * PageLayout.pageSize.height)
+        return min(desired, CGFloat((maxMegapixels * 1_000_000 / pageArea).squareRoot()))
     }
 
     /// Releases the documents (and with them every image they decoded); the
