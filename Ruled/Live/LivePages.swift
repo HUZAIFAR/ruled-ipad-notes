@@ -10,11 +10,15 @@ enum LivePages {
 
     /// Fingerprints keyed by page number (1-based). Fast-path: skips overlay
     /// hashing completely when the note has no text boxes or inserted images.
+    /// `drawnImages`: the images the page PNG can draw (loaded for display). One
+    /// that isn't loaded yet is left out of the page image, so it's left out of
+    /// the fingerprint too, and the page goes again once it's drawn.
     static func fingerprints(of drawing: PKDrawing, pageCount: Int, style: PaperStyle,
                              paperColor: PaperColor = .white,
                              pdfPageMap: [Int?]? = nil,
                              textBoxes: [PageTextBox] = [],
-                             pageImages: [PageImage] = []) -> [Int: String] {
+                             pageImages: [PageImage] = [],
+                             drawnImages: Set<UUID>? = nil) -> [Int: String] {
         guard pageCount > 0 else { return [:] }
         let drawing = (try? PKDrawing(data: drawing.dataRepresentation())) ?? drawing
         var hashes = (0..<pageCount).map { index -> FNV in
@@ -54,7 +58,8 @@ enum LivePages {
             }
         }
         if !pageImages.isEmpty {
-            for img in pageImages where img.pageIndex >= 0 && img.pageIndex < pageCount {
+            for img in pageImages where img.pageIndex >= 0 && img.pageIndex < pageCount
+                && drawnImages?.contains(img.id) != false {
                 hashes[img.pageIndex].add(img.id.uuidString)
                 hashes[img.pageIndex].add(img.fileName)
                 hashes[img.pageIndex].add(img.x); hashes[img.pageIndex].add(img.y)

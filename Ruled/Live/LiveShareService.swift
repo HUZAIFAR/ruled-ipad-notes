@@ -245,6 +245,11 @@ final class LiveShareService: ObservableObject {
         let paperColor: PaperColor
         let pdfPageMap: [Int?]?
         let overlayVersion: Int
+        /// The overlays themselves too: not every edit moves overlayVersion.
+        let textBoxes: [PageTextBox]
+        let pageImages: [PageImage]
+        /// Images loaded for display (only those are drawn).
+        let drawnImages: Set<UUID>
     }
     private var retryDelay: TimeInterval = 2
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
@@ -565,10 +570,13 @@ final class LiveShareService: ObservableObject {
             let drawing = snapshot.drawing, pageCount = snapshot.pageCount, style = snapshot.style
             let paperColor = snapshot.paperColor, pdfPageMap = snapshot.pdfPageMap
             let textBoxes = snapshot.textBoxes, pageImages = snapshot.pageImages
+            let drawnImages = Set(snapshot.cachedImages.keys)
             let key = FingerprintKey(noteID: snapshot.noteID, editedAt: snapshot.editedAt,
                                      pageCount: pageCount, style: style,
                                      paperColor: paperColor, pdfPageMap: pdfPageMap,
-                                     overlayVersion: snapshot.overlayVersion)
+                                     overlayVersion: snapshot.overlayVersion,
+                                     textBoxes: textBoxes, pageImages: pageImages,
+                                     drawnImages: drawnImages)
             let fingerprints: [Int: String]
             if let cached = fingerprintCache, cached.key == key {
                 fingerprints = cached.fingerprints
@@ -576,7 +584,8 @@ final class LiveShareService: ObservableObject {
                 fingerprints = await Task.detached(priority: .userInitiated) {
                     LivePages.fingerprints(of: drawing, pageCount: pageCount, style: style,
                                            paperColor: paperColor, pdfPageMap: pdfPageMap,
-                                           textBoxes: textBoxes, pageImages: pageImages)
+                                           textBoxes: textBoxes, pageImages: pageImages,
+                                           drawnImages: drawnImages)
                 }.value
                 fingerprintCache = (key, fingerprints)
             }
