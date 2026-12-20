@@ -88,15 +88,15 @@ enum NoteExporter {
         let count = min(PageLayout.maxPages, max(layerCount, pageCount ?? 1))
         let inked = inkedPages(drawing)
         let folder = try freshExportFolder()
-        let pdfDoc: CGPDFDocument?
+        let reader: PDFBackdrop.PageReader?
         if let pdfURL {
-            guard let doc = CGPDFDocument(pdfURL as CFURL), doc.isUnlocked, doc.numberOfPages > 0 else {
+            guard let opened = PDFBackdrop.PageReader(url: pdfURL, reopenEvery: .max) else {
                 try? FileManager.default.removeItem(at: folder)
                 throw BackgroundUnavailable()
             }
-            pdfDoc = doc
+            reader = opened
         } else {
-            pdfDoc = nil
+            reader = nil
         }
         let format = UIGraphicsImageRendererFormat()
         format.scale = pngScale
@@ -106,14 +106,14 @@ enum NoteExporter {
         var urls: [URL] = []
         for index in 0..<count {
             try autoreleasepool {
-                let pdfPageIndex = (pdfDoc != nil && pdfPageMap != nil && index < pdfPageMap!.count) ? pdfPageMap![index] : nil
+                let pdfPageIndex = (reader != nil && pdfPageMap != nil && index < pdfPageMap!.count) ? pdfPageMap![index] : nil
                 let pageStickies = stickies.filter { $0.pageIndex == index }
                 let pageTexts = textBoxes.filter { $0.pageIndex == index }
                 let imgs = pageImages.filter { $0.pageIndex == index }
                 let pageTapes = tapes.filter { $0.pageIndex == index }
                 let data = renderer.pngData { ctx in
                     drawPage(index, of: drawing, style: style, paperColor: paperColor,
-                             pdfDoc: pdfDoc, pdfPageIndex: pdfPageIndex,
+                             pdfReader: reader, pdfPageIndex: pdfPageIndex,
                              stickies: pageStickies, textBoxes: pageTexts,
                              pageImages: imgs, imagesFolder: imagesFolder,
                              tapes: pageTapes,
@@ -130,6 +130,15 @@ enum NoteExporter {
     }
 
     /// Renders a note to a PDF file at `url`.
+    ///
+    /// A CoreGraphics PDF context keeps every image it has written (each
+    /// scanned background page, each page's ink) until it is closed, so one
+    /// context for a long note grows by megabytes per page. Long notes are
+    /// therefore written in chunks of a few pages, each through its own
+    /// context with the background PDF opened afresh, and the chunks are then
+    /// joined by copying their bytes (`PDFChunkMerger`). Memory stays flat
+    /// however many pages the note has. A note that fits in one chunk is
+    /// written straight to `url`.
     static func writePDF(drawing: PKDrawing, title: String, style: PaperStyle,
                          paperColor: PaperColor = .white,
                          pdfURL: URL? = nil, pdfPageMap: [Int?]? = nil,
@@ -144,18 +153,87 @@ enum NoteExporter {
                                          pageImages: pageImages, tapes: tapes)
         let count = min(PageLayout.maxPages, max(layerCount, pageCount ?? 1))
         let inked = inkedPages(drawing)
-        let pdfDoc: CGPDFDocument?
+        var chunk = pagesPerChunk(backgroundBytesPerPage: 0)
+        // The background, opened afresh for every chunk (see below).
+        var reader: PDFBackdrop.PageReader?
         if let pdfURL {
-            guard let doc = CGPDFDocument(pdfURL as CFURL), doc.isUnlocked, doc.numberOfPages > 0 else {
+            guard let opened = PDFBackdrop.PageReader(url: pdfURL, reopenEvery: .max) else {
                 throw BackgroundUnavailable()
             }
-            pdfDoc = doc
-        } else {
-            pdfDoc = nil
+            reader = opened
+            let bytes = (try? pdfURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+            chunk = pagesPerChunk(backgroundBytesPerPage: bytes / max(1, opened.pageCount))
         }
+        func closeBackground() {
+            guard let pdfURL, reader != nil else { return }
+            reader = nil // let the document and the images it decoded go first
+            reader = PDFBackdrop.PageReader(url: pdfURL, reopenEvery: .max)
+        }
+
+        func draw(_ index: Int, in cg: CGContext) {
+            let pdfPageIndex = (pdfURL != nil && pdfPageMap != nil && index < pdfPageMap!.count) ? pdfPageMap![index] : nil
+            let pageStickies = stickies.filter { $0.pageIndex == index }
+            let pageTexts = textBoxes.filter { $0.pageIndex == index }
+            let imgs = pageImages.filter { $0.pageIndex == index }
+            let pageTapes = tapes.filter { $0.pageIndex == index }
+            drawPage(index, of: drawing, style: style, paperColor: paperColor,
+                     pdfReader: reader, pdfPageIndex: pdfPageIndex,
+                     stickies: pageStickies, textBoxes: pageTexts,
+                     pageImages: imgs, imagesFolder: imagesFolder,
+                     tapes: pageTapes,
+                     inked: inked, in: cg, inkScale: inkScale)
+        }
+
+        guard count > chunk else {
+            try writePages(0..<count, title: title, to: url, draw: draw) { index in
+                progress(Double(index + 1) / Double(count))
+            }
+            return
+        }
+
+        // Pages take most of the time; joining the chunks the last few percent.
+        let pagesShare = 0.95
+        let parts = try freshPartsFolder()
+        defer { try? FileManager.default.removeItem(at: parts) }
+        var partURLs: [URL] = []
+        for start in stride(from: 0, to: count, by: chunk) {
+            let partURL = parts.appendingPathComponent("part-\(partURLs.count).pdf")
+            try writePages(start..<min(count, start + chunk), title: title, to: partURL, draw: draw) { index in
+                progress(pagesShare * Double(index + 1) / Double(count))
+            }
+            closeBackground() // the images it decoded go with this chunk's context
+            partURLs.append(partURL)
+        }
+        do {
+            try PDFChunkMerger.merge(partURLs, into: url, expectedPageCount: count, progress: { fraction in
+                progress(pagesShare + (1 - pagesShare) * fraction)
+            })
+        } catch let error as PDFChunkMerger.Unsupported {
+            // Never expected (the chunks are CoreGraphics' own files), but an
+            // export that uses more memory beats no export: draw it in one go.
+            NSLog("NoteExporter: %@; writing the PDF in one pass", error.description)
+            closeBackground()
+            try writePages(0..<count, title: title, to: url, draw: draw) { index in
+                progress(Double(index + 1) / Double(count))
+            }
+        }
+    }
+
+    /// Pages written through one PDF context by `writePDF`. Until it closes,
+    /// a context holds about three times a page's share of the background PDF
+    /// (measured: ~4 MB per 1.4 MB photo page) plus ~0.5 MB of ink per page,
+    /// so a chunk holds roughly 24 MB.
+    static func pagesPerChunk(backgroundBytesPerPage: Int) -> Int {
+        let perPage = 3 * max(0, backgroundBytesPerPage) + (512 << 10)
+        return min(48, max(2, (24 << 20) / perPage))
+    }
+
+    /// Writes `pages` of a note as one PDF file through one PDF context.
+    private static func writePages(_ pages: Range<Int>, title: String, to url: URL,
+                                   draw: (Int, CGContext) -> Void,
+                                   pageDone: (Int) -> Void) throws {
         let scale = pdfPageWidth / PageLayout.pageSize.width
         let pdfSize = CGSize(width: pdfPageWidth, height: PageLayout.pageSize.height * scale)
-
         let format = UIGraphicsPDFRendererFormat()
         format.documentInfo = [
             kCGPDFContextTitle as String: title,
@@ -163,26 +241,16 @@ enum NoteExporter {
         ]
         let renderer = UIGraphicsPDFRenderer(bounds: CGRect(origin: .zero, size: pdfSize), format: format)
         try renderer.writePDF(to: url) { ctx in
-            for index in 0..<count {
+            for index in pages {
                 autoreleasepool {
                     ctx.beginPage()
                     let cg = ctx.cgContext
                     cg.saveGState()
                     cg.scaleBy(x: scale, y: scale)
-                    let pdfPageIndex = (pdfDoc != nil && pdfPageMap != nil && index < pdfPageMap!.count) ? pdfPageMap![index] : nil
-                    let pageStickies = stickies.filter { $0.pageIndex == index }
-                    let pageTexts = textBoxes.filter { $0.pageIndex == index }
-                    let imgs = pageImages.filter { $0.pageIndex == index }
-                    let pageTapes = tapes.filter { $0.pageIndex == index }
-                    drawPage(index, of: drawing, style: style, paperColor: paperColor,
-                             pdfDoc: pdfDoc, pdfPageIndex: pdfPageIndex,
-                             stickies: pageStickies, textBoxes: pageTexts,
-                             pageImages: imgs, imagesFolder: imagesFolder,
-                             tapes: pageTapes,
-                             inked: inked, in: cg, inkScale: inkScale)
+                    draw(index, cg)
                     cg.restoreGState()
                 }
-                progress(Double(index + 1) / Double(count))
+                pageDone(index)
             }
         }
     }
@@ -386,14 +454,14 @@ enum NoteExporter {
     /// Paper or PDF background first, then images, then ink, then text boxes, then tape, then sticky notes.
     private static func drawPage(_ index: Int, of drawing: PKDrawing, style: PaperStyle,
                                  paperColor: PaperColor,
-                                 pdfDoc: CGPDFDocument?, pdfPageIndex: Int?,
+                                 pdfReader: PDFBackdrop.PageReader?, pdfPageIndex: Int?,
                                  stickies: [StickyNote],
                                  textBoxes: [PageTextBox] = [],
                                  pageImages: [PageImage] = [],
                                  imagesFolder: URL? = nil,
                                  tapes: [TapeStrip] = [],
                                  inked: Set<Int>, in ctx: CGContext, inkScale: CGFloat) {
-        if let pdfDoc, let pdfPageIndex, let page = pdfDoc.page(at: pdfPageIndex + 1) {
+        if let pdfReader, let pdfPageIndex, let page = pdfReader.page(at: pdfPageIndex) {
             ctx.setFillColor(paperColor.uiColor.cgColor)
             ctx.fill(CGRect(origin: .zero, size: PageLayout.pageSize))
             PDFBackdrop.draw(page, in: ctx, target: CGRect(origin: .zero, size: PageLayout.pageSize))
@@ -444,6 +512,27 @@ enum NoteExporter {
         let root = fm.temporaryDirectory.appendingPathComponent("Exports", isDirectory: true)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         // Prune stale export folders older than 24 hours.
+        if let entries = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey]) {
+            let cutoff = Date().addingTimeInterval(-86400)
+            for entry in entries {
+                if let date = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                   date < cutoff {
+                    try? fm.removeItem(at: entry)
+                }
+            }
+        }
+        let folder = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
+    }
+
+    /// A private temp folder for the chunks of one PDF export, outside the
+    /// export folders (a folder export shares its whole folder). Chunks left
+    /// behind by an export that never finished are removed after a day.
+    private static func freshPartsFolder() throws -> URL {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("ExportParts", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
         if let entries = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey]) {
             let cutoff = Date().addingTimeInterval(-86400)
             for entry in entries {
