@@ -20,6 +20,13 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var index = LibraryIndex()
     /// Bumped whenever a note's thumbnail file is rewritten.
     @Published private(set) var thumbnailVersions: [UUID: Int] = [:]
+    /// True when library.json exists but couldn't be read this launch. The
+    /// library then shows as empty and nothing is written to library.json
+    /// until the app is relaunched, so the real file is never replaced by
+    /// the empty one. The UI should tell the user (see `libraryBackupName`).
+    @Published private(set) var libraryLoadFailed = false
+    /// The copy of the unreadable library.json kept beside it, if one was made.
+    @Published private(set) var libraryBackupName: String?
 
     let rootURL: URL
     let notesURL: URL
@@ -64,9 +71,11 @@ final class LibraryStore: ObservableObject {
                 NSLog("Ruled: \(index.unreadableEntryCount) library entries could not be read; kept them as they are and saved a copy to \(backup ?? "nowhere")")
             }
         } catch {
-            // Never write over a library we couldn't read: keep a uniquely named copy beside it.
-            let backup = backUpLibraryFile()
-            NSLog("Ruled: library.json could not be read (\(error)); saved a copy to \(backup ?? "nowhere")")
+            // Never write over a library we couldn't read: keep a uniquely named
+            // copy beside it, and save nothing to library.json this session.
+            libraryLoadFailed = true
+            libraryBackupName = backUpLibraryFile()
+            NSLog("Ruled: library.json could not be read (\(error)); saved a copy to \(libraryBackupName ?? "nowhere"); library changes won't be saved until relaunch")
         }
     }
 
@@ -89,6 +98,10 @@ final class LibraryStore: ObservableObject {
     }
 
     private func persist() {
+        guard !libraryLoadFailed else {
+            NSLog("Ruled: not saving library.json: it couldn't be read at launch")
+            return
+        }
         let snapshot = index
         ioQueue.async { [indexURL] in
             let encoder = JSONEncoder()
