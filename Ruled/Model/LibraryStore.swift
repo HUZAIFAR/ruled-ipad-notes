@@ -1170,6 +1170,31 @@ final class LibraryStore: ObservableObject {
         }
     }
 
+    /// A note's overlays changed without its ink: redraw its thumbnail from
+    /// `drawing` (the overlays are read once their queued saves land) and, when
+    /// `touch` is true, bump its modified date. Tape alone doesn't touch the
+    /// date, so peeling tape while studying doesn't reorder Recents.
+    func overlaysDidChange(for id: UUID, drawing: PKDrawing, touch: Bool) {
+        guard let i = index.notes.firstIndex(where: { $0.id == id }) else { return }
+        let meta = index.notes[i]
+        if touch {
+            index.notes[i].modified = Date()
+            touchFolder(meta.folderID)
+            persist()
+        }
+        guard !isUnreadable(.drawing, of: id) else { return }
+        let map = meta.pdfPageMap
+        let firstPDFPage: Int? = (meta.hasPDF && !(map?.isEmpty ?? true)) ? (map?[0] ?? nil) : nil
+        let job = ThumbnailJob(id: id, drawing: drawing, style: meta.paperStyle, paperColor: meta.paperColor,
+                               pdfURL: meta.hasPDF ? pdfURL(for: id) : nil, pdfPageIndex: firstPDFPage,
+                               stickies: nil, url: thumbnailURL(for: id))
+        beginWork()
+        thumbnailQueue.async { [self] in
+            refreshThumbnail(job)
+            endWork()
+        }
+    }
+
     // MARK: Thumbnails
 
     /// Thumbnails render here, off the io queue, so the editor never waits on them.

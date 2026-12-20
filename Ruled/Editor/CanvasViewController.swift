@@ -1462,6 +1462,12 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         if layers.contains(.textBoxes) { store.saveTextBoxes(textOverlay.boxes, for: noteID) }
         if layers.contains(.images) { store.savePageImages(imagesDisplay.items, for: noteID) }
         if layers.contains(.tapes) { store.saveTapes(tapeOverlay.strips, for: noteID) }
+        if !layers.contains(.ink) {
+            // Overlays changed without the ink: the library card and date
+            // still have to follow (a saveDrawing does both itself).
+            store.overlaysDidChange(for: noteID, drawing: activeDrawing,
+                                    touch: !layers.isDisjoint(with: [.stickies, .textBoxes, .images]))
+        }
         DispatchQueue.global(qos: .utility).async {
             store.waitForPendingWrites()
             DispatchQueue.main.async { background.end() }
