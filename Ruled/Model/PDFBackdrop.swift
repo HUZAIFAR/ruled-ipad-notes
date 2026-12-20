@@ -196,6 +196,59 @@ final class PDFBackdrop {
         return !doc.isUnlocked
     }
 
+    /// Opens the PDF at `url` once for `body`; nil if it can't be opened or
+    /// is locked. For a few pages at a time: a document keeps every image it
+    /// decodes until released (use `PageReader` to walk many pages).
+    static func withDocument<T>(url: URL, _ body: (CGPDFDocument) throws -> T) rethrows -> T? {
+        guard let document = CGPDFDocument(url as CFURL), document.isUnlocked else { return nil }
+        return try body(document)
+    }
+
+    /// Hands out the pages of a PDF in turn for one long job (export, a
+    /// strip of thumbnails, Live), reopening the document every
+    /// `reopenEvery` pages so the images it decoded are let go as it goes.
+    /// Exporting the 150-page photo PDF with one document peaked at 540 MB;
+    /// reopened every 10 pages, at 159 MB. Use it from one thread at a time.
+    final class PageReader {
+        let url: URL
+        let pageCount: Int
+        private let reopenEvery: Int
+        private var document: CGPDFDocument?
+        private var pagesSinceOpen = 0
+
+        init?(url: URL, reopenEvery: Int = 10) {
+            guard let document = CGPDFDocument(url as CFURL), document.isUnlocked, document.numberOfPages > 0 else {
+                return nil
+            }
+            self.url = url
+            self.pageCount = document.numberOfPages
+            self.reopenEvery = max(1, reopenEvery)
+            self.document = document
+        }
+
+        /// The 0-based page, or nil if there's no such page.
+        func page(at pageIndex: Int) -> CGPDFPage? {
+            guard pageIndex >= 0, pageIndex < pageCount else { return nil }
+            if pagesSinceOpen >= reopenEvery || document == nil {
+                document = nil // release the old one (and its decoded images) first
+                document = CGPDFDocument(url as CFURL)
+                pagesSinceOpen = 0
+            }
+            pagesSinceOpen += 1
+            return document?.page(at: pageIndex + 1)
+        }
+
+        /// Draws a 0-based page like `PDFBackdrop.draw(_:in:target:)`; returns
+        /// false if there's no such page.
+        @discardableResult
+        func draw(pageIndex: Int, in ctx: CGContext,
+                  target: CGRect = CGRect(origin: .zero, size: PageLayout.pageSize)) -> Bool {
+            guard let page = page(at: pageIndex) else { return false }
+            PDFBackdrop.draw(page, in: ctx, target: target)
+            return true
+        }
+    }
+
     /// Draws one 0-based PDF page directly from `url` into a flipped UIKit `CGContext`.
     static func drawDirect(pageIndex: Int, from url: URL, in ctx: CGContext,
                            target: CGRect = CGRect(origin: .zero, size: PageLayout.pageSize)) {
