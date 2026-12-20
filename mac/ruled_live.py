@@ -282,13 +282,18 @@ def display_address(address):
 
 
 def on_local_network(peer, local):
-    """Whether `peer` is on this Mac's own network: private, link-local, or the same subnet."""
+    """Whether `peer` is on this computer's own local subnet or loopback."""
     try:
         peer_ip = ipaddress.ip_address(peer.split("%")[0])
         local_ip = ipaddress.ip_address(local.split("%")[0])
     except ValueError:
         return False
-    if peer_ip.is_loopback or peer_ip.is_link_local or peer_ip.is_private:
+    # Reject 6to4 IPv6 addresses (Python 3.12+ marks 2002::/16 as is_private).
+    if peer_ip.version == 6 and peer_ip in ipaddress.ip_network("2002::/16"):
+        return False
+    if peer_ip.is_loopback:
+        return True
+    if peer_ip.is_link_local:
         return True
     if peer_ip.version != local_ip.version:
         return False
@@ -465,6 +470,7 @@ def _parse_iso_timestamp(value):
     if len(text) > 12 and text[10] == " ":
         text = text[:10] + "T" + text[11:]
     text = re.sub(r"\.(\d+)", lambda m: "." + m.group(1)[:6].ljust(6, "0"), text)
+    text = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", text)
     try:
         dt = datetime.datetime.fromisoformat(text)
     except ValueError:
@@ -790,7 +796,7 @@ class Library:
             if previous and previous != session_id:
                 old = self._find_session_link(previous)
                 if old and self._link_target(os.path.join(self.sessions, old)) == name:
-                    os.unlink(os.path.join(self.sessions, old))
+                    self._remove_link(os.path.join(self.sessions, old))
             link_name = self._session_link(session_id, note["sessionTitle"])
             state["sessionId"] = session_id
             state["sessionProvider"] = note.get("sessionProvider", "claude")
@@ -888,19 +894,29 @@ class Library:
         except OSError:
             return None
 
+    @staticmethod
+    def _remove_link(path):
+        """Safely removes a POSIX symlink or Windows NTFS junction."""
+        if not os.path.lexists(path):
+            return
+        if IS_WINDOWS:
+            try:
+                os.rmdir(path)
+            except OSError:
+                os.unlink(path)
+        else:
+            os.unlink(path)
+
     def _point(self, link, name):
         """Atomically points `link` at notes/<name> (POSIX symlink or Windows NTFS junction)."""
         target_abs = os.path.abspath(os.path.join(self.notes, name))
         if IS_WINDOWS:
             if os.path.lexists(link):
                 try:
-                    os.rmdir(link)
+                    self._remove_link(link)
                 except OSError:
-                    try:
-                        os.unlink(link)
-                    except OSError:
-                        log("Leaving %s alone: could not replace existing entry" % link)
-                        return
+                    log("Leaving %s alone: could not replace existing entry" % link)
+                    return
             try:
                 import _winapi
                 _winapi.CreateJunction(target_abs, link)
@@ -1325,8 +1341,10 @@ class Receiver:
         code = pretty_code(self.code.current())
         log("%s (%s) asked to connect; showing the security code" % (name, address))
 
-        # Always log the pairing code so terminal/headless sessions can read it directly.
-        log("Pairing security code for %s (%s): %s" % (name, address, code))
+        # Never write the active pairing code to readable logs in normal mode;
+        # users see the popup dialog or run `ruled_live.py --code` directly in a terminal.
+        if self.test_mode:
+            log("Test-mode pairing security code for %s (%s): %s" % (name, address, code))
 
         def run():
             try:
@@ -1493,6 +1511,7 @@ class Handler(socketserver.BaseRequestHandler):
 class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 16
     address_family = socket.AF_INET6
 
     def __init__(self, port, receiver, tls):
@@ -1501,11 +1520,16 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
         self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
         self.waiting = collections.OrderedDict()
         self.waiting_lock = threading.Lock()
-        socketserver.TCPServer.__init__(self, ("::", port), Handler)
+        try:
+            socketserver.TCPServer.__init__(self, ("::", port), Handler)
+        except OSError:
+            self.address_family = socket.AF_INET
+            socketserver.TCPServer.__init__(self, ("0.0.0.0", port), Handler)
 
     def server_bind(self):
-        # Accept IPv4 and IPv6 on the same socket.
-        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        if self.address_family == socket.AF_INET6:
+            # Accept IPv4 and IPv6 on the same socket.
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
         socketserver.TCPServer.server_bind(self)
 
     def handle_error(self, request, client_address):
@@ -1566,13 +1590,14 @@ class Advertiser:
             zc = Zeroconf()
             host_ip = self._local_ip()
             name = "%s.%s.local." % (self.instance_name or computer_name(), self.service_type)
+            host_label = re.sub(r"[^a-zA-Z0-9-]+", "-", computer_name()).strip("-")[:63] or "ruled-live"
             info = ServiceInfo(
                 self.service_type + ".local.",
                 name,
                 addresses=[socket.inet_aton(host_ip)],
                 port=self.port,
                 properties={k: str(v).encode("utf-8") for k, v in self.txt.items()},
-                server=(computer_name().replace(" ", "-") + ".local."),
+                server=(host_label + ".local."),
             )
             zc.register_service(info)
             self._zeroconf = (zc, info)

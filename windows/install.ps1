@@ -31,7 +31,8 @@ if (-not $Python) {
 # Check OpenSSL (needed once to generate the pinned TLS certificate).
 $HasOpenSSL = [bool](Get-Command openssl -ErrorAction SilentlyContinue) -or `
               (Test-Path "C:\Program Files\Git\usr\bin\openssl.exe") -or `
-              (Test-Path "C:\Program Files\OpenSSL-Win64\bin\openssl.exe")
+              (Test-Path "C:\Program Files\OpenSSL-Win64\bin\openssl.exe") -or `
+              (Test-Path "C:\Program Files (x86)\OpenSSL-Win32\bin\openssl.exe")
 if (-not $HasOpenSSL) {
     Write-Warning "OpenSSL not found. Install Git for Windows (https://git-scm.com/download/win) so Ruled Live can create its TLS certificate."
 }
@@ -49,7 +50,8 @@ $Runner = if (Test-Path $PythonW) { $PythonW } else { $Python }
 Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
 
 $Action   = New-ScheduledTaskAction -Execute $Runner -Argument "`"$ScriptDst`"" -WorkingDirectory $InstallDir
-$Trigger  = New-ScheduledTaskTrigger -AtLogOn
+$CurrentUser = if ($env:USERDOMAIN) { "$env:USERDOMAIN\$env:USERNAME" } else { $env:USERNAME }
+$Trigger  = New-ScheduledTaskTrigger -AtLogOn -User $CurrentUser
 $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Description "Ruled Live receiver for iPad notes" | Out-Null
 

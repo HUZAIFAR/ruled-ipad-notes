@@ -205,6 +205,7 @@ final class LiveShareService: ObservableObject {
     private var browser: NWBrowser?
     private var syncTask: Task<Void, Never>?
     private var pairingTask: Task<Void, Never>?
+    private var activeSessionsTaskID: UUID?
     /// The certificate the Mac showed when asked for its code; checking the code must reach the same Mac.
     private var pairingCertificate: String?
     private var debounceTask: Task<Void, Never>?
@@ -375,6 +376,8 @@ final class LiveShareService: ObservableObject {
         guard sessionsTask == nil else { return }
         let targetMacID = paired.id
         if claudeSessions.isEmpty { sessionList = .loading }
+        let taskID = UUID()
+        activeSessionsTaskID = taskID
         sessionsTask = Task { [weak self] in
             let connection = LiveConnection(to: mac.endpoint, pin: pin)
             defer { connection.close() }
@@ -382,25 +385,30 @@ final class LiveShareService: ObservableObject {
                 try await connection.open(timeout: 6)
                 let reply = try await connection.request(
                     ["type": "sessions", "protocol": Self.protocolVersion, "token": token], timeout: 10)
-                guard let self, self.paired?.id == targetMacID, !Task.isCancelled else { return }
-                switch reply.type {
-                case "sessions":
-                    let list = (reply.fields["sessions"] as? [[String: Any]] ?? []).compactMap(ClaudeSession.init(fields:))
-                    let rawProviders = reply.fields["providers"] as? [String] ?? ["claude"]
-                    self.supportedProviders = Set(rawProviders.compactMap(AgentProvider.init(rawValue:)))
-                    self.claudeSessions = list
-                    self.sessionList = .loaded
-                    self.refreshTitles(from: list)
-                case "unauthorized":
-                    self.forget(message: "\(paired.name) needs its security code again. Connect again.")
-                default:
-                    self.sessionList = .failed(reply.string("message") ?? "\(mac.name) couldn’t list its sessions.")
+                if let self, self.paired?.id == targetMacID, !Task.isCancelled {
+                    switch reply.type {
+                    case "sessions":
+                        let list = (reply.fields["sessions"] as? [[String: Any]] ?? []).compactMap(ClaudeSession.init(fields:))
+                        let rawProviders = reply.fields["providers"] as? [String] ?? ["claude"]
+                        self.supportedProviders = Set(rawProviders.compactMap(AgentProvider.init(rawValue:)))
+                        self.claudeSessions = list
+                        self.sessionList = .loaded
+                        self.refreshTitles(from: list)
+                    case "unauthorized":
+                        self.forget(message: "\(paired.name) needs its security code again. Connect again.")
+                    default:
+                        self.sessionList = .failed(reply.string("message") ?? "\(mac.name) couldn’t list its sessions.")
+                    }
                 }
             } catch {
-                guard let self, self.paired?.id == targetMacID, !Task.isCancelled else { return }
-                self.sessionList = .failed(self.describe(error, mac: mac.name))
+                if let self, self.paired?.id == targetMacID, !Task.isCancelled {
+                    self.sessionList = .failed(self.describe(error, mac: mac.name))
+                }
             }
-            self?.sessionsTask = nil
+            if let self, self.activeSessionsTaskID == taskID {
+                self.sessionsTask = nil
+                self.activeSessionsTaskID = nil
+            }
         }
     }
 
@@ -837,8 +845,9 @@ final class LiveShareService: ObservableObject {
     /// Asks the Mac to show its code again (after the dialog was closed).
     func showCodeAgain() {
         guard case let .enterCode(mac, _) = pairing, let pin = pairingCertificate else { return }
+        pairingTask?.cancel()
         let request = pairRequest(code: nil)
-        Task {
+        pairingTask = Task {
             let connection = LiveConnection(to: mac.endpoint, pin: pin)
             defer { connection.close() }
             try? await connection.open(timeout: 8)

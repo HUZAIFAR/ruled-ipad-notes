@@ -12,7 +12,14 @@ log="$HOME/Library/Logs/RuledLive.log"
 
 # The script lives outside Desktop/Documents, which macOS keeps from background agents.
 mkdir -p "$support" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+touch "$log" && chmod 600 "$log"
 cp "$here/ruled_live.py" "$support/ruled_live.py"
+
+xml_escape() {
+    printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
+}
+support_xml="$(xml_escape "$support")"
+log_xml="$(xml_escape "$log")"
 
 cat > "$agent" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -24,7 +31,7 @@ cat > "$agent" <<EOF
 	<key>ProgramArguments</key>
 	<array>
 		<string>/usr/bin/python3</string>
-		<string>$support/ruled_live.py</string>
+		<string>$support_xml/ruled_live.py</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
@@ -36,9 +43,9 @@ cat > "$agent" <<EOF
 	<key>ThrottleInterval</key>
 	<integer>10</integer>
 	<key>StandardOutPath</key>
-	<string>$log</string>
+	<string>$log_xml</string>
 	<key>StandardErrorPath</key>
-	<string>$log</string>
+	<string>$log_xml</string>
 </dict>
 </plist>
 EOF

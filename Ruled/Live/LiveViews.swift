@@ -422,7 +422,7 @@ struct LivePanel: View {
                     .focused($codeFocused)
                     .disabled(checking)
                     .onChange(of: code) { _, typed in
-                        let digits = String(typed.filter(\.isNumber).prefix(6))
+                        let digits = String(typed.filter { $0.isASCII && $0.isNumber }.prefix(6))
                         if digits != typed { code = digits }
                         if digits.count == 6, !checking { live.submitCode(digits) }
                     }

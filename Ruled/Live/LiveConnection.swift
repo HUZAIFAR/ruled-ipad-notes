@@ -261,7 +261,10 @@ enum LiveKeychain {
             kSecValueData as String: Data(token.utf8),
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         ]
-        SecItemAdd(attributes as CFDictionary, nil)
+        let status = SecItemAdd(attributes as CFDictionary, nil)
+        if status != errSecSuccess {
+            NSLog("LiveKeychain.save failed: %d", status)
+        }
     }
 
     static func delete(_ mac: String) {
