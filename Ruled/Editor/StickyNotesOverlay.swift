@@ -41,9 +41,26 @@ final class StickyNotesOverlay: UIView {
         return nil
     }
 
+    /// True while the host is replacing the notes (undo/redo, page edits):
+    /// editing callbacks must not write back or schedule saves then.
+    private var isApplyingExternalState = false
+
+    /// Replaces the notes with state owned by the host (undo/redo, page edits).
+    /// If the note being edited gets a different title or text, editing ends
+    /// first so the fields can't keep showing (and later save) stale text.
     func setNotes(_ newNotes: [StickyNote]) {
+        isApplyingExternalState = true
+        if let editing = views.first(where: { $0.value.isEditingText }) {
+            let incoming = newNotes.first { $0.id == editing.key }
+            if incoming?.title != editing.value.currentTitle || incoming?.text != editing.value.currentBody {
+                dismissKeyboard()
+            }
+        }
+        textSaveWork?.cancel()  // the host saves the state it hands us
+        textSaveWork = nil
         notes = newNotes
         syncViews()
+        isApplyingExternalState = false
         layoutNotes()
     }
 
@@ -190,7 +207,7 @@ final class StickyNotesOverlay: UIView {
     }
 
     private func updateText(_ id: UUID, title: String, text: String) {
-        guard let i = notes.firstIndex(where: { $0.id == id }) else { return }
+        guard !isApplyingExternalState, let i = notes.firstIndex(where: { $0.id == id }) else { return }
         notes[i].title = title
         notes[i].text = text
         notes[i].modified = Date()
@@ -479,6 +496,10 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
     func focusText() {
         bodyView.becomeFirstResponder()
     }
+
+    var isEditingText: Bool { bodyView.isFirstResponder || titleField.isFirstResponder }
+    var currentTitle: String { titleField.text ?? "" }
+    var currentBody: String { bodyView.text ?? "" }
 
     // MARK: Actions
 

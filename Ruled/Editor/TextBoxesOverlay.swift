@@ -96,9 +96,27 @@ final class TextBoxesOverlay: UIView {
         return nil
     }
 
+    /// True while the host is replacing the boxes (undo/redo, page edits):
+    /// editing callbacks must not write back or schedule saves then.
+    private var isApplyingExternalState = false
+
+    /// Replaces the boxes with state owned by the host (undo/redo, page edits).
+    /// If the box being edited gets different text, editing ends first so the
+    /// text view can't keep showing (and later save) text the model no longer has.
     func setBoxes(_ newBoxes: [PageTextBox]) {
+        isApplyingExternalState = true
+        if let id = activeID, let view = views[id], view.isEditingText {
+            let incoming = newBoxes.first { $0.id == id }
+            if incoming?.text != view.currentText {
+                endEditing(true)
+                activeID = nil
+                for v in views.values { v.setEditingChrome(false) }
+            }
+        }
+        cancelPendingTextSave()  // the host saves the state it hands us
         boxes = newBoxes
         syncViews()
+        isApplyingExternalState = false
         layoutBoxes()
     }
 
@@ -169,7 +187,10 @@ final class TextBoxesOverlay: UIView {
                 v.onActivate = { [weak self] id in self?.activate(id) }
                 v.onUpdate = { [weak self] updated in self?.update(updated) }
                 v.onTextChange = { [weak self] id, text in self?.updateText(id, text: text) }
-                v.onEndEditing = { [weak self] _ in self?.flushPendingChanges() }
+                v.onEndEditing = { [weak self] _ in
+                    guard let self, !self.isApplyingExternalState else { return }
+                    self.flushPendingChanges()
+                }
                 v.onMove = { [weak self] id, delta, ended in self?.move(id, deltaScreen: delta, ended: ended) }
                 v.onResize = { [weak self] id, delta, ended in self?.resize(id, deltaScreen: delta, ended: ended) }
                 v.onDelete = { [weak self] id in self?.delete(id) }
@@ -198,7 +219,8 @@ final class TextBoxesOverlay: UIView {
 
     /// Keystrokes only update the model; the write happens after a pause.
     private func updateText(_ id: UUID, text: String) {
-        guard let i = boxes.firstIndex(where: { $0.id == id }), boxes[i].text != text else { return }
+        guard !isApplyingExternalState,
+              let i = boxes.firstIndex(where: { $0.id == id }), boxes[i].text != text else { return }
         boxes[i].text = text
         scheduleTextSave()
     }
@@ -436,6 +458,9 @@ private final class TextBoxView: UIView, UITextViewDelegate {
     func focusText() {
         textView.becomeFirstResponder()
     }
+
+    var isEditingText: Bool { textView.isFirstResponder }
+    var currentText: String { textView.text ?? "" }
 
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         if chromeVisible {
