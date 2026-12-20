@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import ImageIO
 import os
+import PDFKit
 import PencilKit
 import UIKit
 
@@ -536,64 +537,266 @@ final class LibraryStore: ObservableObject {
 
     // MARK: Merging
 
-    /// Pages a merged note takes from one note: up to its last page with ink,
-    /// so the blank page the editor keeps at the end doesn't leave a gap
-    /// between notes. A note with no ink still takes one page.
-    static func mergedPageSpan(of drawing: PKDrawing) -> Int {
-        let bounds = drawing.bounds
-        guard !bounds.isNull, !bounds.isEmpty else { return 1 }
-        return PageLayout.pageIndex(atY: bounds.maxY) + 1
+    enum MergeError: LocalizedError {
+        case tooManyPages(Int)
+        /// Fewer than two of the chosen notes are still in the library.
+        case notesMissing
+        /// Part of this note couldn't be read, so the merge would leave it out.
+        case unreadable(String)
+        /// The merged note's files couldn't be written.
+        case writeFailed(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .tooManyPages(let pages):
+                return "Together these notes have \(pages) pages; a note can have at most \(PageLayout.maxPages)."
+            case .notesMissing:
+                return "Some of these notes are no longer in the library."
+            case .unreadable(let title):
+                return "Part of “\(title)” couldn’t be read, so it can’t be merged without losing it."
+            case .writeFailed(let reason):
+                return "The merged note couldn’t be saved: \(reason)"
+            }
+        }
     }
 
-    enum MergeError: Error { case tooManyPages(Int) }
+    /// One source note, read in full for a merge.
+    private struct MergeSource {
+        let meta: NoteMeta
+        let drawing: PKDrawing
+        let stickies: [StickyNote]
+        let textBoxes: [PageTextBox]
+        let images: [PageImage]
+        let tapes: [TapeStrip]
+        let recordings: [AudioRecording]
+        /// The note's PDF page map, when it has a PDF background.
+        let pdfMap: [Int?]?
+
+        /// Pages this note takes in the merge: through its last page with
+        /// ink, an overlay, a bookmark or a PDF page. Trailing blank paper
+        /// pages (the editor always keeps one) are left out so notes follow
+        /// each other without gaps; every PDF page is kept. At least one.
+        var span: Int {
+            var last = -1
+            let bounds = drawing.bounds
+            if !bounds.isNull, !bounds.isEmpty { last = PageLayout.pageIndex(atY: bounds.maxY) }
+            for item in stickies { last = max(last, item.pageIndex) }
+            for item in textBoxes { last = max(last, item.pageIndex) }
+            for item in images { last = max(last, item.pageIndex) }
+            for item in tapes { last = max(last, item.pageIndex) }
+            for page in meta.bookmarkedPages { last = max(last, page) }
+            if let pdfMap, let lastPDF = pdfMap.lastIndex(where: { $0 != nil }) { last = max(last, lastPDF) }
+            return max(1, last + 1)
+        }
+    }
+
+    /// What a merge wrote, to be listed.
+    private struct MergedNote {
+        let pageCount: Int
+        let pdfPageMap: [Int?]?
+        let bookmarks: Set<Int>
+    }
 
     /// Makes a new note holding the given notes one after another, in that
-    /// order, each starting on a fresh page. The originals are left as they
-    /// are. The new note goes in `folderID` with the first note's paper.
-    /// Calls `completion` on the main thread with the new note, or an error.
+    /// order, each starting on a fresh page, with everything they hold: ink,
+    /// PDF pages (combined into one new PDF), sticky notes, text boxes,
+    /// images, tape, bookmarks and recordings (files copied under new
+    /// names). The originals are left as they are. The new note goes in
+    /// `folderID` with the first note's paper style and colour.
+    ///
+    /// The work runs off the main thread; the note is listed only once all
+    /// its files are written. `completion` is always called, on main.
     func mergeNotes(_ ids: [UUID], title: String, in folderID: UUID?,
                     completion: @escaping (Result<NoteMeta, MergeError>) -> Void) {
-        let ids = ids.filter { note($0) != nil }
-        guard ids.count >= 2, let first = note(ids[0]) else { return }
+        let sources = ids.compactMap { note($0) }
+        guard sources.count >= 2, let first = sources.first else {
+            DispatchQueue.main.async { completion(.failure(.notesMissing)) }
+            return
+        }
         let folderID = existing(folderID)
-        let style = first.paperStyle
         let newID = UUID()
-        let drawingURL = drawingURL(for: newID)
-        let thumbURL = thumbnailURL(for: newID)
-        let sourceURLs = ids.map { self.drawingURL(for: $0) }
+        let mergedTitle = cleaned(title, fallback: first.title)
 
-        // The io queue is serial, so any save still on its way lands first.
-        enqueue { [weak self] in
-            var merged = PKDrawing()
-            var pages = 0
-            for url in sourceURLs {
-                let drawing = (try? Data(contentsOf: url)).flatMap { try? PKDrawing(data: $0) } ?? PKDrawing()
-                let offset = CGFloat(pages) * PageLayout.pageStride
-                merged.append(drawing.transformed(using: CGAffineTransform(translationX: 0, y: offset)))
-                pages += Self.mergedPageSpan(of: drawing)
-                if pages > PageLayout.maxPages { break }
+        beginWork()
+        workQueue.async { [self] in
+            defer { endWork() }
+            let outcome: Result<MergedNote, MergeError>
+            do {
+                outcome = .success(try writeMergedNote(newID, from: sources))
+            } catch let error as MergeError {
+                outcome = .failure(error)
+            } catch {
+                outcome = .failure(.writeFailed(error.localizedDescription))
             }
-            guard pages <= PageLayout.maxPages else {
-                DispatchQueue.main.async { completion(.failure(.tooManyPages(pages))) }
-                return
+            switch outcome {
+            case .failure(let error):
+                removeMergeLeftovers(newID)
+                DispatchQueue.main.async { completion(.failure(error)) }
+            case .success(let merged):
+                DispatchQueue.main.async { [self] in
+                    var note = NoteMeta(id: newID, title: mergedTitle, folderID: existing(folderID),
+                                        pageCount: merged.pageCount, paperStyle: first.paperStyle,
+                                        paperColor: first.paperColor, hasPDF: merged.pdfPageMap != nil,
+                                        pdfPageMap: merged.pdfPageMap)
+                    note.bookmarkedPages = merged.bookmarks
+                    index.notes.append(note)
+                    touchFolder(note.folderID)
+                    persist()
+                    thumbnailVersions[newID, default: 0] += 1
+                    completion(.success(note))
+                }
             }
-            // Ink and thumbnail are on disk before the note is listed, so it
-            // can never be opened (and saved over) while still empty.
-            try? merged.dataRepresentation().write(to: drawingURL, options: .atomic)
-            if let png = Self.renderThumbnail(for: merged, style: style).pngData() {
-                try? png.write(to: thumbURL, options: .atomic)
+        }
+    }
+
+    /// Reads the sources and writes every file of the merged note `newID`.
+    /// Runs on the work queue; throws `MergeError`.
+    private func writeMergedNote(_ newID: UUID, from notes: [NoteMeta]) throws -> MergedNote {
+        // Saves still on their way to the sources land first.
+        waitForPendingWrites()
+        let sources = try notes.map { meta -> MergeSource in
+            let id = meta.id
+            let source = MergeSource(meta: meta,
+                                     drawing: loadDrawing(for: id),
+                                     stickies: loadStickies(for: id),
+                                     textBoxes: loadTextBoxes(for: id),
+                                     images: loadPageImages(for: id),
+                                     tapes: loadTapes(for: id),
+                                     recordings: loadAudioRecordings(for: id),
+                                     pdfMap: meta.hasPDF ? meta.pdfPageMap : nil)
+            // A part that couldn't be read would silently be missing from the merge.
+            guard unreadableLayers(for: id).isEmpty else { throw MergeError.unreadable(meta.title) }
+            return source
+        }
+        let total = sources.reduce(0) { $0 + $1.span }
+        guard total <= PageLayout.maxPages else { throw MergeError.tooManyPages(total) }
+
+        let fm = FileManager.default
+        let imagesFolder = imagesFolderURL(for: newID)
+        let audioFolder = audioFolderURL(for: newID)
+        var drawing = PKDrawing()
+        var stickies: [StickyNote] = []
+        var textBoxes: [PageTextBox] = []
+        var images: [PageImage] = []
+        var tapes: [TapeStrip] = []
+        var recordings: [AudioRecording] = []
+        var bookmarks = Set<Int>()
+        var pdfMap: [Int?] = []
+        let mergedPDF = PDFDocument()
+        var sourcePDFs: [PDFDocument] = [] // kept open until the merged PDF is written
+
+        /// Copies a source's image or recording file under a fresh name;
+        /// nil when the source file is missing (the original can't show it either).
+        func copyFile(_ name: String, from folder: URL, to destFolder: URL) throws -> String? {
+            guard let source = safeChildURL(in: folder, fileName: name),
+                  fm.fileExists(atPath: source.path) else { return nil }
+            let ext = source.pathExtension
+            let fresh = UUID().uuidString + (ext.isEmpty ? "" : "." + ext)
+            try fm.createDirectory(at: destFolder, withIntermediateDirectories: true)
+            try fm.copyItem(at: source, to: destFolder.appendingPathComponent(fresh))
+            return fresh
+        }
+
+        var offset = 0
+        for source in sources {
+            let id = source.meta.id
+            let span = source.span
+            func page(_ index: Int) -> Int { offset + max(0, index) }
+
+            drawing.append(source.drawing.transformed(
+                using: CGAffineTransform(translationX: 0, y: CGFloat(offset) * PageLayout.pageStride)))
+            stickies += source.stickies.map { var item = $0; item.id = UUID(); item.pageIndex = page($0.pageIndex); return item }
+            textBoxes += source.textBoxes.map { var item = $0; item.id = UUID(); item.pageIndex = page($0.pageIndex); return item }
+            tapes += source.tapes.map { var item = $0; item.id = UUID(); item.pageIndex = page($0.pageIndex); return item }
+            bookmarks.formUnion(source.meta.bookmarkedPages.map(page))
+            for item in source.images {
+                guard let fresh = try copyFile(item.fileName, from: imagesFolderURL(for: id), to: imagesFolder) else { continue }
+                var copy = item
+                copy.id = UUID()
+                copy.pageIndex = page(item.pageIndex)
+                copy.fileName = fresh
+                images.append(copy)
             }
-            let pageCount = min(PageLayout.maxPages, pages + 1)
-            DispatchQueue.main.async {
-                guard let self else { return }
-                let note = NoteMeta(id: newID, title: self.cleaned(title, fallback: first.title),
-                                    folderID: self.existing(folderID), pageCount: pageCount, paperStyle: style)
-                self.index.notes.append(note)
-                self.touchFolder(note.folderID)
-                self.persist()
-                self.thumbnailVersions[newID, default: 0] += 1
-                completion(.success(note))
+            for item in source.recordings {
+                guard let fresh = try copyFile(item.fileName, from: audioFolderURL(for: id), to: audioFolder) else { continue }
+                var copy = item
+                copy.id = UUID()
+                copy.fileName = fresh
+                recordings.append(copy)
             }
+
+            // The source's PDF pages go into the merged PDF in order, all of
+            // them, so its page map carries over shifted by where they start.
+            var base: Int?
+            var sourcePageCount = 0
+            if let map = source.pdfMap, map.contains(where: { $0 != nil }),
+               let document = PDFDocument(url: pdfURL(for: id)), !document.isLocked, document.pageCount > 0 {
+                base = mergedPDF.pageCount
+                sourcePageCount = document.pageCount
+                for i in 0..<document.pageCount {
+                    // Keep positions aligned even if a page can't be copied.
+                    let copy = (document.page(at: i)?.copy() as? PDFPage) ?? PDFPage()
+                    mergedPDF.insert(copy, at: mergedPDF.pageCount)
+                }
+                sourcePDFs.append(document)
+            }
+            for p in 0..<span {
+                if let base, let map = source.pdfMap, p < map.count, let entry = map[p],
+                   entry >= 0, entry < sourcePageCount {
+                    pdfMap.append(base + entry)
+                } else {
+                    pdfMap.append(nil)
+                }
+            }
+            offset += span
+        }
+
+        // Every file is on disk before the note is listed, so it can never
+        // be opened (and saved over) while still incomplete.
+        do {
+            try drawing.dataRepresentation().write(to: drawingURL(for: newID), options: .atomic)
+            try writeList(stickies, to: stickiesURL(for: newID))
+            try writeList(textBoxes, to: textBoxesURL(for: newID))
+            try writeList(images, to: imagesIndexURL(for: newID))
+            try writeList(tapes, to: tapesURL(for: newID))
+            try writeList(recordings, to: audioIndexURL(for: newID))
+        } catch {
+            throw MergeError.writeFailed(error.localizedDescription)
+        }
+        let hasPDF = mergedPDF.pageCount > 0
+        if hasPDF, !mergedPDF.write(to: pdfURL(for: newID)) {
+            throw MergeError.writeFailed("the combined PDF couldn’t be written.")
+        }
+        sourcePDFs.removeAll()
+
+        let first = sources[0].meta
+        var background: UIImage?
+        if hasPDF, let firstPage = pdfMap.first ?? nil,
+           let page = CGPDFDocument(pdfURL(for: newID) as CFURL)?.page(at: firstPage + 1) {
+            background = Self.renderThumbnailBackground(page, paperColor: first.paperColor)
+        }
+        let photos = images.filter { $0.pageIndex == 0 }.compactMap { item -> (PageImage, UIImage)? in
+            Self.thumbnailPhoto(at: imagesFolder.appendingPathComponent(item.fileName)).map { (item, $0) }
+        }
+        let thumbnail = Self.renderThumbnail(for: drawing, style: first.paperStyle, paperColor: first.paperColor,
+                                             background: background,
+                                             stickies: stickies.filter { $0.pageIndex == 0 },
+                                             textBoxes: textBoxes.filter { $0.pageIndex == 0 },
+                                             images: photos,
+                                             tapes: tapes.filter { $0.pageIndex == 0 })
+        if let png = thumbnail.pngData() {
+            try? png.write(to: thumbnailURL(for: newID), options: .atomic)
+        }
+        return MergedNote(pageCount: min(PageLayout.maxPages, total + 1),
+                          pdfPageMap: hasPDF ? pdfMap : nil,
+                          bookmarks: bookmarks)
+    }
+
+    /// Removes whatever a failed merge wrote for `id`.
+    private func removeMergeLeftovers(_ id: UUID) {
+        for url in [drawingURL(for: id), pdfURL(for: id), stickiesURL(for: id), textBoxesURL(for: id),
+                    imagesFolderURL(for: id), tapesURL(for: id), audioFolderURL(for: id), thumbnailURL(for: id)] {
+            try? FileManager.default.removeItem(at: url)
         }
     }
 

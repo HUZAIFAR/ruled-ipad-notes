@@ -592,6 +592,8 @@ struct FolderView: View {
                 openNote = OpenNote(id: note.id)
             case .failure(.tooManyPages(let pages)):
                 mergeError = "Together these notes have \(pages) pages; a note can have at most \(PageLayout.maxPages). Merge fewer notes."
+            case .failure(let error):
+                mergeError = error.localizedDescription
             }
         }
     }
