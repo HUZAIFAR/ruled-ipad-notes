@@ -70,12 +70,6 @@ struct StickyNote: Codable, Identifiable, Equatable {
     var isCollapsed: Bool = false
     var modified: Date = Date()
 
-    /// Bounding rect in full canvas drawing coordinates when expanded.
-    var expandedCanvasRect: CGRect {
-        let page = PageLayout.pageRect(pageIndex)
-        return CGRect(x: page.minX + x, y: page.minY + y, width: width, height: height)
-    }
-
     /// Clamps the note's top-left corner inside its page so it can't get lost off-screen.
     mutating func clampToPage() {
         if !width.isFinite { width = Self.defaultSize.width }

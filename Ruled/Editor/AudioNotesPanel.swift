@@ -449,13 +449,6 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         store.saveAudioRecordings(recordings, for: noteID)
     }
 
-    func rename(_ recording: AudioRecording, to newTitle: String) {
-        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let i = recordings.firstIndex(where: { $0.id == recording.id }) else { return }
-        recordings[i].title = trimmed
-        store.saveAudioRecordings(recordings, for: noteID)
-    }
-
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         DispatchQueue.main.async { [weak self, weak player] in
             guard let self, player === self.player else { return }
@@ -505,43 +498,6 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     private func stopTimer() {
         timer?.invalidate()
         timer = nil
-    }
-}
-
-/// Toolbar button & popover for lecture audio recording/playback.
-struct AudioNotesButton: View {
-    @ObservedObject var audio: AudioNotesController
-    @State private var showPanel = false
-
-    var body: some View {
-        Button { showPanel = true } label: {
-            Image(systemName: audio.isRecording ? "waveform" : "mic")
-                .font(.system(size: 17, weight: audio.isRecording ? .semibold : .regular))
-                .foregroundStyle(audio.isRecording ? Color.red : Color.accentColor)
-                .frame(width: 34, height: 36)
-                .overlay(alignment: .topTrailing) {
-                    if audio.isRecording {
-                        Circle()
-                            .fill(Color.red)
-                            .frame(width: 8, height: 8)
-                            .offset(x: -2, y: 6)
-                    } else if !audio.recordings.isEmpty {
-                        Text("\(audio.recordings.count)")
-                            .font(.system(size: 9, weight: .bold).monospacedDigit())
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(Color.accentColor))
-                            .offset(x: 2, y: 2)
-                    }
-                }
-        }
-        .buttonStyle(.plain)
-        .popover(isPresented: $showPanel, arrowEdge: .top) {
-            AudioNotesPanel(audio: audio)
-                .presentationCompactAdaptation(.popover)
-        }
-        .accessibilityLabel(audio.isRecording ? "Recording audio note" : "Audio notes")
     }
 }
 
