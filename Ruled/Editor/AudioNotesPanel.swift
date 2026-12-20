@@ -160,6 +160,9 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         }
     }
 
+    /// Normally the editor stops recording/playback when the note closes; this
+    /// is the safety net if the controller goes away first. The recorder and
+    /// player delegates are cleared so no callback can reach a freed object.
     deinit {
         NotificationCenter.default.removeObserver(self)
         stopTimer()
@@ -175,6 +178,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
             recorder?.delegate = nil
             recorder?.stop()
         }
+        player?.delegate = nil
         player?.stop()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
