@@ -100,10 +100,11 @@ extension Folder {
         id = try c.decode(UUID.self, forKey: .id)
         // A damaged field falls back instead of losing the folder: a bad
         // parent id files it at the top level, where it can still be found.
-        name = c.lenient(String.self, forKey: .name) ?? "Folder"
-        parentID = c.lenient(UUID.self, forKey: .parentID)
-        created = c.lenient(Date.self, forKey: .created) ?? Date()
-        modified = c.lenient(Date.self, forKey: .modified) ?? Date()
+        // Each damaged field is counted (see `DecodingDamage`).
+        name = c.lenient(String.self, forKey: .name, in: decoder) ?? "Folder"
+        parentID = c.lenient(UUID.self, forKey: .parentID, in: decoder)
+        created = c.lenient(Date.self, forKey: .created, in: decoder) ?? Date()
+        modified = c.lenient(Date.self, forKey: .modified, in: decoder) ?? Date()
     }
 }
 
@@ -111,25 +112,32 @@ extension NoteMeta {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
-        title = c.lenient(String.self, forKey: .title) ?? "Untitled"
-        folderID = c.lenient(UUID.self, forKey: .folderID)
-        created = c.lenient(Date.self, forKey: .created) ?? Date()
-        modified = c.lenient(Date.self, forKey: .modified) ?? Date()
-        pageCount = min(PageLayout.maxPages, max(1, c.lenient(Int.self, forKey: .pageCount) ?? 1))
+        // Each damaged field is counted (see `DecodingDamage`), so the file
+        // is copied aside before the defaults replace it on the next save.
+        title = c.lenient(String.self, forKey: .title, in: decoder) ?? "Untitled"
+        folderID = c.lenient(UUID.self, forKey: .folderID, in: decoder)
+        created = c.lenient(Date.self, forKey: .created, in: decoder) ?? Date()
+        modified = c.lenient(Date.self, forKey: .modified, in: decoder) ?? Date()
+        let rawPageCount = c.lenient(Int.self, forKey: .pageCount, in: decoder) ?? 1
+        pageCount = min(PageLayout.maxPages, max(1, rawPageCount))
+        if rawPageCount > PageLayout.maxPages { decoder.noteDamage() }
         // An unknown style written by a newer version falls back to lined.
-        paperStyle = c.lenient(PaperStyle.self, forKey: .paperStyle) ?? .lined
-        paperColor = c.lenient(PaperColor.self, forKey: .paperColor) ?? .white
-        sourceID = c.lenient(String.self, forKey: .sourceID)
-        hasPDF = c.lenient(Bool.self, forKey: .hasPDF) ?? false
-        if let rawMap = c.lenient([Int?].self, forKey: .pdfPageMap) {
-            pdfPageMap = Array(rawMap.prefix(PageLayout.maxPages)).map { entry in
-                entry.flatMap { $0 >= 0 ? $0 : nil }
-            }
+        paperStyle = c.lenient(PaperStyle.self, forKey: .paperStyle, in: decoder) ?? .lined
+        paperColor = c.lenient(PaperColor.self, forKey: .paperColor, in: decoder) ?? .white
+        sourceID = c.lenient(String.self, forKey: .sourceID, in: decoder)
+        hasPDF = c.lenient(Bool.self, forKey: .hasPDF, in: decoder) ?? false
+        // Entry by entry: a damaged entry becomes a paper page instead of
+        // the whole map (and with it every PDF background) being lost.
+        if let map = c.lenient(LenientPageMap.self, forKey: .pdfPageMap, in: decoder)?.entries {
+            if map.count > PageLayout.maxPages { decoder.noteDamage() }
+            pdfPageMap = Array(map.prefix(PageLayout.maxPages))
         } else {
             pdfPageMap = nil
         }
-        let rawBookmarks = c.lenient(Set<Int>.self, forKey: .bookmarkedPages) ?? []
-        bookmarkedPages = rawBookmarks.filter { $0 >= 0 && $0 < pageCount }
+        // Entry by entry too: a damaged entry is skipped, not every bookmark.
+        let rawBookmarks = c.lenient(LenientPageSet.self, forKey: .bookmarkedPages, in: decoder)?.pages ?? []
+        bookmarkedPages = rawBookmarks.filter { $0 < pageCount }
+        if bookmarkedPages.count != rawBookmarks.count { decoder.noteDamage() }
     }
 }
 
@@ -199,11 +207,87 @@ extension CGFloat {
 
 // MARK: - Tolerant decoding
 
+/// Counts fields that were present but couldn't be decoded and fell back
+/// to a default, when a caller puts one in the decoder's `userInfo` under
+/// `DecodingDamage.key`. The library uses it to keep a copy of the file
+/// before those defaults are saved over the original values.
+final class DecodingDamage {
+    static let key = CodingUserInfoKey(rawValue: "ruled.decodingDamage")!
+    private(set) var count = 0
+    func note() { count += 1 }
+}
+
+extension Decoder {
+    /// Counts one damaged field, if the caller is counting.
+    func noteDamage() {
+        (userInfo[DecodingDamage.key] as? DecodingDamage)?.note()
+    }
+}
+
+/// A PDF page map read entry by entry: an entry that isn't a page number
+/// of 0 or more becomes nil (a paper page), keeping later entries in place.
+struct LenientPageMap: Decodable {
+    var entries: [Int?] = []
+
+    init(from decoder: Decoder) throws {
+        var c = try decoder.unkeyedContainer()
+        while !c.isAtEnd {
+            let before = c.currentIndex
+            if (try? c.decodeNil()) == true {
+                entries.append(nil)
+                continue
+            }
+            if let page = try? c.decode(Int.self) {
+                if page < 0 { decoder.noteDamage() }
+                entries.append(page >= 0 ? page : nil)
+                continue
+            }
+            decoder.noteDamage()
+            entries.append(nil)
+            if c.currentIndex == before { _ = try? c.decode(JSONValue.self) }
+            if c.currentIndex == before { break } // can't move on; stop rather than spin
+        }
+    }
+}
+
+/// A set of page numbers read entry by entry: anything that isn't a page
+/// number of 0 or more is skipped (and counted) instead of losing the set.
+struct LenientPageSet: Decodable {
+    var pages = Set<Int>()
+
+    init(from decoder: Decoder) throws {
+        var c = try decoder.unkeyedContainer()
+        while !c.isAtEnd {
+            let before = c.currentIndex
+            if let page = try? c.decode(Int.self), page >= 0 {
+                pages.insert(page)
+                continue
+            }
+            decoder.noteDamage()
+            if c.currentIndex == before {
+                if (try? c.decodeNil()) != true { _ = try? c.decode(JSONValue.self) }
+            }
+            if c.currentIndex == before { break }
+        }
+    }
+}
+
 extension KeyedDecodingContainer {
     /// The value for `key`, or nil when it is missing, null or of the wrong
     /// type, so one damaged field never fails the whole record.
     func lenient<T: Decodable>(_ type: T.Type, forKey key: Key) -> T? {
         try? decodeIfPresent(type, forKey: key)
+    }
+
+    /// Like `lenient(_:forKey:)`, but a field that is present and not null
+    /// yet can't be decoded is counted as damage on `decoder`.
+    func lenient<T: Decodable>(_ type: T.Type, forKey key: Key, in decoder: Decoder) -> T? {
+        do {
+            return try decodeIfPresent(type, forKey: key)
+        } catch {
+            decoder.noteDamage()
+            return nil
+        }
     }
 
     /// A finite number for `key`, or nil.

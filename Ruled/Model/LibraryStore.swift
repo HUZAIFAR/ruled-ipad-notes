@@ -130,13 +130,17 @@ final class LibraryStore: ObservableObject {
         guard FileManager.default.fileExists(atPath: indexURL.path) else { return } // genuine first launch
         do {
             let data = try Data(contentsOf: indexURL)
-            index = try JSONDecoder().decode(LibraryIndex.self, from: data)
-            loadedCleanly = index.droppedEntryCount == 0 && !index.notesListMissing
-            if index.droppedEntryCount > 0 {
-                // The entries are kept verbatim and written back on save; a copy
-                // of the file as it was is kept too.
+            let damage = DecodingDamage()
+            let decoder = JSONDecoder()
+            decoder.userInfo[DecodingDamage.key] = damage
+            index = try decoder.decode(LibraryIndex.self, from: data)
+            loadedCleanly = index.droppedEntryCount == 0 && damage.count == 0 && !index.notesListMissing
+            if index.droppedEntryCount > 0 || damage.count > 0 {
+                // Unreadable entries are kept verbatim and written back on save,
+                // but damaged fields are saved as their defaults: keep a copy of
+                // the file as it was before anything is saved over it.
                 let backup = backUpLibraryFile()
-                NSLog("Ruled: \(index.droppedEntryCount) library entries could not be read; kept \(index.unreadableEntryCount) as they are and saved a copy to \(backup ?? "nowhere")")
+                NSLog("Ruled: \(index.droppedEntryCount) library entries and \(damage.count) fields could not be read; kept \(index.unreadableEntryCount) entries as they are and saved a copy to \(backup ?? "nowhere")")
             }
         } catch {
             // Never write over a library we couldn't read: keep a uniquely named
