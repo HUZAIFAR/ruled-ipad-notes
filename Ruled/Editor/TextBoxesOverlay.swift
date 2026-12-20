@@ -51,6 +51,19 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         session = (before, actionName)
     }
 
+    /// Reports everything done in the current editing session so far as one
+    /// undo step right now (editing continues in a new session), and flushes
+    /// the debounced save. The host should call this before undo/redo or any
+    /// change it registers itself, so each step's "before" is the previous
+    /// step's "after"; otherwise an undo during editing discards the session.
+    func commitPendingUndoStep() {
+        flushPendingChanges()
+        guard let current = session else { return }
+        session = activeID == nil ? nil : (boxes, "Edit Text Box")
+        guard current.before != boxes else { return }
+        onUndoableChange?(current.before, boxes, current.actionName)
+    }
+
     private func endSession(actionName override: String? = nil) {
         guard let current = session else { return }
         session = nil

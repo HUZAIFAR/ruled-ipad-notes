@@ -32,9 +32,25 @@ final class StickyNotesOverlay: UIView {
     /// Notes when the current text-editing session began.
     private var textSessionBefore: [StickyNote]?
 
+    /// Reports one step. Steps never overlap: an editing session still open
+    /// continues from the state after this step.
     private func reportUndoable(from before: [StickyNote], _ actionName: String) {
+        if textSessionBefore != nil { textSessionBefore = notes }
         guard before != notes else { return }
         onUndoableChange?(before, notes, actionName)
+    }
+
+    /// Reports the text typed so far in the current editing session as its own
+    /// undo step right now (editing continues in a new session), and flushes
+    /// the debounced save. Called before every other sticky action; the host
+    /// should also call it before undo/redo or any change it registers itself,
+    /// so each step's "before" is the previous step's "after".
+    func commitPendingUndoStep() {
+        flushPendingChanges()
+        guard let before = textSessionBefore else { return }
+        textSessionBefore = views.values.contains { $0.isEditingText } ? notes : nil
+        guard before != notes else { return }
+        onUndoableChange?(before, notes, "Edit Sticky Note")
     }
 
     init(host: CanvasViewController) {
@@ -112,6 +128,7 @@ final class StickyNotesOverlay: UIView {
     }
 
     func addNote(on pageIndex: Int, at pagePoint: CGPoint, color: StickyColor = .yellow) -> StickyNote {
+        commitPendingUndoStep()
         var note = StickyNote(
             pageIndex: pageIndex,
             x: pagePoint.x - StickyNote.defaultSize.width / 2,
@@ -135,6 +152,9 @@ final class StickyNotesOverlay: UIView {
     }
 
     func collapseAll() {
+        guard notes.contains(where: { !$0.isCollapsed }) else { return }
+        dismissKeyboard()
+        endTextSession()
         let before = notes
         var changed = false
         for i in notes.indices where !notes[i].isCollapsed {
@@ -153,6 +173,7 @@ final class StickyNotesOverlay: UIView {
     }
 
     func expandAll() {
+        commitPendingUndoStep()
         let before = notes
         var changed = false
         for i in notes.indices where notes[i].isCollapsed {
@@ -337,6 +358,7 @@ final class StickyNotesOverlay: UIView {
     }
 
     private func updateColor(_ id: UUID, color: StickyColor) {
+        commitPendingUndoStep()
         guard let i = notes.firstIndex(where: { $0.id == id }), notes[i].color != color else { return }
         let before = notes
         notes[i].color = color
@@ -347,8 +369,11 @@ final class StickyNotesOverlay: UIView {
     }
 
     private func move(_ id: UUID, deltaScreen: CGPoint, ended: Bool) {
+        if gestureBefore == nil {
+            commitPendingUndoStep()
+            gestureBefore = notes
+        }
         guard let i = notes.firstIndex(where: { $0.id == id }) else { return }
-        if gestureBefore == nil { gestureBefore = notes }
         let z = max(host.zoomScale, 0.01)
         notes[i].x += deltaScreen.x / z
         notes[i].y += deltaScreen.y / z
@@ -363,9 +388,12 @@ final class StickyNotesOverlay: UIView {
     }
 
     private func resize(_ id: UUID, deltaScreen: CGPoint, ended: Bool) {
+        if gestureBefore == nil {
+            commitPendingUndoStep()
+            gestureBefore = notes
+        }
         guard let i = notes.firstIndex(where: { $0.id == id }) else { return }
         rasterScheduler.invalidate()  // the size cap depends on the item's size
-        if gestureBefore == nil { gestureBefore = notes }
         let z = max(host.zoomScale, 0.01)
         notes[i].width += deltaScreen.x / z
         notes[i].height += deltaScreen.y / z
