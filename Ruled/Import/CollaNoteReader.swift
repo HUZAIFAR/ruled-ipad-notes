@@ -50,6 +50,11 @@ enum CollaNoteReader {
     }
 
     static let highlighterTool = 27
+    /// Largest single file (page, record) read from a note, unpacked.
+    static let maxEntrySize = 100 * 1024 * 1024
+    /// Most data read from one note in all, unpacked, so a crafted file can't
+    /// make the import unpack gigabytes.
+    static let maxNoteSize = 1024 * 1024 * 1024
     /// PencilKit's pen draws thinner than CollaNote's for the same width;
     /// this factor was matched by eye against CollaNote's own page renders.
     static let widthBoost: CGFloat = 1.5
@@ -61,14 +66,26 @@ enum CollaNoteReader {
             throw ReadError(message: "Missing file")
         }
         let fallbackName = url.deletingPathExtension().lastPathComponent
+        var total = 0
+        /// Counts what each entry unpacks to against the note's limit.
+        func counted(_ data: Data) throws -> Data {
+            total += data.count
+            guard total <= maxNoteSize else { throw ReadError(message: "Note is too large") }
+            return data
+        }
         if isDir.boolValue {
             let files = try FileManager.default.contentsOfDirectory(atPath: url.path)
             return try read(entries: files, fallbackName: fallbackName) { name in
-                try Data(contentsOf: url.appendingPathComponent(name))
+                let file = url.appendingPathComponent(name)
+                let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                guard size <= maxEntrySize, size <= maxNoteSize - total else {
+                    throw ReadError(message: "Note is too large")
+                }
+                return try counted(Data(contentsOf: file))
             }
         }
         let zip = try ZipReader(url: url)
-        return try read(entries: zip.names, fallbackName: fallbackName) { try zip.data(for: $0) }
+        return try read(entries: zip.names, fallbackName: fallbackName) { try counted(zip.data(for: $0)) }
     }
 
     private static func read(entries: [String], fallbackName: String,
@@ -82,10 +99,15 @@ enum CollaNoteReader {
             base = json
         }
 
+        // A page size that isn't a sensible finite size (it divides every
+        // coordinate) falls back to CollaNote's usual page.
         var pageSize = CGSize(width: 1050, height: 1485)
-        if let size = base["size"] as? [NSNumber], size.count == 2,
-           size[0].doubleValue > 0, size[1].doubleValue > 0 {
-            pageSize = CGSize(width: size[0].doubleValue, height: size[1].doubleValue)
+        if let size = base["size"] as? [NSNumber], size.count == 2 {
+            let width = size[0].doubleValue, height = size[1].doubleValue
+            let sensible = 50.0...100_000.0
+            if width.isFinite, height.isFinite, sensible.contains(width), sensible.contains(height) {
+                pageSize = CGSize(width: width, height: height)
+            }
         }
 
         // Pages are named by number; sort numerically so 10 follows 9.
@@ -425,9 +447,11 @@ struct ZipReader {
         let raw = data.subdata(in: data.startIndex + start..<data.startIndex + start + length)
         switch entry.method {
         case 0:
+            // Stored: the bytes are the entry, so the same per-entry limit applies.
+            guard raw.count <= CollaNoteReader.maxEntrySize else { throw bad }
             return raw
         case 8:
-            guard entry.size <= 100 * 1024 * 1024 else { throw bad }
+            guard entry.size <= UInt64(CollaNoteReader.maxEntrySize) else { throw bad }
             return try inflate(raw, size: Int(entry.size))
         default:
             throw bad
@@ -436,7 +460,7 @@ struct ZipReader {
 
     private func inflate(_ raw: Data, size: Int) throws -> Data {
         guard size > 0 else { return Data() }
-        guard size <= 100 * 1024 * 1024, !raw.isEmpty else {
+        guard size <= CollaNoteReader.maxEntrySize, !raw.isEmpty else {
             throw CollaNoteReader.ReadError(message: "Couldn't unpack a page")
         }
         var out = Data(count: size)
