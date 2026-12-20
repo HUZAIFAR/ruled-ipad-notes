@@ -481,33 +481,69 @@ def _sqlite_ro_uri(path):
     return pathlib.Path(path).resolve().as_uri() + "?mode=ro"
 
 
-def recent_antigravity_sessions(limit=25, days=30):
-    """The user's top-level Gemini Antigravity conversations, most recently active first."""
-    if not os.path.exists(ANTIGRAVITY_DB):
-        return []
-    cutoff = time.time() - days * 86400
-    rows = []
+def _read_sqlite_rows(db_path, query):
+    """Reads rows from a WAL-mode SQLite DB without ever modifying it.
+    Falls back to a short-lived snapshot copy if read-only WAL/SHM access hits a race."""
     conn = None
     try:
-        conn = sqlite3.connect(_sqlite_ro_uri(ANTIGRAVITY_DB), uri=True, timeout=2.0)
-        cur = conn.execute(
-            """
-            SELECT conversation_id, title, preview, last_modified_time, workspace_uris
-            FROM conversation_summaries
-            WHERE COALESCE(killed, 0) = 0
-              AND (parent_conversation_id IS NULL OR parent_conversation_id = '')
-            """
-        )
-        rows = cur.fetchall()
-    except (sqlite3.Error, OSError, ValueError) as error:
-        _noise.log("Couldn't read Antigravity sessions: %s" % error)
-        return []
+        conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=2.0)
+        return conn.execute(query).fetchall()
+    except sqlite3.OperationalError:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+            conn = None
+        # Snapshot DB + WAL sidecars into a temp dir so SQLite can read cleanly without touching the live DB.
+        temp_dir = tempfile.mkdtemp(prefix="ruled-db-")
+        try:
+            base = os.path.basename(db_path)
+            dst = os.path.join(temp_dir, base)
+            shutil.copy2(db_path, dst)
+            for suffix in ("-wal", "-shm"):
+                side = db_path + suffix
+                if os.path.exists(side):
+                    try:
+                        shutil.copy2(side, dst + suffix)
+                    except OSError:
+                        pass
+            conn = sqlite3.connect(dst, timeout=2.0)
+            return conn.execute(query).fetchall()
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+                conn = None
+            shutil.rmtree(temp_dir, ignore_errors=True)
     finally:
         if conn is not None:
             try:
                 conn.close()
             except sqlite3.Error:
                 pass
+
+
+def recent_antigravity_sessions(limit=25, days=30):
+    """The user's top-level Gemini Antigravity conversations, most recently active first."""
+    if not os.path.exists(ANTIGRAVITY_DB):
+        return []
+    cutoff = time.time() - days * 86400
+    try:
+        rows = _read_sqlite_rows(
+            ANTIGRAVITY_DB,
+            """
+            SELECT conversation_id, title, preview, last_modified_time, workspace_uris
+            FROM conversation_summaries
+            WHERE COALESCE(killed, 0) = 0
+              AND (parent_conversation_id IS NULL OR parent_conversation_id = '')
+            """,
+        )
+    except (sqlite3.Error, OSError, ValueError) as error:
+        _noise.log("Couldn't read Antigravity sessions: %s" % error)
+        return []
 
     parsed_rows = []
     for conv_id, title, preview, last_mod, workspace_uris in rows:
@@ -572,11 +608,10 @@ def recent_codex_sessions(limit=25, days=30):
     records = {}
     excluded = set()
     if os.path.exists(CODEX_DB):
-        conn = None
         try:
-            conn = sqlite3.connect(_sqlite_ro_uri(CODEX_DB), uri=True, timeout=2.0)
-            cur = conn.execute("SELECT id, title, cwd, updated_at, COALESCE(archived, 0) FROM threads")
-            for conv_id, raw_title, cwd, updated_at, archived in cur.fetchall():
+            for conv_id, raw_title, cwd, updated_at, archived in _read_sqlite_rows(
+                CODEX_DB, "SELECT id, title, cwd, updated_at, COALESCE(archived, 0) FROM threads"
+            ):
                 sid = canonical_uuid(conv_id)
                 if sid is None:
                     continue
@@ -600,12 +635,6 @@ def recent_codex_sessions(limit=25, days=30):
                 records[sid] = (ts, best_title, project)
         except (sqlite3.Error, OSError, ValueError) as error:
             _noise.log("Couldn't read Codex sessions: %s" % error)
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except sqlite3.Error:
-                    pass
 
     for sid, name in titles.items():
         if sid in records or sid in excluded:
