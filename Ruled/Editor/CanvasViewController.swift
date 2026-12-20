@@ -29,7 +29,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private var positionRestored = false
     private var isLoading = true
     private var isApplyingInternalChange = false
-    private var hasUnsavedChanges = false
+    /// What changed since the last save; only those layers are written.
+    private var unsaved: UnsavedLayers = []
     private var saveWork: DispatchWorkItem?
     private var lastPencilTap = Date.distantPast
     private var lastEdit = Date()
@@ -444,7 +445,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
         previousDrawing = canvasView.drawing
         growPagesIfNeeded()
-        scheduleSave()
+        markUnsaved(.ink)
         lastEdit = Date()
         LiveShareService.shared.noteDidChange()
         DispatchQueue.main.async { [weak self] in self?.updateUndoState() }
@@ -557,6 +558,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         let needed = PageLayout.pagesNeeded(for: activeDrawing.bounds)
         guard needed > model.pageCount else { return }
         model.pageCount = needed
+        markUnsaved(.ink) // the page count is saved with the ink
         if var map = model.pdfPageMap {
             while map.count < needed { map.append(nil) }
             model.pdfPageMap = map
@@ -638,6 +640,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                 model.pdfPageMap = pages.pdfPageMap
                 model.store.setPDFPageMap(pages.pdfPageMap, for: model.noteID)
             }
+            markUnsaved(.ink) // the page count is saved with the ink
         }
         if let layer = pendingTyping?.layer, edit.changes(layer) {
             pendingTyping = nil // what was typed is replaced by this edit
@@ -647,14 +650,14 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             if stickies != stickyOverlay.notes {
                 stickyOverlay.setNotes(stickies)
                 model.stickyCount = stickies.count
-                model.store.saveStickies(stickies, for: model.noteID)
+                markUnsaved(.stickies)
             }
         }
         if let boxes = edit.textBoxes {
             lastBoxes = boxes
             if boxes != textOverlay.boxes {
                 textOverlay.setBoxes(boxes)
-                model.store.saveTextBoxes(boxes, for: model.noteID)
+                markUnsaved(.textBoxes)
                 overlayVersion &+= 1
             }
         }
@@ -665,7 +668,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                 imagesDisplay.setItems(images)
                 imagesEditOverlay.setItems(images)
                 model.imageCount = images.count
-                model.store.savePageImages(images, for: model.noteID)
+                markUnsaved(.images)
                 overlayVersion &+= 1
             }
             if images.isEmpty, model.arrangingImages { model.arrangingImages = false }
@@ -681,7 +684,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             if tapes != tapeOverlay.strips {
                 tapeOverlay.setStrips(tapes)
                 model.tapeCount = tapes.count
-                model.store.saveTapes(tapes, for: model.noteID)
+                markUnsaved(.tapes)
             }
         }
         if let bookmarks = edit.bookmarks, bookmarks != model.bookmarkedPages {
@@ -699,12 +702,12 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             noteUndoManager.enableUndoRegistration()
             previousDrawing = drawing
             isApplyingInternalChange = false
+            markUnsaved(.ink)
         }
         if edit.drawing != nil || edit.pages != nil {
             growPagesIfNeeded()
         }
         refreshPaper()
-        scheduleSave()
         updateUndoState()
         lastEdit = Date()
         LiveShareService.shared.noteDidChange()
@@ -801,7 +804,6 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     }
 
     private func overlayChanged() {
-        scheduleSave()
         LiveShareService.shared.noteDidChange()
     }
 
@@ -809,7 +811,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         let old = lastStickies
         guard notes != old else { return }
         model.stickyCount = notes.count
-        model.store.saveStickies(notes, for: model.noteID)
+        markUnsaved(.stickies)
         let change = Self.classify(old, notes) { a, b in
             var c = a
             c.title = b.title
@@ -833,7 +835,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private func textBoxesChanged(_ boxes: [PageTextBox]) {
         let old = lastBoxes
         guard boxes != old else { return }
-        model.store.saveTextBoxes(boxes, for: model.noteID)
+        markUnsaved(.textBoxes)
         overlayVersion &+= 1
         let change = Self.classify(old, boxes) { a, b in
             var c = a
@@ -852,7 +854,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private func imagesChanged(_ items: [PageImage]) {
         let old = lastImages
         guard items != old else { return }
-        model.store.savePageImages(items, for: model.noteID)
+        markUnsaved(.images)
         overlayVersion &+= 1
         let name = items.count < old.count ? "Delete Image" : "Move Image"
         recordOverlayChange(.images, items.count < old.count ? .removed : .other,
@@ -867,7 +869,9 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         let old = lastTapes
         guard strips != old else { return }
         model.tapeCount = strips.count
-        model.store.saveTapes(strips, for: model.noteID)
+        // Peeling saves the tape alone: no ink write, and the note isn't
+        // marked as modified (it would jump to the top of Recents).
+        markUnsaved(.tapes)
         let peeledOnly = strips.count == old.count && zip(old, strips).allSatisfy { a, b in
             var c = a
             c.isRevealed = b.isRevealed
@@ -876,7 +880,6 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         if peeledOnly {
             // Peeling tape is viewing, not editing: saved, but not an undo step.
             lastTapes = strips
-            scheduleSave()
             return
         }
         let name = strips.count > old.count ? "Add Tape" : strips.count < old.count ? "Remove Tape" : "Edit Tape"
@@ -1030,7 +1033,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
     func paperStyleDidChange() {
         refreshPaper()
-        scheduleSave()
+        markUnsaved(.ink) // refreshes the thumbnail
         LiveShareService.shared.noteDidChange()
     }
 
@@ -1278,31 +1281,70 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
     // MARK: Saving
 
+    private struct UnsavedLayers: OptionSet {
+        let rawValue: Int
+        /// The ink, page count and PDF page map (and the thumbnail).
+        static let ink = UnsavedLayers(rawValue: 1 << 0)
+        static let stickies = UnsavedLayers(rawValue: 1 << 1)
+        static let textBoxes = UnsavedLayers(rawValue: 1 << 2)
+        static let images = UnsavedLayers(rawValue: 1 << 3)
+        static let tapes = UnsavedLayers(rawValue: 1 << 4)
+        static let all: UnsavedLayers = [.ink, .stickies, .textBoxes, .images, .tapes]
+    }
+
+    private func markUnsaved(_ layers: UnsavedLayers) {
+        unsaved.formUnion(layers)
+        scheduleSave()
+    }
+
+    /// Call when a write of this note failed: everything is written again on
+    /// the next save.
+    func saveDidFail() {
+        markUnsaved(.all)
+    }
+
     private func scheduleSave() {
-        hasUnsavedChanges = true
         saveWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.flushSave() }
         saveWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
     }
 
+    /// Writes the layers that changed. The writes run on the store's queue
+    /// with what is on screen now, under a background task so they finish
+    /// when the app is being suspended.
     @objc func flushSave() {
         savePosition()
-        saveWork?.cancel()
-        saveWork = nil
         stickyOverlay.flushPendingChanges()
         textOverlay.flushPendingChanges()
         flushPendingOverlayUndo()
         if selection.isDragging { selection.cancelActiveDrag() }
-        model.store.saveTextBoxes(textOverlay.boxes, for: model.noteID)
-        model.store.savePageImages(imagesDisplay.items, for: model.noteID)
-        guard hasUnsavedChanges else { return }
-        hasUnsavedChanges = false
-        model.store.saveDrawing(activeDrawing,
-                                pageCount: model.pageCount,
-                                for: model.noteID,
-                                stickies: stickyOverlay.notes,
-                                pdfPageMap: model.pdfPageMap)
+        saveWork?.cancel()
+        saveWork = nil
+        let layers = unsaved
+        guard !layers.isEmpty else { return }
+        unsaved = []
+
+        let store = model.store
+        let noteID = model.noteID
+        let background = BackgroundTask(name: "Save note")
+        if layers.contains(.ink) {
+            // Stickies always go along: the thumbnail shows the first page's.
+            store.saveDrawing(activeDrawing,
+                              pageCount: model.pageCount,
+                              for: noteID,
+                              stickies: stickyOverlay.notes,
+                              pdfPageMap: model.pdfPageMap)
+        } else if layers.contains(.stickies) {
+            store.saveStickies(stickyOverlay.notes, for: noteID)
+        }
+        if layers.contains(.textBoxes) { store.saveTextBoxes(textOverlay.boxes, for: noteID) }
+        if layers.contains(.images) { store.savePageImages(imagesDisplay.items, for: noteID) }
+        if layers.contains(.tapes) { store.saveTapes(tapeOverlay.strips, for: noteID) }
+        DispatchQueue.global(qos: .utility).async {
+            store.waitForPendingWrites()
+            DispatchQueue.main.async { background.end() }
+        }
     }
 
     // MARK: Scrolling & zooming
@@ -1563,6 +1605,24 @@ private final class PassiveTouchObserver: UIGestureRecognizer {
         trackedTouch = nil
         lastMovePoint = nil
         stillSince = 0
+    }
+}
+
+// MARK: - Background task
+
+/// Keeps the app running while queued saves finish. Ends once, whether the
+/// work completes or the system runs out of time. Main thread only.
+private final class BackgroundTask {
+    private var id = UIBackgroundTaskIdentifier.invalid
+
+    init(name: String) {
+        id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in self?.end() }
+    }
+
+    func end() {
+        guard id != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(id)
+        id = .invalid
     }
 }
 
