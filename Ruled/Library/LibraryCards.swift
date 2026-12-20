@@ -1,4 +1,5 @@
 import SwiftUI
+import ImageIO
 
 /// Cards share the page's A4 proportions so notes, folders and the "new" tile line up.
 private let cardAspect: CGFloat = PageLayout.pageSize.width / PageLayout.pageSize.height
@@ -140,7 +141,13 @@ struct NoteCard: View {
                     .padding(6)
                 }
             }
-            .shadow(color: .black.opacity(0.09), radius: 8, y: 4)
+            .background {
+                // Shadow cast by a plain rounded rect: far cheaper than
+                // shadowing the clipped, overlaid card content.
+                RoundedRectangle(cornerRadius: 9)
+                    .fill(Color.white)
+                    .shadow(color: .black.opacity(0.09), radius: 5, y: 3)
+            }
 
             CardCaption(title: note.title, subtitle: subtitle)
         }
@@ -148,7 +155,7 @@ struct NoteCard: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityText)
         .task(id: version) {
-            image = ThumbnailCache.shared.image(for: note.id, url: thumbnailURL)
+            image = await CardThumbnails.load(id: note.id, version: version, url: thumbnailURL)
         }
     }
 
@@ -164,6 +171,36 @@ struct NoteCard: View {
         if let location { return location }
         let date = note.modified.formatted(Self.dateStyle)
         return note.pageCount > 1 ? "\(date) · \(note.pageCount) pp" : date
+    }
+}
+
+/// Decodes card thumbnails off the main thread, already shrunk to card size,
+/// and keeps the results (keyed by note and thumbnail version, so a rewritten
+/// thumbnail is never served stale).
+enum CardThumbnails {
+    private static let cache = NSCache<NSString, UIImage>()
+    /// Cards are at most 210 pt wide; 3x covers the densest iPad screens.
+    private static let maxPixel = 640
+
+    static func load(id: UUID, version: Int, url: URL) async -> UIImage? {
+        let key = "\(id.uuidString)-\(version)" as NSString
+        if let hit = cache.object(forKey: key) { return hit }
+        let image = await Task.detached(priority: .utility) { downsample(url) }.value
+        if let image { cache.setObject(image, forKey: key) }
+        return image
+    }
+
+    private static func downsample(_ url: URL) -> UIImage? {
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions) else { return nil }
+        let options = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true, // decode here, not on first draw
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+        ] as CFDictionary
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { return nil }
+        return UIImage(cgImage: cg)
     }
 }
 
