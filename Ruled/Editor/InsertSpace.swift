@@ -2,10 +2,12 @@ import PencilKit
 import UIKit
 
 /// The Insert Space tool: touch the page where the room is needed and drag
-/// down. The ink below that point follows, and stays where it is let go.
+/// down. The ink below that point follows, and stays where it is let go; so
+/// do the text boxes, images, sticky notes and tape below it on that page.
 ///
 /// Only the touched page changes. Writing pushed off its bottom goes to the top
-/// of a new page after it, so later pages keep their layout.
+/// of a new page after it, so later pages keep their layout. PDF pages can't
+/// take space (their printed content can't move), so the tool says so there.
 ///
 /// While dragging, the note itself is untouched: the ink being pushed is masked
 /// out and a picture of it moves instead. The drawing changes once, on release,
@@ -28,6 +30,10 @@ final class InsertSpace: NSObject, UIGestureRecognizerDelegate {
     private var drag: Drag?
     /// Where the touch landed, until it has moved enough to count as a drag.
     private var pendingStart: CGFloat?
+    /// The same, on screen: a finger may scroll the page until the drag starts.
+    private var pendingScreenY: CGFloat?
+    /// The touch landed on a PDF page: it does nothing until it ends.
+    private var ignoringTouch = false
 
     /// Called after space has been added.
     var onFinish: (() -> Void)?
@@ -81,11 +87,23 @@ final class InsertSpace: NSObject, UIGestureRecognizerDelegate {
 
         switch g.state {
         case .began:
+            let page = PageLayout.pageIndex(atY: y)
+            if page < host.model.pageCount, host.model.pdfPageIndex(for: page) != nil {
+                ignoringTouch = true
+                host.model.showToast("Insert Space doesn't work on PDF pages")
+                return
+            }
             pendingStart = y
+            pendingScreenY = g.location(in: host.view).y
             showLine(at: y)
         case .changed:
-            if let start = pendingStart, (y - start) * z > 3 {
+            guard !ignoringTouch else { return }
+            // Measured on screen: until the drag starts, a finger (with Draw
+            // with Finger on) may still be scrolling the page, and a second
+            // finger can still turn it into a scroll or zoom.
+            if let start = pendingStart, let screenY = pendingScreenY, g.location(in: host.view).y - screenY > 3 {
                 pendingStart = nil
+                pendingScreenY = nil
                 begin(at: start)
             }
             if let drag {
@@ -96,7 +114,7 @@ final class InsertSpace: NSObject, UIGestureRecognizerDelegate {
                 showLine(at: y)
             }
         case .ended:
-            if let drag { finish(drag, dy: max(0, y - drag.start)) }
+            if !ignoringTouch, let drag { finish(drag, dy: max(0, y - drag.start)) }
             cancel()
         case .cancelled, .failed:
             cancel()
@@ -109,12 +127,14 @@ final class InsertSpace: NSObject, UIGestureRecognizerDelegate {
     func cancel() {
         if drag != nil {
             drag = nil
-            showRealInk(immediate: true)
+            showRealInk()
         } else {
             canvasView.layer.mask = nil
             setScrolling(true)
         }
         pendingStart = nil
+        pendingScreenY = nil
+        ignoringTouch = false
         lineView.isHidden = true
     }
 
@@ -126,7 +146,13 @@ final class InsertSpace: NSObject, UIGestureRecognizerDelegate {
             let middle = stroke.renderBounds.midY
             return middle > y && PageLayout.pageIndex(atY: middle) == page
         }
-        guard !moving.isEmpty else { return } // nothing below the line to push
+        if moving.isEmpty {
+            // No ink to lift, but text boxes, images, stickies or tape may move.
+            guard host.hasOverlays(below: y, onPage: page) else { return } // nothing to push
+            drag = Drag(start: y, page: page, rect: .null)
+            setScrolling(false)
+            return
+        }
 
         let rect = moving.map(\.renderBounds).reduce(CGRect.null) { $0.union($1) }.insetBy(dx: -2, dy: -2)
         let sharp = canvasView.traitCollection.displayScale * host.zoomScale
@@ -148,29 +174,32 @@ final class InsertSpace: NSObject, UIGestureRecognizerDelegate {
 
     private func finish(_ drag: Drag, dy: CGFloat) {
         guard dy > 0 else { return }
-        let before = canvasView.drawing
-        guard let result = Self.adding(dy, at: drag.start, page: drag.page, to: before.strokes,
-                                       style: host.model.paperStyle,
-                                       canAddPage: host.model.pageCount < PageLayout.maxPages) else {
+        guard host.insertSpace(dy, at: drag.start, page: drag.page) else {
             host.model.showToast("Page limit reached (\(PageLayout.maxPages))")
             return
         }
         self.drag = nil
-        if result.addsPage {
-            host.commitInsertSpaceOverflow(newDrawing: PKDrawing(strokes: result.strokes), previous: before, after: drag.page)
-        } else {
-            host.commit(PKDrawing(strokes: result.strokes), previous: before, actionName: "Insert Space")
-        }
-        showRealInk(immediate: true)
+        showRealInk()
         onFinish?()
     }
 
-    /// The strokes with `dy` of space added at `y` on page `page`. Nil when the
-    /// writing would run off the page and the note can't take another one.
-    static func adding(_ dy: CGFloat, at y: CGFloat, page: Int, to strokes: [PKStroke],
-                       style: PaperStyle, canAddPage: Bool) -> (strokes: [PKStroke], addsPage: Bool)? {
+    /// Where one thing on the page goes when space is added.
+    enum Move: Equatable {
+        case stays
+        /// Down by this much, on the same page.
+        case down(CGFloat)
+        /// Down by this much, onto the next page (a page is added after the
+        /// touched one).
+        case toNextPage(CGFloat)
+    }
+
+    /// Where each of `boxes` (ink and overlays, in drawing coordinates) goes
+    /// with `dy` of space added at `y` on page `page`, and whether a page is
+    /// added. Nil when writing would run off the page and the note can't take
+    /// another one.
+    static func plan(_ dy: CGFloat, at y: CGFloat, page: Int, boxes: [CGRect],
+                     style: PaperStyle, canAddPage: Bool) -> (moves: [Move], addsPage: Bool)? {
         let pageRect = PageLayout.pageRect(page)
-        let boxes = strokes.map(\.renderBounds)
         func isMoving(_ box: CGRect) -> Bool {
             box.midY > y && PageLayout.pageIndex(atY: box.midY) == page
         }
@@ -190,20 +219,17 @@ final class InsertSpace: NSObject, UIGestureRecognizerDelegate {
             toNewPage = PageLayout.pageStride - lines * pitch
         }
 
-        let moved = zip(strokes, boxes).map { stroke, box -> PKStroke in
-            let shift: CGFloat
+        let moves = boxes.map { box -> Move in
             if isMoving(box) {
-                if let overflowTop, box.midY >= overflowTop { shift = toNewPage } else { shift = dy }
-            } else if overflowTop != nil, PageLayout.pageIndex(atY: box.midY) > page {
-                shift = PageLayout.pageStride
-            } else {
-                return stroke
+                if let overflowTop, box.midY >= overflowTop { return .toNextPage(toNewPage) }
+                return .down(dy)
             }
-            var s = stroke
-            s.transform = s.transform.concatenating(CGAffineTransform(translationX: 0, y: shift))
-            return s
+            if overflowTop != nil, PageLayout.pageIndex(atY: box.midY) > page {
+                return .toNextPage(PageLayout.pageStride)
+            }
+            return .stays
         }
-        return (moved, overflowTop != nil)
+        return (moves, overflowTop != nil)
     }
 
     // MARK: Views
@@ -240,19 +266,12 @@ final class InsertSpace: NSObject, UIGestureRecognizerDelegate {
         canvasView.layer.mask = mask
     }
 
-    private func showRealInk(immediate: Bool = false) {
+    private func showRealInk() {
         let snapshot = snapshotView
         snapshotView = nil
         setScrolling(true)
-        if immediate {
-            canvasView.layer.mask = nil
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { snapshot?.removeFromSuperview() }
-        } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-                snapshot?.removeFromSuperview()
-                if self?.drag == nil { self?.canvasView.layer.mask = nil }
-            }
-        }
+        canvasView.layer.mask = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { snapshot?.removeFromSuperview() }
     }
 
     private func setScrolling(_ on: Bool) {

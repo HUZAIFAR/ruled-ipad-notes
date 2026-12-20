@@ -419,8 +419,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         selection.isEnabled = !model.annotationsHidden && !model.inkHidden && tool == .box
         selection.allowsFinger = finger
         space.isEnabled = !model.annotationsHidden && !model.inkHidden && tool == .space
-        // Insert Space works with BOTH Pencil and finger (drawing is off while .space is active).
-        space.allowsFinger = true
+        space.allowsFinger = finger
         tapeOverlay.setDrawingMode(!model.annotationsHidden && !model.tapesHidden && tool == .tape, allowsFinger: finger, color: model.tapeColor)
         laser.isEnabled = !model.annotationsHidden && tool == .laser
         laser.allowsFinger = finger
@@ -1090,13 +1089,122 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                         bookmarks: Set(model.bookmarkedPages.map(shifted)))
     }
 
-    func commitInsertSpaceOverflow(newDrawing: PKDrawing, previous: PKDrawing, after index: Int) {
-        guard model.pageCount < PageLayout.maxPages else { return }
-        var edit = layersWithPage(insertedAfter: index)
-        edit.drawing = newDrawing
-        var undo = pageLayersNow
-        undo.drawing = previous
+    /// Where every sticky note, text box, image and tape strip is, in drawing
+    /// coordinates, in that order.
+    private func overlayRects() -> [CGRect] {
+        func onPage(_ index: Int, _ rect: CGRect) -> CGRect {
+            rect.offsetBy(dx: PageLayout.pageRect(index).minX, dy: PageLayout.pageRect(index).minY)
+        }
+        var rects = stickyOverlay.notes.map { n in
+            let size = n.isCollapsed ? CGSize(width: StickyNote.collapsedSize, height: StickyNote.collapsedSize)
+                                     : CGSize(width: n.width, height: n.height)
+            return onPage(n.pageIndex, CGRect(origin: CGPoint(x: n.x, y: n.y), size: size))
+        }
+        rects += textOverlay.boxes.map { onPage($0.pageIndex, CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height)) }
+        rects += imagesDisplay.items.map { onPage($0.pageIndex, CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height)) }
+        rects += tapeOverlay.strips.map { t in
+            onPage(t.pageIndex, CGRect(x: min(t.x1, t.x2), y: min(t.y1, t.y2),
+                                       width: abs(t.x2 - t.x1), height: abs(t.y2 - t.y1))
+                .insetBy(dx: -t.thickness / 2, dy: -t.thickness / 2))
+        }
+        return rects
+    }
+
+    /// Whether Insert Space at `y` on page `page` would move any overlay.
+    func hasOverlays(below y: CGFloat, onPage page: Int) -> Bool {
+        overlayRects().contains { $0.midY > y && PageLayout.pageIndex(atY: $0.midY) == page }
+    }
+
+    /// Adds `dy` of space at `y` on page `page`, as one undoable step: the ink,
+    /// text boxes, images, sticky notes and tape below that point on the page
+    /// move down, and what no longer fits goes to a new page after it (later
+    /// pages move down a page). Returns false when that would pass the page
+    /// limit.
+    func insertSpace(_ dy: CGFloat, at y: CGFloat, page: Int) -> Bool {
+        let before = activeDrawing
+        let strokes = before.strokes
+        let stickies = stickyOverlay.notes
+        let boxes = textOverlay.boxes
+        let images = imagesDisplay.items
+        let tapes = tapeOverlay.strips
+
+        let rects = strokes.map(\.renderBounds) + overlayRects()
+        guard let plan = InsertSpace.plan(dy, at: y, page: page, boxes: rects, style: model.paperStyle,
+                                          canAddPage: model.pageCount < PageLayout.maxPages) else { return false }
+
+        var moves = plan.moves[...]
+        func take(_ count: Int) -> [InsertSpace.Move] {
+            let taken = Array(moves.prefix(count))
+            moves = moves.dropFirst(count)
+            return taken
+        }
+        /// A page-local y and page index after `move`.
+        func moved(_ move: InsertSpace.Move, page index: Int, y local: CGFloat) -> (page: Int, y: CGFloat) {
+            switch move {
+            case .stays: return (index, local)
+            case let .down(d): return (index, local + d)
+            case let .toNextPage(d): return (index + 1, local + d - PageLayout.pageStride)
+            }
+        }
+
+        let newStrokes = zip(strokes, take(strokes.count)).map { stroke, move -> PKStroke in
+            let shift: CGFloat
+            switch move {
+            case .stays: return stroke
+            case let .down(d), let .toNextPage(d): shift = d
+            }
+            var s = stroke
+            s.transform = s.transform.concatenating(CGAffineTransform(translationX: 0, y: shift))
+            return s
+        }
+        let newStickies = zip(stickies, take(stickies.count)).map { note, move -> StickyNote in
+            guard move != .stays else { return note }
+            var n = note
+            (n.pageIndex, n.y) = moved(move, page: n.pageIndex, y: n.y)
+            n.clampToPage()
+            return n
+        }
+        let newBoxes = zip(boxes, take(boxes.count)).map { box, move -> PageTextBox in
+            guard move != .stays else { return box }
+            var b = box
+            (b.pageIndex, b.y) = moved(move, page: b.pageIndex, y: b.y)
+            b.clampToPage()
+            return b
+        }
+        let newImages = zip(images, take(images.count)).map { image, move -> PageImage in
+            guard move != .stays else { return image }
+            var i = image
+            (i.pageIndex, i.y) = moved(move, page: i.pageIndex, y: i.y)
+            i.clampToPage()
+            return i
+        }
+        let newTapes = zip(tapes, take(tapes.count)).map { tape, move -> TapeStrip in
+            guard move != .stays else { return tape }
+            var t = tape
+            let top = min(t.y1, t.y2)
+            let (newPage, newTop) = moved(move, page: t.pageIndex, y: top)
+            t.pageIndex = newPage
+            t.y1 += newTop - top
+            t.y2 += newTop - top
+            return t
+        }
+
+        // Only the layers that changed go into the step.
+        var edit = NoteEdit(drawing: PKDrawing(strokes: newStrokes))
+        var undo = NoteEdit(drawing: before)
+        if newStickies != stickies { edit.stickies = newStickies; undo.stickies = stickies }
+        if newBoxes != boxes { edit.textBoxes = newBoxes; undo.textBoxes = boxes }
+        if newImages != images { edit.images = newImages; undo.images = images }
+        if newTapes != tapes { edit.tapes = newTapes; undo.tapes = tapes }
+        if plan.addsPage {
+            let added = layersWithPage(insertedAfter: page)
+            edit.pages = added.pages
+            edit.bookmarks = added.bookmarks
+            undo.pages = currentPages
+            undo.bookmarks = model.bookmarkedPages
+        }
         commit(edit, undo: undo, actionName: "Insert Space")
+        return true
     }
 
     func insertPage(after index: Int) {
