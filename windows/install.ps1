@@ -64,20 +64,36 @@ Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Se
 
 Start-ScheduledTask -TaskName $TaskName
 
-# Install the ruled-live skill for Claude Code, Antigravity, and Codex.
+# Install the ruled-live skill for each agent that's set up here (its own folder
+# exists). Antigravity keeps global skills in ~\.gemini\config\skills, but
+# ~\.gemini alone can be the Gemini CLI, so look for ~\.gemini\antigravity.
+# A SKILL.md that isn't Ruled Live's is left alone; uninstall.ps1 removes ours.
 function Install-RuledSkill {
-    param([string]$Src, [string]$Dst, [string]$Label)
-    if (Test-Path $Src) {
-        New-Item -ItemType Directory -Force -Path $Dst | Out-Null
-        Copy-Item -Force $Src (Join-Path $Dst "SKILL.md")
-        Write-Host "Installed ruled-live skill for ${Label}: $Dst\SKILL.md"
+    param([string]$Src, [string]$AgentHome, [string]$Dst, [string]$Label)
+    if (-not (Test-Path -LiteralPath $Src)) { return }
+    if (-not (Test-Path -LiteralPath $AgentHome -PathType Container)) {
+        Write-Host "Skipped the ruled-live skill for ${Label}: $AgentHome not found."
+        return
     }
+    $File = Join-Path $Dst "SKILL.md"
+    if ((Test-Path -LiteralPath $File) -and
+        -not (Select-String -LiteralPath $File -Pattern '^name: ruled-live\s*$' -Quiet)) {
+        Write-Warning "Left $File alone: it isn't Ruled Live's."
+        return
+    }
+    New-Item -ItemType Directory -Force -Path $Dst | Out-Null
+    Copy-Item -Force -LiteralPath $Src -Destination $File
+    Write-Host "Installed the ruled-live skill for ${Label}: $File"
 }
 $ClaudeSkillSrc = Join-Path $PSScriptRoot "..\mac\claude-skill\SKILL.md"
 $SharedSkillSrc = Join-Path $PSScriptRoot "..\mac\skills\ruled-live\SKILL.md"
-Install-RuledSkill -Src $ClaudeSkillSrc -Dst (Join-Path $env:USERPROFILE ".claude\skills\ruled-live") -Label "Claude Code"
-Install-RuledSkill -Src $SharedSkillSrc -Dst (Join-Path $env:USERPROFILE ".gemini\config\skills\ruled-live") -Label "Antigravity"
-Install-RuledSkill -Src $SharedSkillSrc -Dst (Join-Path $env:USERPROFILE ".codex\skills\ruled-live") -Label "Codex"
+$CodexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE ".codex" }
+Install-RuledSkill -Src $ClaudeSkillSrc -AgentHome (Join-Path $env:USERPROFILE ".claude") `
+    -Dst (Join-Path $env:USERPROFILE ".claude\skills\ruled-live") -Label "Claude Code"
+Install-RuledSkill -Src $SharedSkillSrc -AgentHome (Join-Path $env:USERPROFILE ".gemini\antigravity") `
+    -Dst (Join-Path $env:USERPROFILE ".gemini\config\skills\ruled-live") -Label "Antigravity"
+Install-RuledSkill -Src $SharedSkillSrc -AgentHome $CodexHome `
+    -Dst (Join-Path $CodexHome "skills\ruled-live") -Label "Codex"
 
 Write-Host ""
 Write-Host "Ruled Live is installed and running!"

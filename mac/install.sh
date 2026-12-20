@@ -60,19 +60,31 @@ done
 launchctl bootstrap "$domain" "$agent"
 launchctl kickstart -k "$domain/$label"
 
-# Install the ruled-live skill for Claude Code, Antigravity, and Codex so each agent
-# jumps straight to ~/RuledLive/sessions.json and reads only the changed page delta.
+# Install the ruled-live skill for each agent that's set up here (its own folder
+# exists), so it reads ~/RuledLive/sessions.json and only the pages that changed.
+# Antigravity keeps global skills in ~/.gemini/config/skills, but ~/.gemini alone
+# can be the Gemini CLI, so look for ~/.gemini/antigravity. A SKILL.md that isn't
+# Ruled Live's is left alone. uninstall.sh removes what this writes.
 install_skill() {
-    local src="$1" dst="$2" label="$3"
-    if [ -f "$src" ]; then
-        mkdir -p "$dst"
-        cp "$src" "$dst/SKILL.md"
-        echo "Installed ruled-live skill for $label: $dst/SKILL.md"
+    local src="$1" agent_home="$2" dst="$3" label="$4"
+    [ -f "$src" ] || return 0
+    if [ ! -d "$agent_home" ]; then
+        echo "Skipped the ruled-live skill for $label: $agent_home not found."
+        return 0
     fi
+    if [ -f "$dst/SKILL.md" ] && ! grep -qx 'name: ruled-live' "$dst/SKILL.md"; then
+        echo "Left $dst/SKILL.md alone: it isn't Ruled Live's." >&2
+        return 0
+    fi
+    mkdir -p "$dst"
+    cp "$src" "$dst/SKILL.md"
+    echo "Installed the ruled-live skill for $label: $dst/SKILL.md"
 }
-install_skill "$here/claude-skill/SKILL.md" "$HOME/.claude/skills/ruled-live" "Claude Code"
-install_skill "$here/skills/ruled-live/SKILL.md" "$HOME/.gemini/config/skills/ruled-live" "Antigravity"
-install_skill "$here/skills/ruled-live/SKILL.md" "$HOME/.codex/skills/ruled-live" "Codex"
+codex_home="${CODEX_HOME:-$HOME/.codex}"
+install_skill "$here/claude-skill/SKILL.md" "$HOME/.claude" "$HOME/.claude/skills/ruled-live" "Claude Code"
+install_skill "$here/skills/ruled-live/SKILL.md" "$HOME/.gemini/antigravity" \
+    "$HOME/.gemini/config/skills/ruled-live" "Antigravity"
+install_skill "$here/skills/ruled-live/SKILL.md" "$codex_home" "$codex_home/skills/ruled-live" "Codex"
 
 sleep 2
 if launchctl print "$domain/$label" | grep -q "state = running"; then
