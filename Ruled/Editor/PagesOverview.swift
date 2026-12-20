@@ -52,8 +52,13 @@ struct PagesOverview: View {
                 }
 
                 if tab == .outline {
+                    // PDF page -> note page, built once per render rather than
+                    // searched for again by every row. First match wins, as before.
+                    let notePage = Dictionary(
+                        (model.pdfPageMap ?? []).enumerated().compactMap { offset, pdf in pdf.map { ($0, offset) } },
+                        uniquingKeysWith: { first, _ in first })
                     List(outline) { entry in
-                        let mappedIndex = model.pdfPageMap?.firstIndex(where: { $0 == entry.pdfPageIndex })
+                        let mappedIndex = notePage[entry.pdfPageIndex]
                         let targetPage = model.hasPDF ? mappedIndex : entry.pdfPageIndex
                         Button {
                             if let page = targetPage, model.pageCount > 0 {
