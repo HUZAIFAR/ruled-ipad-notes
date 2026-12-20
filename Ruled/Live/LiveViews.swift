@@ -3,6 +3,7 @@ import SwiftUI
 /// Toolbar button: shows whether this note is shared (and getting through) and opens the Live panel.
 struct LiveButton: View {
     @ObservedObject private var live = LiveShareService.shared
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var showPanel = false
 
     var body: some View {
@@ -21,7 +22,9 @@ struct LiveButton: View {
                 }
         }
         .popover(isPresented: $showPanel, arrowEdge: .top) {
-            LivePanel()
+            // A popover can't be wider than its window: in Slide Over and narrow
+            // Split View (compact width) the panel narrows to fit.
+            LivePanel(width: sizeClass == .compact ? 300 : 400)
                 .presentationCompactAdaptation(.popover)
         }
         .accessibilityLabel("Live to Computer")
@@ -51,12 +54,15 @@ struct LiveButton: View {
 /// Pick which agent (Claude Code, Gemini Antigravity, or Codex) and session
 /// sees this note, connect a Mac, and see whether pages are getting there.
 struct LivePanel: View {
+    /// At most this wide; LiveButton passes less when the window is narrow.
+    var width: CGFloat = 400
     @ObservedObject private var live = LiveShareService.shared
     @Environment(\.openURL) private var openURL
     @AppStorage("live.selectedProvider") private var storedProvider: String = AgentProvider.claude.rawValue
     @State private var selectedProvider: AgentProvider = .claude
     @State private var showAll = false
     @State private var code = ""
+    @State private var confirmForget = false
     @FocusState private var codeFocused: Bool
     private static let shortList = 6
 
@@ -73,8 +79,8 @@ struct LivePanel: View {
             Divider()
             content
         }
-        .padding(20)
-        .frame(width: 400)
+        .padding(width < 360 ? 16 : 20)
+        .frame(width: width)
         .onAppear {
             if let current = live.currentSession {
                 selectedProvider = current.provider
@@ -140,6 +146,7 @@ struct LivePanel: View {
                             Text(provider.shortLabel)
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.75)
                         }
                         if case .loaded = live.sessionList {
                             Text(count == 1 ? "1 session" : "\(count)")
@@ -376,13 +383,19 @@ struct LivePanel: View {
                 .lineLimit(1)
             Spacer(minLength: 8)
             Menu {
-                Button("Forget This Mac", role: .destructive) { live.forgetMac() }
+                Button("Forget This Mac", role: .destructive) { confirmForget = true }
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .font(.system(size: 17))
                     .frame(width: 30, height: 30)
             }
             .accessibilityLabel("Mac options")
+        }
+        .alert("Forget \(paired.name)?", isPresented: $confirmForget) {
+            Button("Forget This Mac", role: .destructive) { live.forgetMac() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This iPad stops sending notes to it. To connect again, you’ll need the security code it shows.")
         }
     }
 
