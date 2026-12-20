@@ -1,0 +1,168 @@
+# App Store readiness
+
+Where Ruled stands for an App Store submission: what's done, what's left, the
+decisions only you can make, and text to paste into App Store Connect.
+Checked against the App Review Guidelines dated October 16, 2026, and against
+Apple's privacy-manifest and export-compliance documentation as of December 2026.
+
+## Done
+
+| Item | How it was checked |
+|---|---|
+| Privacy manifest, `Ruled/PrivacyInfo.xcprivacy`: no tracking, no tracking domains, no collected data, and two required-reason APIs: **UserDefaults → CA92.1**, **file timestamps → C617.1** | Ruled imports only these covered symbols: `NSUserDefaults` and `NSURLContentModificationDateKey` (`nm -u` on the Release binary). The file is in the built `.app`. |
+| Export compliance: `ITSAppUsesNonExemptEncryption = NO` (build setting `INFOPLIST_KEY_ITSAppUsesNonExemptEncryption`) | The built `Info.plist` has `false`. |
+| Release device builds declare only `_ruledlive._tcp`. The simulator-only test type `_ruledlive-dev._tcp` is removed by the "Strip simulator-only Bonjour type" build phase. | `plutil -p` on the Info.plist of a clean Release-iphoneos build, an incremental one and an archive. Debug builds and simulator builds keep both types. |
+| App icon: a single 1024×1024 RGB PNG with no alpha channel | `sips` |
+| iPad only (`TARGETED_DEVICE_FAMILY = 2`), all four orientations, `UIRequiresFullScreen` not set (so Split View, Slide Over and Stage Manager work), generated launch screen, category Productivity, minimum iPadOS 17.0, version 1.0 (1) | build settings and the built Info.plist |
+| Nothing debug-only ships: no entitlements file; `DEBUG` and testability are set for Debug only | `project.pbxproj` |
+
+### Notes on the manifest
+
+- **System boot time isn't declared.** Ruled calls `CACurrentMediaTime()` (laser pointer fade, hold-to-snap timing). Apple's list for this category is `systemUptime` and `mach_absolute_time()`, and the binary imports neither. If App Store Connect ever emails ITMS-91053 about `NSPrivacyAccessedAPICategorySystemBootTime`, add reason **35F9.1** (elapsed time between in-app events). That reason matches the use.
+- **File timestamps (C617.1):** the PNG/PDF export cleans up its own temp folder by modification date. Pending audio work reads `creationDateKey` on recordings in the app container, which C617.1 also covers. The CollaNote import reads file *sizes* (`fileSizeKey`) in the folder the user picks. That API isn't on Apple's list, so it needs no reason. If code is ever added that reads *timestamps* of user-picked files, add **3B52.1**.
+- **Re-check after later changes.** This was checked on a Release archive of `main` as of December 20, 2026. The archive imports only `NSUserDefaults`, `NSURLContentModificationDateKey` and `CACurrentMediaTime`. After further merges, re-run:
+
+  ```bash
+  nm -u Ruled.app/Ruled | grep -E 'NSUserDefaults|ModificationDate|CreationDate|NSFile|_stat|getattrlist|mach_absolute_time|systemUptime|VolumeAvailable|activeInputModes'
+  ```
+
+## Must do before submitting
+
+1. **Privacy policy URL (guideline 5.1.1(i)).** App Store Connect requires one, and the guideline also requires a link *inside the app* "in an easily accessible manner". Ruled has none yet. This needs a hosted page and a code change (for example a "Privacy Policy" link in the library's menu and in the Live panel). A short draft is under "Privacy policy outline" below.
+2. **Third-party AI disclosure and consent for Live to Computer (5.1.2(i)).** See "Guideline risks". This needs a code change.
+3. **The private PencilKit calls (2.5.1).** Decide which option to take (see below). This is the most likely cause of a rejection.
+4. **Companion link.** `LiveShareService.companionRepoURL` points at this source repository on GitHub. Point it at a page made for App Store users: a product page, or a releases repository with plain install steps. Without that, a reviewer who taps "Get Ruled Live for Mac & Windows" lands on an iPad project's source code. The README already plans for this.
+5. **Screenshots and metadata:** App Store Connect requires iPad screenshots (check its current size list; it asks for the largest iPad display). Keep competitor names (CollaNote, Claude Code, Codex, Antigravity) out of the app name, subtitle and keywords (2.3.7). Describing compatibility in the description is fine.
+6. **Signing:** archive with your paid team (the personal team can't upload). `DEVELOPMENT_TEAM` stays blank in the repo because the repo is public: set it locally in Xcode when archiving.
+
+## Decisions for you
+
+| Decision | Options | Recommendation |
+|---|---|---|
+| Private PencilKit calls | (a) keep as is; (b) compile them out of App Store builds; (c) restructure to avoid the cost | **(b) for the first submission**, with (c) as follow-up work. Details below. |
+| Live disclosure | (a) a one-time consent sheet before the first connection; (b) rely on the local-network prompt text and the review notes | **(a).** The guideline now names "third-party AI" explicitly. |
+| Export compliance | `NO` (exempt: only OS-provided TLS, plus SHA-256 used as a fingerprint) | Keep `NO`. Whether you also owe BIS an annual self-classification report for mass-market software isn't settled here. Since 2021 most mass-market items are exempt from it, but confirm for your situation (bis.gov, "annual self-classification"). |
+| Privacy label | "Data Not Collected" | **Yes**, with the reasoning below. |
+| Save to Photos | Add `NSPhotoLibraryAddUsageDescription` so the share sheet offers Save Image, or leave it out (Save to Files still works) | Your call. It's a small feature, not a fix. |
+| Category | Productivity (current) or Education | Productivity. Education also fits a study app. It only affects browsing. |
+
+## Guideline risks
+
+### 2.5.1 Public APIs only: private PencilKit calls (high risk)
+
+**What the code does**
+
+- `Ruled/Editor/HandwritingRecognition.swift` looks up the private class `PKAttachmentView` with `NSClassFromString`. It then replaces three private methods with no-ops using `class_getInstanceMethod` and `method_setImplementation`:
+  - `_initializeRecognitionForDrawingIfNecessary:`
+  - `…:withVisibleOnscreenStrokes:`
+  - `…:withVisibleOnscreenStrokes:createIfDrawingIfEmpty:`
+
+  This stops PencilKit's background handwriting recognition, which on long notes used minutes of CPU and got the app killed.
+- `Ruled/Editor/FingerSelection.swift` finds the private view `PKSelectionGestureView` by class name inside `PKCanvasView` and sets `isUserInteractionEnabled = false`. This turns off PencilKit's finger selection and its Select All / Insert Space menu.
+
+**What Apple's static analysis sees.** These literal strings are in the Release binary (`strings Ruled.app/Ruled`):
+`PKAttachmentView`, `PKSelectionGestureView`, and the three `_initializeRecognitionForDrawingIfNecessary…` selectors. The binary also imports `NSClassFromString`, `NSSelectorFromString`, `class_getInstanceMethod` and `method_setImplementation`. App Store Connect's checks match strings like these against Apple's private symbols. A leading-underscore selector on a framework class combined with runtime method replacement is the classic pattern behind a "Non-public API usage" rejection at upload (reported to developers as ITMS-90338) or a 2.5.1 rejection by a reviewer. Detection isn't guaranteed and apps sometimes pass. When they don't, the cost is a resubmission. A later OS can also rename these internals: the code already does nothing if the names are missing, so it won't crash, but the CPU problem comes back silently.
+
+**Is there a public switch?** No. A search of the iOS 27.3 SDK (PencilKit headers and Swift interface) found nothing that turns off recognition, auto-refine, proofreading or data detection on `PKCanvasView`/`PKDrawing`:
+- iOS 27 adds `PKStrokeRecognizer`, a public, opt-in recognizer you create yourself. It doesn't control the canvas's built-in one.
+- `maximumSupportedContentVersion` (iOS 17) limits ink features, not recognition.
+- `drawingPolicy`, `drawingEnabled` (iOS 18) and `selectedStrokeIDs`/`selection` (iOS 27) are public. None of them turns off the finger-selection gestures.
+
+**Options**
+
+1. **Keep it and submit.**
+   - Pros: no behaviour change, no work.
+   - Cons: a real chance of a 2.5.1 rejection, now or at any later update. If rejected, you pick (2) or (3) under time pressure.
+2. **Compile both out of App Store builds.** Wrap the bodies of `HandwritingRecognition.turnOff()` and `FingerSelection.turnOff(in:)` in an `#if` on a custom flag, for example `RULED_PRIVATE_PENCILKIT`. Set it in Debug, or in an extra "Sideload" configuration, and leave it unset in Release.
+   - The acceptance test is that `strings` on the Release binary shows none of the five names above.
+   - Pros: the App Store build is clean. Your own sideloaded build keeps today's behaviour.
+   - Cons: App Store users get PencilKit's recognition CPU cost on long notes (the memory kills seen earlier) and PencilKit's finger-selection menu. Ruled's own Select All / Insert Space still work.
+   - Don't try to hide the strings (splitting or encoding them). That violates 2.5.1 and is treated more harshly than plain use.
+3. **Reduce what PencilKit has to read, using public API only.** Recognition cost grows with the strokes in one canvas. Possible approaches:
+   - Keep only the pages near the viewport in the live `PKCanvasView` and show the others as rendered images (`PKDrawing.image(from:scale:)`).
+   - Use one canvas per page.
+
+   For finger selection, a public-API approach is to add Ruled's own gesture recognizers that win over PencilKit's: `require(toFail:)` and delegate rules on the canvas's public gesture recognizers. Selection still runs on a private subview, so test it on device.
+   - Pros: no private API, and it may also speed up opening long notes.
+   - Cons: a large change to `CanvasViewController` and the page model. It needs careful testing with the Pencil.
+
+### 5.1.2(i) Sharing with third-party AI (medium risk)
+
+The guideline now reads, in part: *"You must clearly disclose where personal data will be shared with third parties, including with third-party AI, and obtain explicit permission before doing so."*
+
+**What Live actually does.** The confirmed data flow:
+- The only network code is `NWConnection` and `NWBrowser` in `Ruled/Live/*`. It uses TLS with a pinned certificate, connects only to Bonjour services on the local network (`includePeerToPeer = false`), and reaches only a computer the user paired with a 6-digit code.
+- No branch has `URLSession`, WebKit or analytics.
+- The note goes to the user's own computer. There, AI coding tools the user runs themselves (Claude Code, Codex, Antigravity) read it when asked, and those tools may send it to their providers under the provider's terms.
+
+So Ruled sends nothing to any AI company itself. But the feature exists so that an AI can read the note, and the UI says so ("Share this note with Claude Code, Antigravity, or Codex"). A reviewer can reasonably call that sharing with third-party AI.
+
+**Today's disclosure:**
+- The Live panel says what it does.
+- The local-network prompt says "so your AI coding session there can read it".
+- Sharing is off by default and chosen per note.
+
+**What's missing** is an explicit, recorded permission step that names the AI tools. Recommended (a code change in `Ruled/Live/LiveViews.swift`): a one-time sheet shown before the first connection. For example:
+
+> **Share notes with your computer?** Notes you share are sent to Ruled Live on your Mac or PC over your Wi‑Fi. AI assistants you run there (Claude Code, Codex, Antigravity) can read them, and may send them to their providers under those providers' terms. Ruled itself doesn't send your notes anywhere else. You choose which notes to share, and can stop at any time. [Not Now] [Continue]
+
+Store the answer, and let the user withdraw it from the Live panel. "Forget This Mac" already exists.
+
+### 2.1 Completeness and 4.2.3 working on its own (low risk if explained)
+
+Ruled is a complete notes app without a computer: Live to Computer is optional, and off by default. A reviewer will see the Live panel's "Connect your computer" state, with "Looking for computers running Ruled Live…" and the download link. Explain this in the review notes and attach a short screen recording of pairing and "check my work". Reviewers rarely install desktop companions. The app has no built-in demo receiver, so don't promise one.
+
+### Other things checked
+
+- **Info.plist purpose strings.** These meet 5.1.1(ii) as written:
+  - Microphone: "Ruled records voice and lecture audio attached to your notes while you write."
+  - Local network: "Ruled sends the note you're writing to your computer (Mac or Windows), so your AI coding session there can read it."
+
+  An optional, plainer local-network string: "Ruled finds Ruled Live on your Mac or PC on this network and sends it the notes you choose to share, so AI assistants you run there can read them." It hasn't been changed in `Ruled-Info.plist` yet.
+- **Photos.** Ruled uses `PHPickerViewController` only, which runs out of process and needs no photo-library permission or purpose string.
+- **Device name.** Pairing sends `UIDevice.current.name`. Since iPadOS 16 that returns a generic "iPad" unless the app has Apple's user-assigned-device-name entitlement, which Ruled doesn't.
+- **Background audio (if added).** Pending audio work adds `UIBackgroundModes = [audio]` so lecture recording continues while the iPad is locked. Background audio is an allowed use (2.5.4). Once it ships, mention it in the review notes so the reviewer knows why.
+- **One window.** `UIApplicationSupportsMultipleScenes = NO` (so two windows can't overwrite the same note). Without `UIRequiresFullScreen`, Split View, Slide Over and Stage Manager still work with one Ruled window.
+
+### "Save Image" from the share sheet (no crash; optional feature)
+
+Exporting PNGs hands `.png` file URLs to `UIActivityViewController`, and neither share sheet excludes any activity. Checked on the iPadOS 27.0 simulator (Debug build): note → Share → PNG Images. The sheet offers Copy, Assign to Contact, Print, Add to Shared Album, Create Watch Face and Save to Files, but **no Save Image**. The likely reason is that the app has no `NSPhotoLibraryAddUsageDescription`, so the system leaves the action out. Either way, there is nothing to crash.
+
+Whether to offer it is your call. To let people save exported pages straight to Photos, set the build setting `INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription` (no edit to `Ruled-Info.plist`), for example: "Ruled saves the pages you export as images to your photo library." The system then asks for add-only Photos access the first time.
+
+## Suggested App Review notes
+
+> Ruled is a handwriting notes app for iPad. Everything in it works on the iPad alone: notes, PDF import and annotation, audio notes, export and sharing.
+>
+> **Live to Computer** (the radio-waves button in a note's toolbar) is optional and off by default. It sends the note being written, over the local Wi‑Fi, to a free companion called Ruled Live that the user installs on their own Mac or Windows PC. AI coding assistants the user runs on that computer (such as Claude Code) can then read the handwriting and help. The connection is encrypted with TLS and pinned to the computer the user paired with a 6-digit code shown on that computer. Ruled does not send notes to us or to any server. It has no accounts, no analytics and no internet traffic of its own.
+>
+> Testing without a computer: open any note and tap Live to Computer. The panel lists computers running Ruled Live on the network, or explains how to install it. A screen recording of pairing and use is attached: [link]. The companion is available at [companion URL].
+>
+> Ruled looks for computers on the local network, and so asks for Local Network permission, only once the user opens Live to Computer. The microphone is used only for audio notes.
+>
+> [If background audio is in the build:] The audio background mode keeps a lecture recording going when the iPad locks.
+
+## Privacy "nutrition label"
+
+Recommend **Data Not Collected**. Apple defines "collect" as transmitting data off the device in a way that lets you (the developer) or your third-party partners access it beyond what's needed to service the request in real time. In Ruled's case:
+- Notes, audio and images stay in the app's container.
+- Live sends notes only to a computer the user owns and paired, never to you, and through no third-party SDK.
+- There are no accounts, analytics, crash-reporting SDKs or ads.
+- Exports go wherever the user sends them through the system share sheet.
+
+What the user's own AI assistant does on their computer is outside the app. It's disclosed in the app (see 5.1.2(i)), not on the label. If you later add crash reporting, analytics, accounts or a hosted companion, revisit the label and the manifest's `NSPrivacyCollectedDataTypes`.
+
+## Privacy policy outline
+
+- **What Ruled stores:** notes, PDFs, images and recordings, on the iPad only. They're included in the iPad's own backups.
+- **What Ruled sends:**
+  - nothing to the developer;
+  - with Live to Computer on, the shared notes go to the user's paired computer over the local network;
+  - AI tools on that computer are governed by their own providers' policies.
+- **Permissions:** the microphone (audio notes) and local network (Live). Photos are picked through the system picker.
+- **Deletion:** deleting a note or the app removes the data. "Forget This Mac" ends sharing, and deleting the files on the computer removes the copies there.
+- **Contact:** a support email.
+
+## Export compliance
+
+Ruled uses the OS's TLS through Network.framework and CryptoKit's SHA-256 to fingerprint the companion's certificate (pinning), and nothing else. There's no proprietary or bundled cryptography. Apple's guidance is that encryption built into the operating system is typically exempt, so the key is `NO`, and App Store Connect won't ask the export questions on each upload. In the App Store Connect questionnaire, the matching answer is probably "None of the algorithms mentioned above". That wording comes from a third-party report, so confirm it in App Store Connect. The app also hashes file contents with SHA-256 to skip identical writes. Hashing isn't encryption for confidentiality, so the answer doesn't change.
