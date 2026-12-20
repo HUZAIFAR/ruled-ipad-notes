@@ -218,6 +218,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             model.$fingerDrawing.map { _ in () }.eraseToAnyPublisher(),
             model.$annotationsHidden.map { _ in () }.eraseToAnyPublisher(),
             model.$stickiesHidden.map { _ in () }.eraseToAnyPublisher(),
+            model.$rulerActive.map { _ in () }.eraseToAnyPublisher(),
         ]
         Publishers.MergeMany(changes)
             .receive(on: DispatchQueue.main)
@@ -283,6 +284,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private func setTouchMode(_ tool: EditorTool, finger: Bool) {
         let inkAllowed = !model.annotationsHidden && (tool == .pen || tool == .highlighter || tool == .eraser)
         canvasView.drawingGestureRecognizer.isEnabled = inkAllowed
+        canvasView.isRulerActive = model.rulerActive && inkAllowed
         selection.mode = model.selectionMode
         selection.isEnabled = !model.annotationsHidden && tool == .box
         selection.allowsFinger = finger

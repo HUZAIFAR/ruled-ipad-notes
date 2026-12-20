@@ -168,6 +168,12 @@ struct EditorToolbar: View {
             toolIcon("note.text.badge.plus", label: "Add sticky note", selected: false) {
                 model.canvas?.addStickyNote()
             }
+            toolIcon("ruler", label: "Ruler", selected: model.rulerActive) {
+                model.rulerActive.toggle()
+                if model.rulerActive && model.tool != .pen && model.tool != .highlighter && model.tool != .eraser {
+                    model.backToInk()
+                }
+            }
             toolButton(.laser, icon: "cursorarrow.rays", label: "Laser pointer")
 
             divider(tight: tight)
@@ -422,6 +428,10 @@ struct EditorToolbar: View {
                     }
                 } label: {
                     Label("Sticky Notes", systemImage: "note.text")
+                }
+
+                Toggle(isOn: $model.rulerActive) {
+                    Label("Ruler", systemImage: "ruler")
                 }
 
                 Toggle(isOn: $model.annotationsHidden) {

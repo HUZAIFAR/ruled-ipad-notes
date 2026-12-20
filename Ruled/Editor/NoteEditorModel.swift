@@ -130,6 +130,7 @@ final class NoteEditorModel: ObservableObject {
     @Published var shapeSnapping: Bool { didSet { defaults.set(shapeSnapping, forKey: Keys.shapeSnapping) } }
 
     // Visibility & overlays
+    @Published var rulerActive = false
     @Published var annotationsHidden = false
     @Published var stickiesHidden = false
     @Published var stickyCount: Int
