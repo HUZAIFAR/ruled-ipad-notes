@@ -560,13 +560,13 @@ final class PaperBackgroundView: UIView {
         }
 
         let backdrop = pdfBackdrop
-        func sharpJob(_ pdfPageIndex: Int, capped: Bool = true) -> PageRenderQueue.Job? {
+        func sharpJob(_ pdfPageIndex: Int, capped: Bool = true, lane: PageRenderQueue.Lane = .full) -> PageRenderQueue.Job? {
             guard let backdrop, pdfPageIndex >= 0, pdfPageIndex < backdrop.pageCount else { return nil }
             let affordable = capped ? backdrop.affordableScale(for: pdfPageIndex, desired: bucket) : bucket
             let scale = Self.scaleLadder.first { $0 <= affordable } ?? PDFBackdrop.previewScale
             guard !hasSharpImage(for: pdfPageIndex, scale: scale) else { return nil }
-            return PageRenderQueue.Job(key: Self.key(pdfPageIndex, scale), lane: .full) { [weak backdrop] in
-                backdrop?.renderBitmap(pdfPageIndex: pdfPageIndex, scale: scale, lane: .full)
+            return PageRenderQueue.Job(key: Self.key(pdfPageIndex, scale), lane: lane) { [weak backdrop] in
+                backdrop?.renderBitmap(pdfPageIndex: pdfPageIndex, scale: scale, lane: lane)
             }
         }
 
@@ -601,7 +601,7 @@ final class PaperBackgroundView: UIView {
             }
             if case .pdf(let pdfPageIndex) = content, let backdrop, backdrop.isHeavy(pdfPageIndex) {
                 if idle {
-                    if let job = sharpJob(pdfPageIndex, capped: false) { upgrades.append(job) }
+                    if let job = sharpJob(pdfPageIndex, capped: false, lane: .heavy) { upgrades.append(job) }
                 } else {
                     nextCheck = min(nextCheck, lastMotion + Self.heavyDelay)
                 }
@@ -634,8 +634,9 @@ final class PaperBackgroundView: UIView {
                                       source: detailSource(of: content), region: region, scale: scale)
                 wantedDetail[page] = spec
                 if !renderQueue.cache.contains(spec.key) {
-                    let job = PageRenderQueue.Job(key: spec.key, lane: .full) { [weak backdrop] in
-                        backdrop?.renderBitmap(pdfPageIndex: pdfPageIndex, scale: scale, region: region, lane: .full)
+                    let lane: PageRenderQueue.Lane = heavy ? .heavy : .full
+                    let job = PageRenderQueue.Job(key: spec.key, lane: lane) { [weak backdrop] in
+                        backdrop?.renderBitmap(pdfPageIndex: pdfPageIndex, scale: scale, region: region, lane: lane)
                     }
                     if heavy { upgrades.append(job) } else { details.append(job) }
                 }

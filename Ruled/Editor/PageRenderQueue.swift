@@ -10,13 +10,14 @@ import UIKit
 /// slow page: after dragging the scroll bar over 300 pages the old FIFO queue
 /// rendered 299 pages before the one you stopped on.
 ///
-/// Two lanes, each with its own thread (and, for PDFs, its own document):
+/// Three lanes, each with its own thread (and, for PDFs, its own document):
 /// - `preview`: quick low-resolution images so a page is never blank for long;
-/// - `full`: the sharp page bitmaps and zoomed-in detail.
-/// A heavy page in the full lane never holds up previews of other pages.
+/// - `full`: the sharp page bitmaps and zoomed-in detail;
+/// - `heavy`: full-sharpness renders of heavy pages, which take seconds and
+///   can't be interrupted, so they never hold up the other pages.
 final class PageRenderQueue {
     enum Lane: Int, CaseIterable {
-        case preview, full
+        case preview, full, heavy
     }
 
     struct Job {
