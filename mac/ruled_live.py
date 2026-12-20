@@ -86,6 +86,7 @@ MAX_WAITING = 6                 # connections that haven't shown a key yet
 HANDSHAKE_SECONDS = 10
 MESSAGE_SECONDS_BEFORE_KEY = 10  # a whole message, from its first byte
 MESSAGE_SECONDS = 60
+SLOWEST_UPLOAD = 32 * 1024      # bytes a second a page may take on slow Wi-Fi
 IDLE_SECONDS = 60
 DIALOG_SECONDS = 120
 DIALOG_GAP = 60                 # at most one code dialog this often, whoever asks
@@ -1457,6 +1458,8 @@ def read_frame(sock, has_key):
     max_payload = MAX_PAYLOAD if has_key else 0
     if not 0 < header_size <= max_header or payload_size > max_payload:
         raise ProtocolError("message too large")
+    # A big page on slow Wi-Fi gets the time it needs (the iPad gives up a little sooner).
+    deadline += payload_size / SLOWEST_UPLOAD
     raw = recv_exact(sock, header_size, deadline)
     payload = recv_exact(sock, payload_size, deadline) if payload_size else b""
     try:

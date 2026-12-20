@@ -690,7 +690,7 @@ final class LiveShareService: ObservableObject {
                                  cachedImages: cachedImages, stickies: stickies, tapes: tapes)
         }.value
         let reply = try await connection.request(["type": "page", "index": page, "fingerprint": fingerprint],
-                                                 payload: png, timeout: 20)
+                                                 payload: png, timeout: LivePages.uploadTimeout(bytes: png.count))
         guard reply.type == "ok" else {
             throw LiveError.refused(reply.string("message") ?? "The Mac couldn't save page \(page).")
         }
@@ -714,7 +714,7 @@ final class LiveShareService: ObservableObject {
     private func retryLater() {
         guard isSharing, UIApplication.shared.applicationState == .active else { return }
         let delay = retryDelay
-        retryDelay = min(retryDelay * 2, 30)
+        retryDelay = min(retryDelay * 2, 60)
         schedule(after: delay)
     }
 

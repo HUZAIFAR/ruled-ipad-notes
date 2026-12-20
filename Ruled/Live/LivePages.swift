@@ -93,6 +93,13 @@ enum LivePages {
         return result
     }
 
+    /// How long one page may take to reach the Mac: 20 s, plus enough for slow
+    /// Wi-Fi (40 KB/s) to carry it, so a big page isn't cut off and sent again
+    /// forever. The receiver allows a little more for the same page.
+    static func uploadTimeout(bytes: Int) -> TimeInterval {
+        min(600, 20 + Double(bytes) / 40_000)
+    }
+
     /// The page on screen first, then outward from it.
     static func sendOrder(pageCount: Int, current: Int) -> [Int] {
         Array(1...max(1, pageCount)).sorted { a, b in
