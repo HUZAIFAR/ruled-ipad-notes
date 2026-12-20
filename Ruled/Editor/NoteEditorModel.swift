@@ -248,12 +248,16 @@ final class NoteEditorModel: ObservableObject {
 
     func toggleCurrentPageBookmark() {
         let index = currentPage - 1
-        if bookmarkedPages.contains(index) {
-            bookmarkedPages.remove(index)
+        if let canvas {
+            canvas.toggleBookmark(index) // undoable
         } else {
-            bookmarkedPages.insert(index)
+            if bookmarkedPages.contains(index) {
+                bookmarkedPages.remove(index)
+            } else {
+                bookmarkedPages.insert(index)
+            }
+            store.setBookmarkedPages(bookmarkedPages, for: noteID)
         }
-        store.setBookmarkedPages(bookmarkedPages, for: noteID)
         showToast(bookmarkedPages.contains(index) ? "Page bookmarked" : "Bookmark removed")
     }
 

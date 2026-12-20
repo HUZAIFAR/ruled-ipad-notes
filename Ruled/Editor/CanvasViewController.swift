@@ -44,16 +44,43 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     /// Avoids calling `selection.clear()` inside `applyTool()` during an automatic Circle-to-Lasso switch.
     private var preservingCircleSelection = false
 
+    /// Each overlay layer as of its last change: the "before" of its next undo step.
+    private var lastStickies: [StickyNote]
+    private var lastBoxes: [PageTextBox]
+    private var lastImages: [PageImage]
+    private var lastTapes: [TapeStrip]
+    /// Typing (or adding a box or sticky and typing into it) is held back and
+    /// registered as one undo step when something else happens.
+    private var pendingTyping: PendingTyping?
+    /// Image files written in this session; their writes may still be queued.
+    private var sessionImageFiles: Set<String> = []
+    /// Holds text boxes, tape and stickies, and gives their text views an undo
+    /// manager of their own (see `TextEditingLayer`).
+    private let textLayer = TextEditingLayer()
+
     init(model: NoteEditorModel) {
         self.model = model
         self.pdfBackdrop = model.pdfURL.flatMap { PDFBackdrop(url: $0) }
+        lastStickies = model.initialStickies
+        lastBoxes = model.initialTextBoxes
+        lastImages = model.initialImages
+        lastTapes = model.initialTapes
         super.init(nibName: nil, bundle: nil)
         noteUndoManager.levelsOfUndo = 50
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    override var undoManager: UndoManager? { noteUndoManager }
+    deinit {
+        removeUnusedImageFiles()
+    }
+
+    override var undoManager: UndoManager? {
+        // Whoever is about to undo or register a step (the toolbar, a keyboard
+        // shortcut, PencilKit) sees held-back typing as its own step first.
+        if !noteUndoManager.isUndoing && !noteUndoManager.isRedoing { flushPendingOverlayUndo() }
+        return noteUndoManager
+    }
 
     var zoomScale: CGFloat { canvasView.zoomScale }
 
@@ -107,51 +134,39 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             guard let self else { return }
             self.imagesDisplay.setItems(items)
             self.model.imageCount = items.count
-            if ended {
-                self.overlayVersion &+= 1
-                self.model.store.savePageImages(items, for: self.model.noteID)
-                self.scheduleSave()
-                LiveShareService.shared.noteDidChange()
-            }
+            if ended { self.imagesChanged(items) }
         }
-        imagesEditOverlay.onDelete = { [weak self] removed in
-            guard let self else { return }
-            self.model.store.deletePageImageFile(removed.fileName, for: self.model.noteID)
-        }
+        // A deleted image's file stays until the note closes: undo can bring it back.
+        imagesEditOverlay.onDelete = nil
         view.addSubview(imagesEditOverlay)
 
+        textLayer.frame = view.bounds
+        textLayer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(textLayer)
+
         // Typed text boxes sit above ink and below sticky notes.
-        textOverlay.frame = view.bounds
+        textOverlay.frame = textLayer.bounds
         textOverlay.setBoxes(model.initialTextBoxes)
         textOverlay.onChange = { [weak self] items, ended in
-            guard let self else { return }
-            if ended {
-                self.overlayVersion &+= 1
-                self.model.store.saveTextBoxes(items, for: self.model.noteID)
-                self.scheduleSave()
-                LiveShareService.shared.noteDidChange()
-            }
+            if ended { self?.textBoxesChanged(items) }
         }
-        view.addSubview(textOverlay)
+        textLayer.addSubview(textOverlay)
 
         // Study tape strips sit over ink/text so they can cover formulas & answers.
-        tapeOverlay.frame = view.bounds
+        tapeOverlay.frame = textLayer.bounds
         tapeOverlay.setStrips(model.initialTapes)
         tapeOverlay.onChange = { [weak self] strips in
-            guard let self else { return }
-            self.model.tapeCount = strips.count
-            self.model.store.saveTapes(strips, for: self.model.noteID)
-            self.scheduleSave()
+            self?.tapesChanged(strips)
         }
-        view.addSubview(tapeOverlay)
+        textLayer.addSubview(tapeOverlay)
 
         // Collapsible sticky notes sit above the canvas as a passthrough overlay.
-        stickyOverlay.frame = view.bounds
+        stickyOverlay.frame = textLayer.bounds
         stickyOverlay.setNotes(model.initialStickies)
         stickyOverlay.onChange = { [weak self] notes, actionName in
-            self?.handleStickiesChanged(notes, actionName: actionName)
+            self?.stickiesChanged(notes, actionName: actionName)
         }
-        view.addSubview(stickyOverlay)
+        textLayer.addSubview(stickyOverlay)
 
         let pencil = UIPencilInteraction()
         pencil.delegate = self
@@ -165,6 +180,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         tapeOverlay.install(on: canvasView)
         laser.install(on: canvasView)
         holdObserver.install(on: canvasView)
+        // A new stroke is a new step: held-back typing goes on the stack first.
+        holdObserver.onTouchBegan = { [weak self] in self?.flushPendingOverlayUndo() }
         bindModel()
         observeUndo()
 
@@ -560,7 +577,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     /// The parts of the note one undoable edit changes. A part left nil is not
     /// touched by the edit, nor by its undo and redo, so undoing an older edit
     /// never reverts later work on another layer.
-    struct NoteEdit {
+    struct NoteEdit: Equatable {
         var drawing: PKDrawing?
         var pages: PageState?
         var stickies: [StickyNote]?
@@ -568,6 +585,19 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         var images: [PageImage]?
         var tapes: [TapeStrip]?
         var bookmarks: Set<Int>?
+
+        func changes(_ layer: OverlayLayer) -> Bool {
+            switch layer {
+            case .stickies: return stickies != nil
+            case .textBoxes: return textBoxes != nil
+            case .images: return images != nil
+            case .tapes: return tapes != nil
+            }
+        }
+    }
+
+    enum OverlayLayer {
+        case stickies, textBoxes, images, tapes
     }
 
     private var currentPages: PageState {
@@ -582,11 +612,18 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     /// Applies `edit` as one undoable step; `undo` holds the same parts as
     /// they were before. Undo applies `undo` and registers `edit` as the redo.
     func commit(_ edit: NoteEdit, undo: NoteEdit, actionName: String) {
+        registerUndo(edit, undo: undo, actionName: actionName)
+        apply(edit)
+    }
+
+    /// Registers an edit that is already on screen (an overlay changed it).
+    private func registerUndo(_ edit: NoteEdit, undo: NoteEdit, actionName: String) {
+        if !noteUndoManager.isUndoing && !noteUndoManager.isRedoing { flushPendingOverlayUndo() }
         noteUndoManager.registerUndo(withTarget: self) { target in
             target.commit(undo, undo: edit, actionName: actionName)
         }
         noteUndoManager.setActionName(actionName)
-        apply(edit)
+        updateUndoState()
     }
 
     private func apply(_ edit: NoteEdit) {
@@ -602,22 +639,36 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                 model.store.setPDFPageMap(pages.pdfPageMap, for: model.noteID)
             }
         }
-        if let stickies = edit.stickies, stickies != stickyOverlay.notes {
-            stickyOverlay.setNotes(stickies)
-            model.stickyCount = stickies.count
-            model.store.saveStickies(stickies, for: model.noteID)
+        if let layer = pendingTyping?.layer, edit.changes(layer) {
+            pendingTyping = nil // what was typed is replaced by this edit
         }
-        if let boxes = edit.textBoxes, boxes != textOverlay.boxes {
-            textOverlay.setBoxes(boxes)
-            model.store.saveTextBoxes(boxes, for: model.noteID)
-            overlayVersion &+= 1
+        if let stickies = edit.stickies {
+            lastStickies = stickies
+            if stickies != stickyOverlay.notes {
+                stickyOverlay.setNotes(stickies)
+                model.stickyCount = stickies.count
+                model.store.saveStickies(stickies, for: model.noteID)
+            }
         }
-        if let images = edit.images, images != imagesDisplay.items {
-            imagesDisplay.setItems(images)
-            imagesEditOverlay.setItems(images)
-            model.imageCount = images.count
-            model.store.savePageImages(images, for: model.noteID)
-            overlayVersion &+= 1
+        if let boxes = edit.textBoxes {
+            lastBoxes = boxes
+            if boxes != textOverlay.boxes {
+                textOverlay.setBoxes(boxes)
+                model.store.saveTextBoxes(boxes, for: model.noteID)
+                overlayVersion &+= 1
+            }
+        }
+        if let requested = edit.images {
+            let images = availableImages(requested)
+            lastImages = images
+            if images != imagesDisplay.items {
+                imagesDisplay.setItems(images)
+                imagesEditOverlay.setItems(images)
+                model.imageCount = images.count
+                model.store.savePageImages(images, for: model.noteID)
+                overlayVersion &+= 1
+            }
+            if images.isEmpty, model.arrangingImages { model.arrangingImages = false }
         }
         if var tapes = edit.tapes {
             // Peeling tape is viewing, not editing: it isn't undone, so keep
@@ -626,6 +677,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             for i in tapes.indices {
                 if let isRevealed = revealed[tapes[i].id] { tapes[i].isRevealed = isRevealed }
             }
+            lastTapes = tapes
             if tapes != tapeOverlay.strips {
                 tapeOverlay.setStrips(tapes)
                 model.tapeCount = tapes.count
@@ -658,13 +710,222 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         LiveShareService.shared.noteDidChange()
     }
 
-    // MARK: Sticky notes
+    // MARK: Overlay undo
+    //
+    // The overlays edit their own state and report each finished change.
+    // Every change becomes an undo step that puts the layer's previous array
+    // back. Typing is held back and coalesced: adding a box or sticky and the
+    // typing that follows in it, or a burst of typing in one item, is one step.
 
-    private func handleStickiesChanged(_ notes: [StickyNote], actionName: String?) {
-        model.stickyCount = notes.count
-        model.store.saveStickies(notes, for: model.noteID)
+    private struct PendingTyping {
+        let layer: OverlayLayer
+        let itemID: UUID
+        /// The layer as it was before the typing started.
+        let undo: NoteEdit
+        let actionName: String
+    }
+
+    /// What one change to an overlay layer did.
+    private enum OverlayChange {
+        case added(UUID)
+        case typed(UUID)
+        case removed
+        case other
+    }
+
+    private static func classify<T: Identifiable & Equatable>(_ old: [T], _ new: [T],
+                                                            onlyTextDiffers: (T, T) -> Bool) -> OverlayChange where T.ID == UUID {
+        if new.count == old.count + 1, let added = new.last, Array(new.dropLast()) == old {
+            return .added(added.id)
+        }
+        if new.count < old.count { return .removed }
+        guard new.count == old.count else { return .other }
+        var changed: Int?
+        for i in new.indices where new[i] != old[i] {
+            guard changed == nil, new[i].id == old[i].id else { return .other }
+            changed = i
+        }
+        if let i = changed, onlyTextDiffers(old[i], new[i]) { return .typed(new[i].id) }
+        return .other
+    }
+
+    /// Records one finished overlay change, already on screen.
+    private func recordOverlayChange(_ layer: OverlayLayer, _ change: OverlayChange,
+                                     before: NoteEdit, after: NoteEdit,
+                                     addName: String, typeName: String = "Typing", otherName: String,
+                                     setLast: () -> Void) {
+        guard !noteUndoManager.isUndoing, !noteUndoManager.isRedoing else {
+            setLast()
+            return
+        }
+        switch change {
+        case let .typed(id):
+            if let pending = pendingTyping, pending.layer == layer, pending.itemID == id {
+                setLast()
+                return
+            }
+            flushPendingOverlayUndo()
+            setLast()
+            pendingTyping = PendingTyping(layer: layer, itemID: id, undo: before, actionName: typeName)
+        case let .added(id):
+            flushPendingOverlayUndo()
+            setLast()
+            pendingTyping = PendingTyping(layer: layer, itemID: id, undo: before, actionName: addName)
+        case .removed, .other:
+            if let pending = pendingTyping, pending.layer == layer, pending.undo == after {
+                // Back to where the typing started (an empty box was removed): no step.
+                pendingTyping = nil
+                setLast()
+            } else {
+                flushPendingOverlayUndo()
+                setLast()
+                registerUndo(after, undo: before, actionName: otherName)
+            }
+        }
+        updateUndoState()
+    }
+
+    /// Puts held-back typing on the undo stack as one step.
+    private func flushPendingOverlayUndo() {
+        guard let pending = pendingTyping else { return }
+        pendingTyping = nil
+        let edit: NoteEdit
+        switch pending.layer {
+        case .stickies: edit = NoteEdit(stickies: lastStickies)
+        case .textBoxes: edit = NoteEdit(textBoxes: lastBoxes)
+        case .images: edit = NoteEdit(images: lastImages)
+        case .tapes: edit = NoteEdit(tapes: lastTapes)
+        }
+        guard edit != pending.undo else { return }
+        registerUndo(edit, undo: pending.undo, actionName: pending.actionName)
+    }
+
+    private func overlayChanged() {
         scheduleSave()
         LiveShareService.shared.noteDidChange()
+    }
+
+    private func stickiesChanged(_ notes: [StickyNote], actionName: String?) {
+        let old = lastStickies
+        guard notes != old else { return }
+        model.stickyCount = notes.count
+        model.store.saveStickies(notes, for: model.noteID)
+        let change = Self.classify(old, notes) { a, b in
+            var c = a
+            c.title = b.title
+            c.text = b.text
+            c.modified = b.modified
+            return c == b
+        }
+        var name = actionName ?? "Edit Sticky Note"
+        if actionName == nil, case .other = change,
+           let changed = notes.first(where: { n in old.first { $0.id == n.id }.map { $0.isCollapsed != n.isCollapsed } ?? false }) {
+            name = changed.isCollapsed ? "Collapse Sticky Note" : "Expand Sticky Note"
+        }
+        if case .removed = change { name = actionName ?? "Delete Sticky Note" }
+        recordOverlayChange(.stickies, change, before: NoteEdit(stickies: old), after: NoteEdit(stickies: notes),
+                            addName: actionName ?? "Add Sticky Note", otherName: name) {
+            lastStickies = notes
+        }
+        overlayChanged()
+    }
+
+    private func textBoxesChanged(_ boxes: [PageTextBox]) {
+        let old = lastBoxes
+        guard boxes != old else { return }
+        model.store.saveTextBoxes(boxes, for: model.noteID)
+        overlayVersion &+= 1
+        let change = Self.classify(old, boxes) { a, b in
+            var c = a
+            c.text = b.text
+            return c == b
+        }
+        let name: String
+        if case .removed = change { name = "Delete Text Box" } else { name = "Edit Text Box" }
+        recordOverlayChange(.textBoxes, change, before: NoteEdit(textBoxes: old), after: NoteEdit(textBoxes: boxes),
+                            addName: "Add Text Box", otherName: name) {
+            lastBoxes = boxes
+        }
+        overlayChanged()
+    }
+
+    private func imagesChanged(_ items: [PageImage]) {
+        let old = lastImages
+        guard items != old else { return }
+        model.store.savePageImages(items, for: model.noteID)
+        overlayVersion &+= 1
+        let name = items.count < old.count ? "Delete Image" : "Move Image"
+        recordOverlayChange(.images, items.count < old.count ? .removed : .other,
+                            before: NoteEdit(images: old), after: NoteEdit(images: items),
+                            addName: "Insert Image", otherName: name) {
+            lastImages = items
+        }
+        overlayChanged()
+    }
+
+    private func tapesChanged(_ strips: [TapeStrip]) {
+        let old = lastTapes
+        guard strips != old else { return }
+        model.tapeCount = strips.count
+        model.store.saveTapes(strips, for: model.noteID)
+        let peeledOnly = strips.count == old.count && zip(old, strips).allSatisfy { a, b in
+            var c = a
+            c.isRevealed = b.isRevealed
+            return c == b
+        }
+        if peeledOnly {
+            // Peeling tape is viewing, not editing: saved, but not an undo step.
+            lastTapes = strips
+            scheduleSave()
+            return
+        }
+        let name = strips.count > old.count ? "Add Tape" : strips.count < old.count ? "Remove Tape" : "Edit Tape"
+        recordOverlayChange(.tapes, strips.count < old.count ? .removed : .other,
+                            before: NoteEdit(tapes: old), after: NoteEdit(tapes: strips),
+                            addName: name, otherName: name) {
+            lastTapes = strips
+        }
+        overlayChanged()
+    }
+
+    /// Images whose file is still there (or still being written). An item
+    /// whose file has gone can't be shown, so undo doesn't bring it back.
+    private func availableImages(_ items: [PageImage]) -> [PageImage] {
+        let folder = model.store.imagesFolderURL(for: model.noteID)
+        let known = Set(imagesDisplay.items.map(\.fileName)).union(sessionImageFiles)
+        let available = items.filter { item in
+            known.contains(item.fileName)
+                || FileManager.default.fileExists(atPath: folder.appendingPathComponent(item.fileName).path)
+        }
+        if available.count < items.count {
+            model.showToast(items.count - available.count == 1 ? "An image couldn't be restored"
+                                                               : "Some images couldn't be restored")
+        }
+        return available
+    }
+
+    /// Deletes the files of images removed in this session: a deleted image
+    /// keeps its file while undo could bring it back, and the undo stack ends
+    /// with the editor. Only files this editor knew as images are touched
+    /// (what the note opened with, and what it added), never other files in
+    /// the folder, such as those of entries a damaged images.json lost.
+    private func removeUnusedImageFiles() {
+        let store = model.store
+        let noteID = model.noteID
+        let known = Set(model.initialImages.map(\.fileName)).union(sessionImageFiles)
+        let used = Set(lastImages.map(\.fileName))
+        for name in known.subtracting(used) {
+            store.deletePageImageFile(name, for: noteID)
+        }
+    }
+
+    /// Bookmarks or un-bookmarks a page, as an undoable step.
+    func toggleBookmark(_ page: Int) {
+        var marks = model.bookmarkedPages
+        let adding = !marks.contains(page)
+        if adding { marks.insert(page) } else { marks.remove(page) }
+        commit(NoteEdit(bookmarks: marks), undo: NoteEdit(bookmarks: model.bookmarkedPages),
+               actionName: adding ? "Bookmark Page" : "Remove Bookmark")
     }
 
     func revealAllTapes() { tapeOverlay.revealAll() }
@@ -703,18 +964,12 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                              y: centerCanvas.y - pageRect.minY - h / 2,
                              width: w, height: h, fileName: fileName)
         item.clampToPage()
-        var list = imagesDisplay.items
-        list.append(item)
+        sessionImageFiles.insert(fileName)
         imagesDisplay.cacheImage(image, for: id)
-        imagesDisplay.setItems(list)
-        imagesEditOverlay.setItems(list)
-        model.imageCount = list.count
-        overlayVersion &+= 1
-        model.store.savePageImages(list, for: model.noteID)
+        let old = imagesDisplay.items
+        commit(NoteEdit(images: old + [item]), undo: NoteEdit(images: old), actionName: "Insert Image")
         model.arrangingImages = true
         model.showToast("Drag to place image")
-        scheduleSave()
-        LiveShareService.shared.noteDidChange()
     }
 
     func addTextBox() {
@@ -751,12 +1006,16 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
     func undo() {
         selection.clear()
+        flushPendingOverlayUndo()
+        guard noteUndoManager.canUndo else { return }
         noteUndoManager.undo()
         updateUndoState()
     }
 
     func redo() {
         selection.clear()
+        flushPendingOverlayUndo()
+        guard noteUndoManager.canRedo else { return }
         noteUndoManager.redo()
         updateUndoState()
     }
@@ -777,17 +1036,15 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
     func addPage() {
         guard model.pageCount < PageLayout.maxPages else { return }
-        model.pageCount += 1
-        if var map = model.pdfPageMap {
-            map.append(nil)
-            model.pdfPageMap = map
-            model.store.setPDFPageMap(map, for: model.noteID)
+        var map = model.pdfPageMap
+        if var m = map {
+            while m.count < model.pageCount { m.append(nil) }
+            m.append(nil)
+            map = m
         }
-        updateContentSize()
-        refreshPaper()
+        commit(NoteEdit(pages: PageState(count: model.pageCount + 1, pdfPageMap: map)),
+               undo: NoteEdit(pages: currentPages), actionName: "Add Page")
         scrollToPage(model.pageCount - 1, animated: true)
-        scheduleSave()
-        LiveShareService.shared.noteDidChange()
     }
 
     func scrollToPage(_ index: Int, animated: Bool) {
@@ -917,6 +1174,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                                    copy: { img in
                                        let dupID = UUID()
                                        let dupFile = "\(dupID.uuidString).png"
+                                       sessionImageFiles.insert(dupFile)
                                        if let cached = imagesDisplay.cachedImages[img.id] {
                                            imagesDisplay.cacheImage(cached, for: dupID)
                                            model.store.writePageImageData(cached, fileName: dupFile, for: model.noteID)
@@ -1012,8 +1270,10 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     }
 
     private func updateUndoState() {
-        if model.canUndo != noteUndoManager.canUndo { model.canUndo = noteUndoManager.canUndo }
-        if model.canRedo != noteUndoManager.canRedo { model.canRedo = noteUndoManager.canRedo }
+        let canUndo = noteUndoManager.canUndo || pendingTyping != nil
+        let canRedo = noteUndoManager.canRedo && pendingTyping == nil
+        if model.canUndo != canUndo { model.canUndo = canUndo }
+        if model.canRedo != canRedo { model.canRedo = canRedo }
     }
 
     // MARK: Saving
@@ -1032,6 +1292,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         saveWork = nil
         stickyOverlay.flushPendingChanges()
         textOverlay.flushPendingChanges()
+        flushPendingOverlayUndo()
         if selection.isDragging { selection.cancelActiveDrag() }
         model.store.saveTextBoxes(textOverlay.boxes, for: model.noteID)
         model.store.savePageImages(imagesDisplay.items, for: model.noteID)
@@ -1220,6 +1481,12 @@ private final class ShapeHoldObserver: NSObject, UIGestureRecognizerDelegate {
     static let snapThreshold: CFTimeInterval = 0.36
     private let recognizer = PassiveTouchObserver()
 
+    /// Called when a touch that may start a stroke lands.
+    var onTouchBegan: (() -> Void)? {
+        get { recognizer.onTouchBegan }
+        set { recognizer.onTouchBegan = newValue }
+    }
+
     var allowsFinger = false {
         didSet {
             let types: [UITouch.TouchType] = allowsFinger ? [.pencil, .direct] : [.pencil]
@@ -1247,6 +1514,7 @@ private final class ShapeHoldObserver: NSObject, UIGestureRecognizerDelegate {
 }
 
 private final class PassiveTouchObserver: UIGestureRecognizer {
+    var onTouchBegan: (() -> Void)?
     private weak var trackedTouch: UITouch?
     private var lastMovePoint: CGPoint?
     private var stillSince: CFTimeInterval = 0
@@ -1260,6 +1528,7 @@ private final class PassiveTouchObserver: UIGestureRecognizer {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         guard trackedTouch == nil, let touch = touches.first, let view else { return }
+        onTouchBegan?()
         trackedTouch = touch
         lastMovePoint = touch.location(in: view)
         stillSince = CACurrentMediaTime()
@@ -1294,6 +1563,37 @@ private final class PassiveTouchObserver: UIGestureRecognizer {
         trackedTouch = nil
         lastMovePoint = nil
         stillSince = 0
+    }
+}
+
+// MARK: - Text editing layer
+
+/// Holds the overlays with text views (text boxes, stickies) and the tape
+/// between them. Text views look up the responder chain for an undo manager;
+/// without this layer they would find the note's, so the keyboard's Undo while
+/// typing could undo ink, and typing steps would interleave with note steps.
+/// Here they get one of their own for the text being edited, while finished
+/// edits reach the note's undo stack through the overlays' change callbacks.
+private final class TextEditingLayer: UIView {
+    private let textUndoManager: UndoManager = {
+        let manager = UndoManager()
+        manager.levelsOfUndo = 50
+        return manager
+    }()
+
+    override var undoManager: UndoManager? { textUndoManager }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    /// Passthrough: only the overlays' own items take touches.
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let hit = super.hitTest(point, with: event)
+        return hit === self ? nil : hit
     }
 }
 
