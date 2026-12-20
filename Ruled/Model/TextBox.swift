@@ -77,13 +77,27 @@ struct PageTextBox: Codable, Identifiable, Equatable {
         fontSize = min(max(fontSize, 10), 64)
     }
 
+    /// Layout shared by the on-screen text view and export, so a box wraps
+    /// and places its text the same way in both.
+    enum Layout {
+        static let cornerRadius: CGFloat = 6
+        static let textInsets = UIEdgeInsets(top: 6, left: 6, bottom: 14, right: 6)
+        /// UITextView's line-fragment padding (left and right of every line).
+        static let linePadding: CGFloat = 5
+
+        /// Where the text is laid out inside a box occupying `rect`.
+        static func textRect(in rect: CGRect) -> CGRect {
+            rect.inset(by: textInsets).insetBy(dx: linePadding, dy: 0)
+        }
+    }
+
     func drawInExportContext(_ ctx: CGContext) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || background != .clear else { return }
         let rect = CGRect(x: x, y: y, width: width, height: height)
         ctx.saveGState()
         if background != .clear {
-            let path = UIBezierPath(roundedRect: rect, cornerRadius: 6)
+            let path = UIBezierPath(roundedRect: rect, cornerRadius: Layout.cornerRadius)
             ctx.setFillColor(background.uiColor.cgColor)
             ctx.addPath(path.cgPath)
             ctx.fillPath()
@@ -93,7 +107,7 @@ struct PageTextBox: Codable, Identifiable, Equatable {
             .font: uiFont,
             .foregroundColor: color.uiColor,
         ]
-        (text as NSString).draw(in: rect.insetBy(dx: 8, dy: 6), withAttributes: attrs)
+        (text as NSString).draw(in: Layout.textRect(in: rect), withAttributes: attrs)
         UIGraphicsPopContext()
         ctx.restoreGState()
     }

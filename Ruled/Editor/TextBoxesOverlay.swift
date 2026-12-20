@@ -481,7 +481,7 @@ private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteracti
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     private func setup() {
-        layer.cornerRadius = 6
+        layer.cornerRadius = PageTextBox.Layout.cornerRadius
         clipsToBounds = false
 
         borderLayer.fillColor = nil
@@ -491,7 +491,8 @@ private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteracti
         layer.addSublayer(borderLayer)
 
         textView.backgroundColor = .clear
-        textView.textContainerInset = UIEdgeInsets(top: 6, left: 6, bottom: 14, right: 6)
+        textView.textContainerInset = PageTextBox.Layout.textInsets
+        textView.textContainer.lineFragmentPadding = PageTextBox.Layout.linePadding
         textView.delegate = self
         textView.alwaysBounceVertical = false
         // Handwriting into a box only while it is being edited; otherwise
@@ -732,7 +733,7 @@ private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteracti
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             borderLayer.frame = bounds
-            borderLayer.path = UIBezierPath(roundedRect: bounds, cornerRadius: 6).cgPath
+            borderLayer.path = UIBezierPath(roundedRect: bounds, cornerRadius: PageTextBox.Layout.cornerRadius).cgPath
             dragHandle.bounds = CGRect(x: 0, y: 0, width: 20, height: 20)
             resizeHandle.bounds = CGRect(x: 0, y: 0, width: 22, height: 22)
             let p = UIBezierPath()

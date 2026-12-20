@@ -426,7 +426,7 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
     private let collapsedIcon = UIImageView()
     private let collapsedLabel = UILabel()
 
-    private let headerHeight: CGFloat = 30
+    private let headerHeight = StickyNote.Layout.headerHeight
 
     init(note: StickyNote) {
         self.note = note
@@ -438,7 +438,7 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     private func setup() {
-        layer.cornerRadius = 10
+        layer.cornerRadius = StickyNote.Layout.cornerRadius
         layer.shadowColor = UIColor.black.cgColor
         layer.shadowOpacity = 0.18
         layer.shadowRadius = 7
@@ -446,12 +446,12 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
         clipsToBounds = false
 
         // Header bar (expanded)
-        headerView.layer.cornerRadius = 10
+        headerView.layer.cornerRadius = StickyNote.Layout.cornerRadius
         headerView.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
         addSubview(headerView)
 
-        titleField.font = .systemFont(ofSize: 12.5, weight: .semibold)
-        titleField.textColor = UIColor(white: 0.16, alpha: 0.92)
+        titleField.font = StickyNote.Layout.titleFont
+        titleField.textColor = StickyNote.Layout.titleColor
         titleField.placeholder = "Note"
         titleField.returnKeyType = .done
         titleField.delegate = self
@@ -475,9 +475,10 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
 
         // Body text
         bodyView.backgroundColor = .clear
-        bodyView.font = .systemFont(ofSize: 14, weight: .regular)
-        bodyView.textColor = UIColor(white: 0.12, alpha: 1)
-        bodyView.textContainerInset = UIEdgeInsets(top: 8, left: 8, bottom: 18, right: 8)
+        bodyView.font = StickyNote.Layout.bodyFont
+        bodyView.textColor = StickyNote.Layout.bodyColor
+        bodyView.textContainerInset = StickyNote.Layout.bodyInsets
+        bodyView.textContainer.lineFragmentPadding = StickyNote.Layout.linePadding
         bodyView.delegate = self
         bodyView.alwaysBounceVertical = true
         bodyView.addInteraction(UIScribbleInteraction(delegate: self))
@@ -518,7 +519,7 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
 
         backgroundColor = bg
         layer.borderWidth = 1
-        layer.borderColor = accent.withAlphaComponent(0.28).cgColor
+        layer.borderColor = accent.withAlphaComponent(StickyNote.Layout.borderAlpha).cgColor
 
         headerView.backgroundColor = hdr
         moreButton.tintColor = accent
@@ -642,7 +643,7 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
             headerView.frame = CGRect(x: 0, y: 0, width: size.width, height: headerHeight)
             collapseButton.frame = CGRect(x: size.width - 30, y: 0, width: 28, height: headerHeight)
             moreButton.frame = CGRect(x: size.width - 56, y: 0, width: 26, height: headerHeight)
-            titleField.frame = CGRect(x: 10, y: 2, width: max(20, size.width - 68), height: headerHeight - 4)
+            titleField.frame = StickyNote.Layout.titleRect(noteWidth: size.width)
             bodyView.frame = CGRect(x: 0, y: headerHeight, width: size.width, height: max(20, size.height - headerHeight))
             resizeHandle.frame = CGRect(x: size.width - 24, y: size.height - 24, width: 24, height: 24)
             let p = UIBezierPath()

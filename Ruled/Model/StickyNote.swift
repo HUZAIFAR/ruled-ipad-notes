@@ -90,6 +90,26 @@ struct StickyNote: Codable, Identifiable, Equatable {
         y = min(max(y, 8), max(8, PageLayout.pageSize.height - h - 8))
     }
 
+    /// Layout shared by the on-screen note and export, so an exported note
+    /// looks like the one on screen.
+    enum Layout {
+        static let cornerRadius: CGFloat = 10
+        static let headerHeight: CGFloat = 30
+        static let borderAlpha: CGFloat = 0.28
+        static let titleFont = UIFont.systemFont(ofSize: 12.5, weight: .semibold)
+        static let titleColor = UIColor(white: 0.16, alpha: 0.92)
+        /// Title frame inside the header: inset from the left, with room on the
+        /// right for the menu and collapse buttons.
+        static func titleRect(noteWidth: CGFloat) -> CGRect {
+            CGRect(x: 10, y: 2, width: max(20, noteWidth - 68), height: headerHeight - 4)
+        }
+        static let bodyFont = UIFont.systemFont(ofSize: 14, weight: .regular)
+        static let bodyColor = UIColor(white: 0.12, alpha: 1)
+        static let bodyInsets = UIEdgeInsets(top: 8, left: 8, bottom: 18, right: 8)
+        /// UITextView's line-fragment padding (left and right of every line).
+        static let linePadding: CGFloat = 5
+    }
+
     /// Draws an expanded sticky note into a CoreGraphics context in page-local coordinates (for PDF/PNG export).
     func drawInExportContext(_ ctx: CGContext) {
         guard !isCollapsed else {
@@ -119,8 +139,8 @@ struct StickyNote: Codable, Identifiable, Equatable {
         }
 
         let rect = CGRect(x: x, y: y, width: width, height: height)
-        let headerH: CGFloat = 26
-        let corner: CGFloat = 8
+        let headerH = Layout.headerHeight
+        let corner = Layout.cornerRadius
 
         ctx.saveGState()
         // Shadow
@@ -140,7 +160,7 @@ struct StickyNote: Codable, Identifiable, Equatable {
         ctx.restoreGState()
 
         // Border
-        ctx.setStrokeColor(color.accentUI.withAlphaComponent(0.28).cgColor)
+        ctx.setStrokeColor(color.accentUI.withAlphaComponent(Layout.borderAlpha).cgColor)
         ctx.setLineWidth(1)
         ctx.addPath(cardPath.cgPath)
         ctx.strokePath()
@@ -148,20 +168,27 @@ struct StickyNote: Codable, Identifiable, Equatable {
         // Title & body text (using UIKit string drawing in flipped context)
         UIGraphicsPushContext(ctx)
         if !title.isEmpty {
+            // One line, vertically centered and truncated like the title field.
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineBreakMode = .byTruncatingTail
             let titleAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 12, weight: .semibold),
-                .foregroundColor: UIColor(white: 0.14, alpha: 0.9),
+                .font: Layout.titleFont,
+                .foregroundColor: Layout.titleColor,
+                .paragraphStyle: paragraph,
             ]
-            let titleRect = CGRect(x: rect.minX + 10, y: rect.minY + 5, width: rect.width - 20, height: 16)
+            let field = Layout.titleRect(noteWidth: rect.width).offsetBy(dx: rect.minX, dy: rect.minY)
+            let lineHeight = ceil(Layout.titleFont.lineHeight)
+            let titleRect = CGRect(x: field.minX, y: field.midY - lineHeight / 2, width: field.width, height: lineHeight)
             (title as NSString).draw(in: titleRect, withAttributes: titleAttrs)
         }
         if !text.isEmpty {
             let bodyAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 13, weight: .regular),
-                .foregroundColor: UIColor(white: 0.12, alpha: 1),
+                .font: Layout.bodyFont,
+                .foregroundColor: Layout.bodyColor,
             ]
-            let bodyRect = CGRect(x: rect.minX + 10, y: rect.minY + headerH + 8,
-                                  width: rect.width - 20, height: rect.height - headerH - 16)
+            let body = CGRect(x: rect.minX, y: rect.minY + headerH,
+                              width: rect.width, height: max(0, rect.height - headerH))
+            let bodyRect = body.inset(by: Layout.bodyInsets).insetBy(dx: Layout.linePadding, dy: 0)
             (text as NSString).draw(in: bodyRect, withAttributes: bodyAttrs)
         }
         UIGraphicsPopContext()
