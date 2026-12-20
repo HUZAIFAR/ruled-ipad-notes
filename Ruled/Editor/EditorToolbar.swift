@@ -263,6 +263,23 @@ struct EditorToolbar: View {
                 .accessibilityAddTraits(widthIndex == width.id ? .isSelected : [])
             }
 
+            divider(tight: tight)
+            Button {
+                model.rulerActive.toggle()
+                model.showToast(model.rulerActive ? "Ruler on" : "Ruler off")
+            } label: {
+                Image(systemName: "ruler")
+                    .font(.system(size: 16, weight: model.rulerActive ? .semibold : .regular))
+                    .foregroundStyle(model.rulerActive ? Color.accentColor : Color.secondary.opacity(0.6))
+                    .frame(width: 32, height: 32)
+                    .background(selection(model.rulerActive))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Ruler")
+            .accessibilityValue(model.rulerActive ? "On" : "Off")
+            .accessibilityAddTraits(model.rulerActive ? .isSelected : [])
+
             if pen {
                 divider(tight: tight)
                 Button {
@@ -652,6 +669,16 @@ struct EditorToolbar: View {
                             .fill(Color.red)
                             .frame(width: 8, height: 8)
                             .offset(x: -4, y: 7)
+                    }
+                }
+                .overlay(alignment: .topLeading) {
+                    // The ruler only draws with the pen or highlighter, but the
+                    // setting stays on across other tools: show that it is.
+                    if model.rulerActive && model.tool != .pen && model.tool != .highlighter {
+                        Image(systemName: "ruler.fill")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(Color.accentColor)
+                            .offset(x: 4, y: 6)
                     }
                 }
         }
