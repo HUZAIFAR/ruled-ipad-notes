@@ -1584,7 +1584,8 @@ class Receiver:
             result, left = self.code.check(attempt)
             if result == "wrong":
                 record[0] += 1
-                record[1] = now + 2 ** (record[0] - 1)
+                # 1, 2, 4, 8 s after the reply, which itself waits a second (below).
+                record[1] = now + 1 + 2 ** (record[0] - 1)
                 left = min(left, ADDRESS_TRIES - record[0])
         if result == "locked":
             return {"type": "denied", "triesLeft": 0, "reason": LOCKED_FOR_ALL}, False
