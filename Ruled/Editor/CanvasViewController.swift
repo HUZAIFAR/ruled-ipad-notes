@@ -18,6 +18,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private lazy var textOverlay = TextBoxesOverlay(host: self)
     private lazy var imagesDisplay = PageImagesDisplayView(host: self, folderURL: model.store.imagesFolderURL(for: model.noteID))
     private lazy var imagesEditOverlay = PageImagesEditOverlay(host: self)
+    private lazy var tapeOverlay = TapeOverlay(host: self)
     private lazy var laser = LaserPointer(host: self)
     private let holdObserver = ShapeHoldObserver()
     private let noteUndoManager = UndoManager()
@@ -124,6 +125,17 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         }
         view.addSubview(textOverlay)
 
+        // Study tape strips sit over ink/text so they can cover formulas & answers.
+        tapeOverlay.frame = view.bounds
+        tapeOverlay.setStrips(model.initialTapes)
+        tapeOverlay.onChange = { [weak self] strips in
+            guard let self else { return }
+            self.model.tapeCount = strips.count
+            self.model.store.saveTapes(strips, for: self.model.noteID)
+            self.scheduleSave()
+        }
+        view.addSubview(tapeOverlay)
+
         // Collapsible sticky notes sit above the canvas as a passthrough overlay.
         stickyOverlay.frame = view.bounds
         stickyOverlay.setNotes(model.initialStickies)
@@ -140,6 +152,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         selection.install(on: canvasView)
         space.install(on: canvasView)
         space.onFinish = { [weak self] in self?.model.backToInk() }
+        tapeOverlay.install(on: canvasView)
         laser.install(on: canvasView)
         holdObserver.install(on: canvasView)
         bindModel()
@@ -231,6 +244,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         imagesDisplay.setNeedsDisplay()
         imagesEditOverlay.layoutHandles()
         textOverlay.layoutBoxes()
+        tapeOverlay.setNeedsDisplay()
         stickyOverlay.layoutNotes()
 
         let centerY = canvasView.bounds.midY / max(canvasView.zoomScale, 0.01)
@@ -258,6 +272,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             model.$stickiesHidden.map { _ in () }.eraseToAnyPublisher(),
             model.$rulerActive.map { _ in () }.eraseToAnyPublisher(),
             model.$arrangingImages.map { _ in () }.eraseToAnyPublisher(),
+            model.$tapeColor.map { _ in () }.eraseToAnyPublisher(),
         ]
         Publishers.MergeMany(changes)
             .receive(on: DispatchQueue.main)
@@ -286,7 +301,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         case .eraser:
             let type: PKEraserTool.EraserType = model.eraserMode == .pixel ? .bitmap : .vector
             canvasView.tool = PKEraserTool(type, width: Self.clamp(model.eraserSize.points, to: type.validWidthRange))
-        case .box, .space, .laser:
+        case .box, .space, .tape, .laser:
             break
         }
         setTouchMode(tool, finger: model.fingerDrawing)
@@ -296,6 +311,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         let hide = model.annotationsHidden
         imagesDisplay.areHidden = hide
         imagesEditOverlay.isEditing = model.arrangingImages && !hide
+        tapeOverlay.areHidden = hide
         stickyOverlay.areHidden = hide || model.stickiesHidden
         textOverlay.areHidden = hide
         guard hide != wasAnnotationsHidden else { return }
@@ -332,6 +348,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         selection.allowsFinger = finger
         space.isEnabled = !model.annotationsHidden && tool == .space
         space.allowsFinger = finger
+        tapeOverlay.setDrawingMode(!model.annotationsHidden && tool == .tape, allowsFinger: finger, color: model.tapeColor)
         laser.isEnabled = tool == .laser
         laser.allowsFinger = finger
         holdObserver.allowsFinger = finger
@@ -549,6 +566,9 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         LiveShareService.shared.noteDidChange()
     }
 
+    func revealAllTapes() { tapeOverlay.revealAll() }
+    func coverAllTapes() { tapeOverlay.coverAll() }
+
     func pickImage() {
         var config = PHPickerConfiguration()
         config.filter = .images
@@ -725,6 +745,13 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         model.store.savePageImages(shiftedImages, for: model.noteID)
         textOverlay.setBoxes(shiftedBoxes)
         model.store.saveTextBoxes(shiftedBoxes, for: model.noteID)
+        let shiftedTapes = tapeOverlay.strips.map { t -> TapeStrip in
+            var copy = t
+            if copy.pageIndex > index { copy.pageIndex += 1 }
+            return copy
+        }
+        tapeOverlay.setStrips(shiftedTapes)
+        model.store.saveTapes(shiftedTapes, for: model.noteID)
 
         selection.clear()
         commit(PKDrawing(strokes: strokes),
@@ -789,6 +816,15 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         model.store.savePageImages(shiftedImages, for: model.noteID)
         textOverlay.setBoxes(shiftedBoxes)
         model.store.saveTextBoxes(shiftedBoxes, for: model.noteID)
+        let shiftedTapes = tapeOverlay.strips.compactMap { t -> TapeStrip? in
+            if t.pageIndex == index { return nil }
+            var copy = t
+            if copy.pageIndex > index { copy.pageIndex -= 1 }
+            return copy
+        }
+        tapeOverlay.setStrips(shiftedTapes)
+        model.tapeCount = shiftedTapes.count
+        model.store.saveTapes(shiftedTapes, for: model.noteID)
 
         // Shift bookmarks
         let shiftedBookmarks = Set(model.bookmarkedPages.compactMap { p -> Int? in

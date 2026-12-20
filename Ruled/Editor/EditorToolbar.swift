@@ -180,6 +180,7 @@ struct EditorToolbar: View {
                     model.backToInk()
                 }
             }
+            toolButton(.tape, icon: "rectangle.fill.on.rectangle.angled.fill", label: "Study tape")
             toolButton(.laser, icon: "cursorarrow.rays", label: "Laser pointer")
 
             divider(tight: tight)
@@ -191,6 +192,7 @@ struct EditorToolbar: View {
             }
             .overlay(alignment: .leading) {
                 selectionOptions(tight: tight).shown(model.tool == .box)
+                tapeOptions(tight: tight).shown(model.tool == .tape)
                 hint("Touch where you need space, then drag down").shown(model.tool == .space)
                 hint("Point over the page — laser trail fades out").shown(model.tool == .laser)
             }
@@ -278,6 +280,27 @@ struct EditorToolbar: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("\(size.name) eraser")
             }
+        }
+    }
+
+    private func tapeOptions(tight: Bool) -> some View {
+        HStack(spacing: tight ? 4 : 8) {
+            ForEach(TapeColor.allCases) { choice in
+                Button { model.tapeColor = choice } label: {
+                    ZStack {
+                        Circle()
+                            .strokeBorder(choice.color, lineWidth: model.tapeColor == choice ? 2 : 0)
+                            .frame(width: 28, height: 28)
+                        Circle()
+                            .fill(choice.color)
+                            .frame(width: 20, height: 20)
+                    }
+                    .frame(width: 30, height: 34)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(choice.label) tape")
+            }
+            hint("Drag over answers · tap to peel · hold to delete")
         }
     }
 
@@ -406,6 +429,20 @@ struct EditorToolbar: View {
                     }
                 } label: {
                     Label("Pen Gestures", systemImage: "hand.point.up.left")
+                }
+
+                // Study Tape
+                Menu {
+                    Button { model.canvas?.coverAllTapes() } label: {
+                        Label("Cover All Tape", systemImage: "eye.slash")
+                    }
+                    .disabled(model.tapeCount == 0)
+                    Button { model.canvas?.revealAllTapes() } label: {
+                        Label("Reveal All Tape", systemImage: "eye")
+                    }
+                    .disabled(model.tapeCount == 0)
+                } label: {
+                    Label("Study Tape", systemImage: "rectangle.fill.on.rectangle.angled.fill")
                 }
 
                 // Sticky Notes

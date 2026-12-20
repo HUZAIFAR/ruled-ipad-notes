@@ -3,7 +3,7 @@ import SwiftUI
 import UIKit
 
 enum EditorTool: String {
-    case pen, highlighter, eraser, box, space, laser
+    case pen, highlighter, eraser, box, space, tape, laser
 }
 
 /// Pixel erases only what the eraser passes over; object removes whole strokes.
@@ -90,6 +90,7 @@ final class NoteEditorModel: ObservableObject {
     let initialStickies: [StickyNote]
     let initialTextBoxes: [PageTextBox]
     let initialImages: [PageImage]
+    let initialTapes: [TapeStrip]
     let hasPDF: Bool
     let pdfURL: URL?
 
@@ -135,6 +136,8 @@ final class NoteEditorModel: ObservableObject {
     @Published var rulerActive = false
     @Published var arrangingImages = false
     @Published var imageCount = 0
+    @Published var tapeCount = 0
+    @Published var tapeColor: TapeColor = .amber
     @Published var annotationsHidden = false
     @Published var stickiesHidden = false
     @Published var stickyCount: Int
@@ -194,6 +197,9 @@ final class NoteEditorModel: ObservableObject {
         let imgs = store.loadPageImages(for: note.id)
         initialImages = imgs
         imageCount = imgs.count
+        let tapes = store.loadTapes(for: note.id)
+        initialTapes = tapes
+        tapeCount = tapes.count
         stickyCount = stickies.count
         let minPages = max(note.pageCount, note.pdfPageMap?.count ?? 1)
         pageCount = max(minPages, PageLayout.pagesNeeded(for: drawing.bounds))

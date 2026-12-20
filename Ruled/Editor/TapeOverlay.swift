@@ -1,0 +1,234 @@
+import PencilKit
+import UIKit
+
+/// Passthrough overlay that draws Active Recall Tape strips and lets the user
+/// tap any strip to peel/reveal or re-cover it, and draw new strips when `.tape`
+/// is selected.
+final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
+    private unowned let host: CanvasViewController
+    private var canvasView: PKCanvasView { host.canvasView }
+
+    private(set) var strips: [TapeStrip] = []
+    private var previewStrip: TapeStrip?
+    private var isDrawingMode = false
+    private var activeColor: TapeColor = .amber
+    private let drawGesture = UILongPressGestureRecognizer()
+
+    var areHidden = false {
+        didSet { isHidden = areHidden }
+    }
+
+    var onChange: (([TapeStrip]) -> Void)?
+
+    init(host: CanvasViewController) {
+        self.host = host
+        super.init(frame: .zero)
+        backgroundColor = .clear
+        contentMode = .redraw
+        autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func install(on canvas: PKCanvasView) {
+        drawGesture.addTarget(self, action: #selector(handleDraw(_:)))
+        drawGesture.minimumPressDuration = 0
+        drawGesture.allowableMovement = .greatestFiniteMagnitude
+        drawGesture.delegate = self
+        drawGesture.isEnabled = false
+        canvas.addGestureRecognizer(drawGesture)
+
+        // Tap anywhere on the canvas to peek/reveal a tape strip (works even while writing!).
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        tap.cancelsTouchesInView = false
+        tap.delegate = self
+        canvas.addGestureRecognizer(tap)
+
+        // Long press with finger/pencil when in tape mode deletes the strip.
+        let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+        longPress.minimumPressDuration = 0.55
+        longPress.delegate = self
+        canvas.addGestureRecognizer(longPress)
+    }
+
+    func setDrawingMode(_ enabled: Bool, allowsFinger: Bool, color: TapeColor) {
+        isDrawingMode = enabled
+        activeColor = color
+        drawGesture.isEnabled = enabled
+        let types: [UITouch.TouchType] = allowsFinger ? [.pencil, .direct] : [.pencil]
+        drawGesture.allowedTouchTypes = types.map { NSNumber(value: $0.rawValue) }
+    }
+
+    func setStrips(_ newStrips: [TapeStrip]) {
+        strips = newStrips
+        setNeedsDisplay()
+    }
+
+    func revealAll() {
+        var changed = false
+        for i in strips.indices where !strips[i].isRevealed {
+            strips[i].isRevealed = true
+            changed = true
+        }
+        guard changed else { return }
+        setNeedsDisplay()
+        onChange?(strips)
+    }
+
+    func coverAll() {
+        var changed = false
+        for i in strips.indices where strips[i].isRevealed {
+            strips[i].isRevealed = false
+            changed = true
+        }
+        guard changed else { return }
+        setNeedsDisplay()
+        onChange?(strips)
+    }
+
+    // Never intercept empty touches directly — gestures live on canvasView.
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        nil
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === drawGesture {
+            return other === canvasView.panGestureRecognizer || other === canvasView.pinchGestureRecognizer
+        }
+        return true
+    }
+
+    private func pageAndPoint(from g: UIGestureRecognizer) -> (page: Int, point: CGPoint) {
+        let z = max(host.zoomScale, 0.01)
+        let raw = g.location(in: canvasView)
+        let canvasPt = CGPoint(x: raw.x / z, y: raw.y / z)
+        let page = min(max(0, PageLayout.pageIndex(atY: canvasPt.y)), host.model.pageCount - 1)
+        let rect = PageLayout.pageRect(page)
+        return (page, CGPoint(x: canvasPt.x - rect.minX, y: canvasPt.y - rect.minY))
+    }
+
+    @objc private func handleTap(_ g: UITapGestureRecognizer) {
+        guard !isHidden, g.state == .ended else { return }
+        let (page, pt) = pageAndPoint(from: g)
+        if let idx = strips.lastIndex(where: { $0.pageIndex == page && $0.contains(pagePoint: pt, padding: 8) }) {
+            strips[idx].isRevealed.toggle()
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            setNeedsDisplay()
+            onChange?(strips)
+        }
+    }
+
+    @objc private func handleLongPress(_ g: UILongPressGestureRecognizer) {
+        guard !isHidden, isDrawingMode, g.state == .began else { return }
+        let (page, pt) = pageAndPoint(from: g)
+        if let idx = strips.lastIndex(where: { $0.pageIndex == page && $0.contains(pagePoint: pt, padding: 8) }) {
+            strips.remove(at: idx)
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            setNeedsDisplay()
+            onChange?(strips)
+            host.model.showToast("Tape removed")
+        }
+    }
+
+    @objc private func handleDraw(_ g: UILongPressGestureRecognizer) {
+        if g.numberOfTouches > 1 {
+            previewStrip = nil
+            setNeedsDisplay()
+            return
+        }
+        let (page, pt) = pageAndPoint(from: g)
+        switch g.state {
+        case .began:
+            previewStrip = TapeStrip(pageIndex: page, x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y,
+                                     thickness: 28, color: activeColor, isRevealed: false)
+        case .changed:
+            guard var s = previewStrip else { return }
+            let rect = PageLayout.pageRect(s.pageIndex)
+            let z = max(host.zoomScale, 0.01)
+            let raw = g.location(in: canvasView)
+            var x2 = raw.x / z - rect.minX
+            var y2 = raw.y / z - rect.minY
+            // Snap nearly horizontal strips straight so covering lines feels crisp!
+            if abs(y2 - s.y1) < 12 && abs(x2 - s.x1) > 20 { y2 = s.y1 }
+            s.x2 = min(max(x2, 8), PageLayout.pageSize.width - 8)
+            s.y2 = min(max(y2, 8), PageLayout.pageSize.height - 8)
+            previewStrip = s
+            setNeedsDisplay()
+        case .ended:
+            if let s = previewStrip, s.length >= 16 {
+                strips.append(s)
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                onChange?(strips)
+            }
+            previewStrip = nil
+            setNeedsDisplay()
+        case .cancelled, .failed:
+            previewStrip = nil
+            setNeedsDisplay()
+        default:
+            break
+        }
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard !isHidden, let ctx = UIGraphicsGetCurrentContext() else { return }
+        let z = max(host.zoomScale, 0.01)
+        let origin = canvasView.bounds.origin
+
+        let all = previewStrip.map { strips + [$0] } ?? strips
+        for strip in all {
+            let page = PageLayout.pageRect(strip.pageIndex)
+            let centerScreen = CGPoint(x: (page.minX + strip.center.x) * z - origin.x,
+                                       y: (page.minY + strip.center.y) * z - origin.y)
+            let len = strip.length * z
+            let thick = strip.thickness * z
+            let roughBox = CGRect(x: centerScreen.x - len / 2 - thick,
+                                  y: centerScreen.y - len / 2 - thick,
+                                  width: len + thick * 2,
+                                  height: len + thick * 2)
+            guard roughBox.intersects(rect) else { continue }
+
+            ctx.saveGState()
+            ctx.translateBy(x: centerScreen.x, y: centerScreen.y)
+            ctx.rotate(by: strip.angle)
+            let stripRect = CGRect(x: -len / 2, y: -thick / 2, width: len, height: thick)
+            let path = UIBezierPath(roundedRect: stripRect, cornerRadius: max(3, 5 * z))
+
+            if strip.isRevealed {
+                // Translucent peeled state: dashed outline so you know tape lives here.
+                ctx.setFillColor(strip.color.uiColor.withAlphaComponent(0.10).cgColor)
+                ctx.addPath(path.cgPath)
+                ctx.fillPath()
+                ctx.setStrokeColor(strip.color.uiColor.withAlphaComponent(0.65).cgColor)
+                ctx.setLineWidth(1.5)
+                ctx.setLineDash(phase: 0, lengths: [6, 4])
+                ctx.addPath(path.cgPath)
+                ctx.strokePath()
+            } else {
+                // Opaque tape with subtle diagonal masking-tape sheen.
+                ctx.setShadow(offset: CGSize(width: 0, height: 1.5), blur: 3, color: UIColor(white: 0, alpha: 0.16).cgColor)
+                ctx.setFillColor(strip.color.uiColor.cgColor)
+                ctx.addPath(path.cgPath)
+                ctx.fillPath()
+                ctx.setShadow(offset: .zero, blur: 0, color: nil)
+
+                ctx.saveGState()
+                ctx.addPath(path.cgPath)
+                ctx.clip()
+                ctx.setStrokeColor(strip.color.stripeUI.cgColor)
+                ctx.setLineWidth(max(2, 4 * z))
+                var sx = stripRect.minX - thick
+                let step = max(10, 14 * z)
+                while sx < stripRect.maxX + thick {
+                    ctx.move(to: CGPoint(x: sx, y: stripRect.maxY))
+                    ctx.addLine(to: CGPoint(x: sx + thick * 0.7, y: stripRect.minY))
+                    sx += step
+                }
+                ctx.strokePath()
+                ctx.restoreGState()
+            }
+            ctx.restoreGState()
+        }
+    }
+}
