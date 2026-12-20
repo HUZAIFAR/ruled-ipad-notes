@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import ImageIO
 import os
 import PencilKit
 import UIKit
@@ -651,8 +652,10 @@ final class LibraryStore: ObservableObject {
                 DispatchQueue.main.async { completion(.failure(.unreadable)) }
                 return
             }
+            let background = CGPDFDocument(destURL as CFURL)?.page(at: 1)
+                .map { Self.renderThumbnailBackground($0, paperColor: .white) }
             if let png = Self.renderThumbnail(for: PKDrawing(), style: .blank, paperColor: .white,
-                                              pdfURL: destURL, pdfPageIndex: 0).pngData() {
+                                              background: background).pngData() {
                 try? png.write(to: thumbURL, options: .atomic)
             }
             let pageMap: [Int?] = (0..<pages).map { Optional($0) }
@@ -824,7 +827,6 @@ final class LibraryStore: ObservableObject {
         let hasPDF = meta.hasPDF
         let pdfFileURL: URL? = hasPDF ? pdfURL(for: id) : nil
         let firstPDFPage: Int? = (hasPDF && activeMap != nil && !(activeMap?.isEmpty ?? true)) ? activeMap?[0] : nil
-        let firstPageStickies = stickies?.filter { $0.pageIndex == 0 } ?? []
         // A layer whose file couldn't be read this session is never written over.
         let inkWritable = !isUnreadable(.drawing, of: id)
         let stickiesToWrite = isUnreadable(.stickies, of: id) ? nil : stickies
@@ -862,48 +864,216 @@ final class LibraryStore: ObservableObject {
         // page map that go with it.
         persist()
         guard inkWritable else { return }
-        enqueue { [weak self] in
-            if let png = Self.renderThumbnail(for: drawing, style: style, paperColor: paperColor,
-                                              pdfURL: pdfFileURL, pdfPageIndex: firstPDFPage,
-                                              stickies: firstPageStickies).pngData() {
-                try? png.write(to: thumbURL, options: .atomic)
-            }
-            DispatchQueue.main.async {
-                ThumbnailCache.shared.invalidate(id)
-                self?.thumbnailVersions[id, default: 0] += 1
-            }
+        let job = ThumbnailJob(id: id, drawing: drawing, style: style, paperColor: paperColor,
+                               pdfURL: pdfFileURL, pdfPageIndex: firstPDFPage,
+                               stickies: stickies.map { $0.filter { $0.pageIndex == 0 } }, url: thumbURL)
+        beginWork()
+        thumbnailQueue.async { [self] in
+            refreshThumbnail(job)
+            endWork()
         }
     }
 
-    /// First page, paper/PDF, ink, and sticky notes, about 280pt wide.
+    // MARK: Thumbnails
+
+    /// Thumbnails render here, off the io queue, so the editor never waits on them.
+    private let thumbnailQueue = DispatchQueue(label: "ruled.library.thumbnails", qos: .utility)
+    /// What each note's thumbnail last showed this session (thumbnail queue only).
+    private var thumbnailInputs: [UUID: ThumbnailInputs] = [:]
+    /// Rendered first pages of notes' PDFs, so autosaves don't reopen the PDF.
+    private let pdfBackgrounds: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 6
+        return cache
+    }()
+    /// Downsampled copies of page images drawn on thumbnails.
+    private static let thumbnailPhotos: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 24
+        return cache
+    }()
+
+    private struct ThumbnailJob {
+        let id: UUID
+        let drawing: PKDrawing
+        let style: PaperStyle
+        let paperColor: PaperColor
+        let pdfURL: URL?
+        let pdfPageIndex: Int?
+        /// Page 0's stickies when the save carried them; otherwise read from disk.
+        let stickies: [StickyNote]?
+        let url: URL
+    }
+
+    /// Everything that decides how a thumbnail looks.
+    private struct ThumbnailInputs: Equatable {
+        var ink: Int
+        var style: PaperStyle
+        var paperColor: PaperColor
+        var pdfPageIndex: Int?
+        var stickies: [StickyNote]
+        var textBoxes: [PageTextBox]
+        var images: [PageImage]
+        var tapes: [TapeStrip]
+    }
+
+    /// Re-renders a note's thumbnail when page 0 could look different from
+    /// last time. Runs on the thumbnail queue.
+    private func refreshThumbnail(_ job: ThumbnailJob) {
+        let id = job.id
+        // Overlays saved just before this ink are queued ahead of it.
+        let overlays = afterPendingWrites {
+            (stickies: job.stickies ?? Self.quietList(StickyNote.self, at: stickiesURL(for: id)),
+             textBoxes: Self.quietList(PageTextBox.self, at: textBoxesURL(for: id)),
+             images: Self.quietList(PageImage.self, at: imagesIndexURL(for: id)),
+             tapes: Self.quietList(TapeStrip.self, at: tapesURL(for: id)))
+        }
+        let inputs = ThumbnailInputs(ink: Self.pageZeroInkSignature(job.drawing),
+                                     style: job.style, paperColor: job.paperColor,
+                                     pdfPageIndex: job.pdfURL == nil ? nil : job.pdfPageIndex,
+                                     stickies: overlays.stickies.filter { $0.pageIndex == 0 },
+                                     textBoxes: overlays.textBoxes.filter { $0.pageIndex == 0 },
+                                     images: overlays.images.filter { $0.pageIndex == 0 },
+                                     tapes: overlays.tapes.filter { $0.pageIndex == 0 })
+        if thumbnailInputs[id] == inputs, FileManager.default.fileExists(atPath: job.url.path) { return }
+
+        var background: UIImage?
+        if let pdfURL = job.pdfURL, let page = inputs.pdfPageIndex {
+            let key = "\(id.uuidString)-\(page)-\(job.paperColor.rawValue)" as NSString
+            background = pdfBackgrounds.object(forKey: key)
+            if background == nil, let doc = CGPDFDocument(pdfURL as CFURL), let pdfPage = doc.page(at: page + 1) {
+                let rendered = Self.renderThumbnailBackground(pdfPage, paperColor: job.paperColor)
+                pdfBackgrounds.setObject(rendered, forKey: key)
+                background = rendered
+            }
+        }
+        let folder = imagesFolderURL(for: id)
+        let photos = inputs.images.compactMap { item -> (PageImage, UIImage)? in
+            guard let url = safeChildURL(in: folder, fileName: item.fileName),
+                  let photo = Self.thumbnailPhoto(at: url) else { return nil }
+            return (item, photo)
+        }
+        let image = Self.renderThumbnail(for: job.drawing, style: job.style, paperColor: job.paperColor,
+                                         background: background, stickies: inputs.stickies,
+                                         textBoxes: inputs.textBoxes, images: photos, tapes: inputs.tapes)
+        // A note deleted meanwhile gets no thumbnail back.
+        guard noteExists(id), let png = image.pngData() else { return }
+        do {
+            try png.write(to: job.url, options: .atomic)
+        } catch {
+            NSLog("Ruled: couldn't save a thumbnail (\(error))")
+            return
+        }
+        thumbnailInputs[id] = inputs
+        DispatchQueue.main.async { [weak self] in
+            ThumbnailCache.shared.invalidate(id)
+            self?.thumbnailVersions[id, default: 0] += 1
+        }
+    }
+
+    /// A cheap fingerprint of the ink on page 0, so a save that only changed
+    /// other pages doesn't re-render the thumbnail.
+    private static func pageZeroInkSignature(_ drawing: PKDrawing) -> Int {
+        let page = PageLayout.pageRect(0)
+        var hasher = Hasher()
+        for stroke in drawing.strokes {
+            let bounds = stroke.renderBounds
+            guard bounds.intersects(page) else { continue }
+            hasher.combine(bounds.origin.x)
+            hasher.combine(bounds.origin.y)
+            hasher.combine(bounds.size.width)
+            hasher.combine(bounds.size.height)
+            hasher.combine(stroke.ink.inkType.rawValue)
+            hasher.combine(stroke.ink.color.cgColor.components ?? [])
+            let t = stroke.transform
+            hasher.combine([t.a, t.b, t.c, t.d, t.tx, t.ty])
+            hasher.combine(stroke.path.count)
+            hasher.combine(stroke.path.creationDate)
+            if let mask = stroke.mask {
+                let m = mask.bounds
+                hasher.combine([m.origin.x, m.origin.y, m.size.width, m.size.height])
+            }
+        }
+        return hasher.finalize()
+    }
+
+    /// Reads a list file for drawing only: no copies, no marking unreadable.
+    private static func quietList<T: Decodable>(_ type: T.Type, at url: URL) -> [T] {
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        return (try? JSONDecoder().decode(LossyArray<T>.self, from: data).elements) ?? []
+    }
+
+    /// A page image shrunk for a thumbnail, decoded without loading the full photo.
+    private static func thumbnailPhoto(at url: URL) -> UIImage? {
+        let key = url.path as NSString
+        if let hit = thumbnailPhotos.object(forKey: key) { return hit }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 512,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        let image = UIImage(cgImage: cg)
+        thumbnailPhotos.setObject(image, forKey: key)
+        return image
+    }
+
+    private static let thumbnailWidth: CGFloat = 280
+    private static var thumbnailScale: CGFloat { thumbnailWidth / PageLayout.pageSize.width }
+    private static var thumbnailSize: CGSize {
+        CGSize(width: thumbnailWidth, height: PageLayout.pageSize.height * thumbnailScale)
+    }
+
+    /// A PDF page on the note's paper colour, at thumbnail size, to be passed
+    /// to `renderThumbnail` as its background.
+    static func renderThumbnailBackground(_ page: CGPDFPage, paperColor: PaperColor) -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 2
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: thumbnailSize, format: format).image { ctx in
+            ctx.cgContext.scaleBy(x: thumbnailScale, y: thumbnailScale)
+            ctx.cgContext.setFillColor(paperColor.uiColor.cgColor)
+            ctx.cgContext.fill(CGRect(origin: .zero, size: PageLayout.pageSize))
+            PDFBackdrop.draw(page, in: ctx.cgContext, target: CGRect(origin: .zero, size: PageLayout.pageSize))
+        }
+    }
+
+    /// Page 0 about 280pt wide: the paper (or `background`, a PDF page from
+    /// `renderThumbnailBackground`), then images, ink, text boxes, tape and
+    /// sticky notes, stacked as the export stacks them.
     static func renderThumbnail(for drawing: PKDrawing, style: PaperStyle,
                                 paperColor: PaperColor = .white,
-                                pdfURL: URL? = nil, pdfPageIndex: Int? = nil,
-                                stickies: [StickyNote] = []) -> UIImage {
-        let width: CGFloat = 280
-        let scale = width / PageLayout.pageSize.width
-        let size = CGSize(width: width, height: PageLayout.pageSize.height * scale)
+                                background: UIImage? = nil,
+                                stickies: [StickyNote] = [],
+                                textBoxes: [PageTextBox] = [],
+                                images: [(PageImage, UIImage)] = [],
+                                tapes: [TapeStrip] = []) -> UIImage {
+        let scale = thumbnailScale
         let format = UIGraphicsImageRendererFormat()
         format.scale = 2
         format.opaque = true
         let page = PageLayout.pageRect(0)
+        let pageBounds = CGRect(origin: .zero, size: PageLayout.pageSize)
         var ink: UIImage?
         UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
             ink = drawing.image(from: page, scale: scale * 2)
         }
-        return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
-            ctx.cgContext.scaleBy(x: scale, y: scale)
-            if let pdfURL, let pdfPageIndex {
-                ctx.cgContext.setFillColor(paperColor.uiColor.cgColor)
-                ctx.cgContext.fill(CGRect(origin: .zero, size: PageLayout.pageSize))
-                PDFBackdrop.drawDirect(pageIndex: pdfPageIndex, from: pdfURL, in: ctx.cgContext)
+        return UIGraphicsImageRenderer(size: thumbnailSize, format: format).image { ctx in
+            let cg = ctx.cgContext
+            cg.scaleBy(x: scale, y: scale)
+            if let background {
+                background.draw(in: pageBounds)
             } else {
-                PaperRenderer.drawPaper(in: ctx.cgContext, style: style, color: paperColor, lineWidth: 1.5)
+                PaperRenderer.drawPaper(in: cg, style: style, color: paperColor, lineWidth: 1.5)
             }
-            ink?.draw(in: CGRect(origin: .zero, size: PageLayout.pageSize))
-            for sticky in stickies {
-                sticky.drawInExportContext(ctx.cgContext)
+            for (item, photo) in images {
+                photo.draw(in: CGRect(x: item.x, y: item.y, width: item.width, height: item.height))
             }
+            ink?.draw(in: pageBounds)
+            for box in textBoxes { box.drawInExportContext(cg) }
+            for tape in tapes { tape.drawInExportContext(cg) }
+            for sticky in stickies { sticky.drawInExportContext(cg) }
         }
     }
 
@@ -1178,6 +1348,9 @@ final class LibraryStore: ObservableObject {
         NoteViewState.forget(ids)
         layerState.withLock { state in
             for id in ids { state.unreadable[id] = nil }
+        }
+        thumbnailQueue.async { [self] in
+            for id in ids { thumbnailInputs[id] = nil }
         }
         let listPaths = Set(ids.flatMap { [stickiesURL(for: $0), textBoxesURL(for: $0), imagesIndexURL(for: $0),
                                           tapesURL(for: $0), audioIndexURL(for: $0)].map(\.path) })
