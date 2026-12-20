@@ -98,7 +98,10 @@ final class NoteEditorModel: ObservableObject {
     @Published var tool: EditorTool = .pen {
         didSet {
             if tool == .pen || tool == .highlighter { lastInkTool = tool }
-            if tool != oldValue && arrangingImages { arrangingImages = false }
+            // Arranging images and the other tools are separate modes.
+            if tool != oldValue && arrangingImages && !isEnteringArrange { arrangingImages = false }
+            // The ruler is for drawing: other tools put it away (the eraser keeps it).
+            if rulerActive && tool != .pen && tool != .highlighter && tool != .eraser { rulerActive = false }
         }
     }
     @Published var selectionMode: SelectionMode {
@@ -137,7 +140,17 @@ final class NoteEditorModel: ObservableObject {
 
     // Visibility & overlays
     @Published var rulerActive = false
-    @Published var arrangingImages = false
+    @Published var arrangingImages = false {
+        didSet {
+            // Arranging happens with the pen or highlighter in hand: entering
+            // it leaves Select, Space, Tape, Laser or the eraser.
+            guard arrangingImages, !oldValue, tool != .pen, tool != .highlighter else { return }
+            isEnteringArrange = true
+            tool = lastInkTool
+            isEnteringArrange = false
+        }
+    }
+    private var isEnteringArrange = false
     @Published var imageCount = 0
     @Published var tapeCount = 0
     @Published var tapeColor: TapeColor = .amber
