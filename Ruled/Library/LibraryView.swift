@@ -154,8 +154,11 @@ struct FolderView: View {
     @EnvironmentObject private var store: LibraryStore
     @EnvironmentObject private var exporter: LibraryExporter
     @EnvironmentObject private var importer: CollaNoteImporter
-    @State private var pickingImport = false
-    @State private var pickingPDF = false
+    /// What the file picker is open for. One `fileImporter` serves both:
+    /// SwiftUI only honours a single importer per view.
+    private enum ImportKind { case collaNote, pdf }
+    @State private var importKind: ImportKind = .pdf
+    @State private var showImporter = false
     @State private var pdfImportError: String?
     /// The session each note is shared with, for the badge on its card. Only
     /// this part of the Live service is watched: watching all of it would
@@ -305,10 +308,10 @@ struct FolderView: View {
                     .accessibilityLabel(folderID == nil ? "Share all notes" : "Share this folder")
 
                     Menu {
-                        Button { pickingPDF = true } label: {
+                        Button { beginImport(.pdf) } label: {
                             Label("Import PDF", systemImage: "doc.badge.plus")
                         }
-                        Button { pickingImport = true } label: {
+                        Button { beginImport(.collaNote) } label: {
                             Label("Import from CollaNote", systemImage: "tray.and.arrow.down")
                         }
                         .disabled(importer.job != nil)
@@ -353,21 +356,22 @@ struct FolderView: View {
         } message: {
             Text(mergeError ?? "")
         }
-        .fileImporter(isPresented: $pickingImport, allowedContentTypes: CollaNoteImporter.pickerTypes,
-                      allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result {
+        .fileImporter(isPresented: $showImporter,
+                      allowedContentTypes: importKind == .pdf ? [.pdf] : CollaNoteImporter.pickerTypes,
+                      allowsMultipleSelection: importKind == .collaNote) { result in
+            guard case .success(let urls) = result else { return }
+            switch importKind {
+            case .collaNote:
                 importer.start(urls, into: folderID, store: store)
-            }
-        }
-        .fileImporter(isPresented: $pickingPDF, allowedContentTypes: [.pdf],
-                      allowsMultipleSelection: false) { result in
-            guard case .success(let urls) = result, let url = urls.first else { return }
-            store.importPDF(from: url, in: folderID) { outcome in
-                switch outcome {
-                case .success(let note):
-                    openNote = OpenNote(id: note.id)
-                case .failure(let error):
-                    pdfImportError = error.localizedDescription
+            case .pdf:
+                guard let url = urls.first else { return }
+                store.importPDF(from: url, in: folderID) { outcome in
+                    switch outcome {
+                    case .success(let note):
+                        openNote = OpenNote(id: note.id)
+                    case .failure(let error):
+                        pdfImportError = error.localizedDescription
+                    }
                 }
             }
         }
@@ -422,13 +426,18 @@ struct FolderView: View {
                     store.setPaperColor(color, for: created.id)
                     noteToOpen = created.id
                 },
-                onImportPDF: { pickingPDF = true }
+                onImportPDF: { beginImport(.pdf) }
             )
         }
     }
 
     private func createNote() {
         showNewNote = true
+    }
+
+    private func beginImport(_ kind: ImportKind) {
+        importKind = kind
+        showImporter = true
     }
 
     // MARK: Merge
