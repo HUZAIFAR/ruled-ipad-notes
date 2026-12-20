@@ -139,7 +139,11 @@ final class NoteEditorModel: ObservableObject {
     @Published var tapeCount = 0
     @Published var tapeColor: TapeColor = .amber
     @Published var annotationsHidden = false
+    @Published var inkHidden = false
     @Published var stickiesHidden = false
+    @Published var textBoxesHidden = false
+    @Published var imagesHidden = false
+    @Published var tapesHidden = false
     @Published var stickyCount: Int
     @Published var stickyDefaultColor: StickyColor = .yellow
 

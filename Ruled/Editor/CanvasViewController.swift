@@ -269,7 +269,11 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             model.$eraserSizeIndex.map { _ in () }.eraseToAnyPublisher(),
             model.$fingerDrawing.map { _ in () }.eraseToAnyPublisher(),
             model.$annotationsHidden.map { _ in () }.eraseToAnyPublisher(),
+            model.$inkHidden.map { _ in () }.eraseToAnyPublisher(),
             model.$stickiesHidden.map { _ in () }.eraseToAnyPublisher(),
+            model.$textBoxesHidden.map { _ in () }.eraseToAnyPublisher(),
+            model.$imagesHidden.map { _ in () }.eraseToAnyPublisher(),
+            model.$tapesHidden.map { _ in () }.eraseToAnyPublisher(),
             model.$rulerActive.map { _ in () }.eraseToAnyPublisher(),
             model.$arrangingImages.map { _ in () }.eraseToAnyPublisher(),
             model.$tapeColor.map { _ in () }.eraseToAnyPublisher(),
@@ -308,17 +312,20 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     }
 
     private func applyAnnotationsVisibility() {
-        let hide = model.annotationsHidden
-        imagesDisplay.areHidden = hide
-        imagesEditOverlay.isEditing = model.arrangingImages && !hide
-        tapeOverlay.areHidden = hide
-        stickyOverlay.areHidden = hide || model.stickiesHidden
-        textOverlay.areHidden = hide
-        guard hide != wasAnnotationsHidden else { return }
-        wasAnnotationsHidden = hide
+        let hideAll = model.annotationsHidden
+        let hideInk = hideAll || model.inkHidden
+
+        imagesDisplay.areHidden = hideAll || model.imagesHidden
+        imagesEditOverlay.isEditing = model.arrangingImages && !hideAll && !model.imagesHidden
+        tapeOverlay.areHidden = hideAll || model.tapesHidden
+        stickyOverlay.areHidden = hideAll || model.stickiesHidden
+        textOverlay.areHidden = hideAll || model.textBoxesHidden
+
+        guard hideInk != wasAnnotationsHidden else { return }
+        wasAnnotationsHidden = hideInk
 
         isApplyingInternalChange = true
-        if hide {
+        if hideInk {
             selection.clear()
             stickyOverlay.dismissKeyboard()
             hiddenDrawing = canvasView.drawing
@@ -340,15 +347,15 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     }
 
     private func setTouchMode(_ tool: EditorTool, finger: Bool) {
-        let inkAllowed = !model.annotationsHidden && (tool == .pen || tool == .highlighter || tool == .eraser)
+        let inkAllowed = !model.annotationsHidden && !model.inkHidden && (tool == .pen || tool == .highlighter || tool == .eraser)
         canvasView.drawingGestureRecognizer.isEnabled = inkAllowed
         canvasView.isRulerActive = model.rulerActive && inkAllowed
         selection.mode = model.selectionMode
-        selection.isEnabled = !model.annotationsHidden && tool == .box
+        selection.isEnabled = !model.annotationsHidden && !model.inkHidden && tool == .box
         selection.allowsFinger = finger
-        space.isEnabled = !model.annotationsHidden && tool == .space
+        space.isEnabled = !model.annotationsHidden && !model.inkHidden && tool == .space
         space.allowsFinger = finger
-        tapeOverlay.setDrawingMode(!model.annotationsHidden && tool == .tape, allowsFinger: finger, color: model.tapeColor)
+        tapeOverlay.setDrawingMode(!model.annotationsHidden && !model.tapesHidden && tool == .tape, allowsFinger: finger, color: model.tapeColor)
         laser.isEnabled = tool == .laser
         laser.allowsFinger = finger
         holdObserver.allowsFinger = finger
@@ -383,6 +390,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
         // Handle natural pen gestures when a single new ink stroke completes.
         if !model.annotationsHidden,
+           !model.inkHidden,
            !selection.isCommitting,
            !selection.isDragging,
            (model.tool == .pen || model.tool == .highlighter),
@@ -542,7 +550,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         }
 
         isApplyingInternalChange = true
-        if model.annotationsHidden {
+        if model.annotationsHidden || model.inkHidden {
             hiddenDrawing = newDrawing
         } else {
             canvasView.drawing = newDrawing

@@ -485,8 +485,29 @@ struct EditorToolbar: View {
                     Label("Ruler", systemImage: "ruler")
                 }
 
-                Toggle(isOn: $model.annotationsHidden) {
-                    Label("Hide Writing", systemImage: "eye.slash")
+                // Per-layer visibility controls
+                Menu {
+                    Toggle(isOn: $model.annotationsHidden) {
+                        Label("Hide All Layers", systemImage: "eye.slash")
+                    }
+                    Divider()
+                    Toggle(isOn: $model.inkHidden) {
+                        Label("Hide Handwriting", systemImage: "pencil.tip")
+                    }
+                    Toggle(isOn: $model.stickiesHidden) {
+                        Label("Hide Sticky Notes", systemImage: "note.text")
+                    }
+                    Toggle(isOn: $model.textBoxesHidden) {
+                        Label("Hide Text Boxes", systemImage: "textbox")
+                    }
+                    Toggle(isOn: $model.imagesHidden) {
+                        Label("Hide Images", systemImage: "photo")
+                    }
+                    Toggle(isOn: $model.tapesHidden) {
+                        Label("Hide Study Tape", systemImage: "rectangle.fill.on.rectangle.angled.fill")
+                    }
+                } label: {
+                    Label("Layers", systemImage: "square.3.layers.3d")
                 }
 
                 Toggle(isOn: $model.fingerDrawing) {
