@@ -26,11 +26,12 @@ Another session's entry only when the user names that note in their message (e.g
 
 Always check timestamps before opening images so responses stay fast:
 
-- **First read in this conversation:** open **only** `~/RuledLive/<folder>/current-page.png` (plus `note.json` in parallel if you need page metadata; verify `currentPageFile` is not `null` if `current-page.png` is missing). Do **not** open `page-001.png`, `page-002.png`, etc., unless the user references earlier pages or the current page clearly continues from one.
-- **Follow-up read in the same conversation:** remember the last `receivedAt`, `currentPage`, and per-page timestamps you saw, and read `~/RuledLive/<folder>/note.json` first:
-  - If `receivedAt` is unchanged since your last read: **do not re-read any PNG** — tell the user nothing new has arrived since that timestamp.
-  - If `receivedAt` changed: compare `pages[].receivedAt` in `note.json` and open **only** the page PNG(s) whose timestamp is newer (normally just `current-page.png`). Never re-read unchanged earlier pages.
-  - When replying about an update to the same page, focus on **what changed (the delta)** since the previous snapshot instead of repeating everything you already said.
+Remember, from your last look in this conversation, the entry's `folder`, `currentPage` and each page's `pages[].receivedAt`.
+
+- **First look, or a different `folder` than last time:** open only `~/RuledLive/<folder>/current-page.png`, with `note.json` in parallel. `currentPageFile` `null` means the page on screen hasn't arrived yet. Don't open `page-001.png`, `page-002.png`, etc. unless the user mentions earlier pages or the current page clearly continues from one.
+- **Follow-up:** read `~/RuledLive/<folder>/note.json` first. Open `current-page.png` again if `currentPage` changed (they turned the page) or that page's `pages[].receivedAt` changed. Open another page's PNG only if its `pages[].receivedAt` changed and it matters to the question. If none of these changed, open no PNG and say nothing new arrived.
+- The top-level `receivedAt` moves on every check-in (about every 45 seconds), so on its own it doesn't mean new ink.
+- On an update to a page you've seen, focus on what changed since your last look.
 
 Always state which note and page number you're reading.
 

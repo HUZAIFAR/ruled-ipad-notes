@@ -130,9 +130,10 @@ In Ruled each note is shared with one AI coding session on this computer
 
 ## Fast delta reading
 
-Before opening images on a follow-up check, compare `receivedAt` and
-`pages[].receivedAt` in `note.json` against the last snapshot you read, and open
-only the page PNG(s) that actually changed (usually just `current-page.png`).
+On a follow-up check, read `note.json` first. Open `current-page.png` again if
+`currentPage` changed (the page was turned) or that page's `pages[].receivedAt`
+changed; open another page only if its `pages[].receivedAt` changed. The top-level
+`receivedAt` moves on every check-in, so on its own it doesn't mean new ink.
 
 ## Is it up to date?
 

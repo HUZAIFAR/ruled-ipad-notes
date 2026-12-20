@@ -43,10 +43,19 @@ Say which note you're reading.
 - `current-page.png`: the page on screen. Start here.
 - `page-001.png`, `page-002.png`, ...: every page, only for work that runs across pages or an earlier page they mention.
 
-Keep track of the last `receivedAt`, `currentPage`, and per-page timestamps you read in this conversation:
+Remember, from your last look in this conversation, the entry's `folder`, `currentPage`
+and each page's `pages[].receivedAt`.
 
-- **First read:** open **only** `current-page.png` (and `note.json` in parallel if needed; check `currentPageFile` is not `null` if `current-page.png` is missing). Do not open other pages unless needed.
-- **Follow-up read:** check `note.json` first. If `receivedAt` hasn't changed, do **not** re-read any PNG — say nothing new arrived. If it changed, open **only** the page PNG(s) with a newer `pages[].receivedAt` (usually just `current-page.png`), and focus your reply on **what changed (the delta)** since the previous read.
+- **First look, or a different `folder` than last time:** open only `current-page.png`,
+  with `note.json` in parallel. `currentPageFile` `null` means the page on screen
+  hasn't arrived yet.
+- **Follow-up:** read `note.json` first. Open `current-page.png` again if `currentPage`
+  changed (they turned the page) or that page's `pages[].receivedAt` changed. Open
+  another page's PNG only if its `pages[].receivedAt` changed and it matters to the
+  question. If none of these changed, open no PNG and say nothing new arrived.
+- The top-level `receivedAt` moves on every check-in (about every 45 seconds), so on its
+  own it doesn't mean new ink.
+- On an update to a page you've seen, focus on what changed since your last look.
 
 ## 3. Check it's current before judging it
 
