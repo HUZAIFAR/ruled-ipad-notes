@@ -59,9 +59,14 @@ final class LibraryStore: ObservableObject {
     let audioURL: URL
     let thumbnailsURL: URL
     private var indexURL: URL { rootURL.appendingPathComponent("library.json") }
-    private let ioQueue = DispatchQueue(label: "ruled.library.io", qos: .utility)
+    /// Serial queue for every write to the library's files. Reads of note
+    /// files go through it too (see `afterPendingWrites`), so a read never
+    /// sees a file older than a save already made.
+    private let ioQueue = DispatchQueue(label: "ruled.library.io", qos: .userInitiated)
+    private static let ioQueueKey = DispatchSpecificKey<Bool>()
 
     init(rootURL: URL? = nil) {
+        ioQueue.setSpecific(key: Self.ioQueueKey, value: true)
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         self.rootURL = rootURL ?? docs.appendingPathComponent("RuledLibrary", isDirectory: true)
         notesURL = self.rootURL.appendingPathComponent("Notes", isDirectory: true)
@@ -114,9 +119,51 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    /// Blocks until queued saves have reached disk. Call off the main thread.
+    /// Blocks until queued saves have reached disk. Safe from the main
+    /// thread: only short writes run on the io queue (imports, merges and
+    /// duplicates do their heavy work elsewhere). Don't call it on the io queue.
     func waitForPendingWrites() {
+        dispatchPrecondition(condition: .notOnQueue(ioQueue))
         ioQueue.sync {}
+    }
+
+    /// Note-level form of `waitForPendingWrites()`. The io queue is serial,
+    /// so this waits for every queued write, which includes the note's.
+    func waitForPendingWrites(for id: UUID) {
+        waitForPendingWrites()
+    }
+
+    /// Runs `read` once every save queued so far has reached disk, so a note
+    /// closed and quickly reopened never loads (and later saves back) files
+    /// older than its last save. Reads directly when already on the io queue.
+    private func afterPendingWrites<T>(_ read: () -> T) -> T {
+        if DispatchQueue.getSpecific(key: Self.ioQueueKey) == true { return read() }
+        return ioQueue.sync(execute: read)
+    }
+
+    /// Everything the editor shows for a note, read in one go after any
+    /// queued saves, plus the layers whose files couldn't be read (they come
+    /// back empty and are not saved over this session; see `unreadableLayers`).
+    struct NoteContents {
+        var drawing: PKDrawing
+        var stickies: [StickyNote]
+        var textBoxes: [PageTextBox]
+        var images: [PageImage]
+        var tapes: [TapeStrip]
+        var unreadable: Set<NoteLayer>
+    }
+
+    /// Reads a note's ink and overlays together, after every queued save.
+    /// Safe from the main thread.
+    func loadNoteContents(for id: UUID) -> NoteContents {
+        afterPendingWrites {
+            NoteContents(drawing: readDrawing(at: drawingURL(for: id), of: id),
+                         stickies: readList(StickyNote.self, .stickies, at: stickiesURL(for: id), of: id),
+                         textBoxes: readList(PageTextBox.self, .textBoxes, at: textBoxesURL(for: id), of: id),
+                         images: readList(PageImage.self, .images, at: imagesIndexURL(for: id), of: id),
+                         tapes: readList(TapeStrip.self, .tapes, at: tapesURL(for: id), of: id),
+                         unreadable: unreadableLayers(for: id))
+        }
     }
 
     // MARK: Background protection
@@ -560,7 +607,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func loadStickies(for id: UUID) -> [StickyNote] {
-        readList(StickyNote.self, .stickies, at: stickiesURL(for: id), of: id)
+        afterPendingWrites { readList(StickyNote.self, .stickies, at: stickiesURL(for: id), of: id) }
     }
 
     func saveStickies(_ stickies: [StickyNote], for id: UUID) {
@@ -568,7 +615,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func loadTextBoxes(for id: UUID) -> [PageTextBox] {
-        readList(PageTextBox.self, .textBoxes, at: textBoxesURL(for: id), of: id)
+        afterPendingWrites { readList(PageTextBox.self, .textBoxes, at: textBoxesURL(for: id), of: id) }
     }
 
     func saveTextBoxes(_ items: [PageTextBox], for id: UUID) {
@@ -576,7 +623,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func loadPageImages(for id: UUID) -> [PageImage] {
-        readList(PageImage.self, .images, at: imagesIndexURL(for: id), of: id)
+        afterPendingWrites { readList(PageImage.self, .images, at: imagesIndexURL(for: id), of: id) }
     }
 
     func savePageImages(_ items: [PageImage], for id: UUID) {
@@ -648,7 +695,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func loadTapes(for id: UUID) -> [TapeStrip] {
-        readList(TapeStrip.self, .tapes, at: tapesURL(for: id), of: id)
+        afterPendingWrites { readList(TapeStrip.self, .tapes, at: tapesURL(for: id), of: id) }
     }
 
     func saveTapes(_ items: [TapeStrip], for id: UUID) {
@@ -660,7 +707,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func loadAudioRecordings(for id: UUID) -> [AudioRecording] {
-        readList(AudioRecording.self, .audio, at: audioIndexURL(for: id), of: id)
+        afterPendingWrites { readList(AudioRecording.self, .audio, at: audioIndexURL(for: id), of: id) }
     }
 
     func saveAudioRecordings(_ items: [AudioRecording], for id: UUID) {
@@ -677,7 +724,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func loadDrawing(for id: UUID) -> PKDrawing {
-        readDrawing(at: drawingURL(for: id), of: id)
+        afterPendingWrites { readDrawing(at: drawingURL(for: id), of: id) }
     }
 
     /// Saves ink (and optionally updated stickies / PDF page map) off the main
