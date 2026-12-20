@@ -15,6 +15,7 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
     private var activeColor: TapeColor = .amber
     private let drawGesture = UILongPressGestureRecognizer()
     private let deleteGesture = UILongPressGestureRecognizer()
+    private let peelGesture = UITapGestureRecognizer()
     private var didMoveDuringDraw = false
     /// True only while THIS overlay has turned the canvas pan off for a finger
     /// tape stroke, so we never re-enable a pan that BoxSelection, InsertSpace or
@@ -57,7 +58,8 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
         canvas.addGestureRecognizer(drawGesture)
 
         // Finger tap anywhere on the canvas peels/reveals a tape strip (never triggered by Pencil ink dots!).
-        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        let tap = peelGesture
+        tap.addTarget(self, action: #selector(handleTap(_:)))
         tap.cancelsTouchesInView = false
         tap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         tap.delegate = self
@@ -115,6 +117,25 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
     // Never intercept empty touches directly — gestures live on canvasView.
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         nil
+    }
+
+    /// A tap that opens a text box for editing (e.g. one under peeled tape)
+    /// must not also re-cover the tape; the text-box tap fails at once when it
+    /// has nothing to do (including over covering tape), so peeling isn't delayed.
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRequireFailureOf other: UIGestureRecognizer) -> Bool {
+        gestureRecognizer === peelGesture && other.name == TextBoxesOverlay.tapGestureName
+    }
+
+    /// True when `canvasPoint` (canvas content coordinates at zoom 1) lies under
+    /// a strip that is currently covering (not peeled): touches there belong to
+    /// the tape, not to what it hides.
+    func isCovered(canvasPoint: CGPoint) -> Bool {
+        guard !isHidden, !strips.isEmpty, canvasPoint.x.isFinite, canvasPoint.y.isFinite else { return false }
+        let page = PageLayout.pageIndex(atY: canvasPoint.y)
+        let rect = PageLayout.pageRect(page)
+        let local = CGPoint(x: canvasPoint.x - rect.minX, y: canvasPoint.y - rect.minY)
+        return strips.contains { !$0.isRevealed && $0.pageIndex == page && $0.contains(pagePoint: local, padding: 0) }
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,

@@ -29,6 +29,11 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
 
     var onChange: (([PageTextBox], _ ended: Bool) -> Void)?
 
+    /// Asks whether a canvas point (content coordinates at zoom 1) is under
+    /// study tape that is still covering. Text there can't be tapped or
+    /// edited until the tape is peeled; the tap goes to the tape instead.
+    var isCoveredByTape: ((CGPoint) -> Bool)?
+
     /// Name of the canvas tap that activates/dismisses boxes, so other canvas
     /// gestures (tape peeling) can wait for it to fail.
     static let tapGestureName = "ruled.textBoxes.tap"
@@ -91,13 +96,21 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         return nil
     }
 
-    /// The topmost visible box (other than the one being edited) at `point`.
+    /// The topmost visible box (other than the one being edited) at `point`,
+    /// unless covering tape sits on top of it there.
     private func inactiveBox(at point: CGPoint) -> UUID? {
         for case let view as TextBoxView in subviews.reversed()
         where view.boxID != activeID && !view.isHidden && view.frame.contains(point) {
-            return view.boxID
+            return isUnderCoveringTape(point) ? nil : view.boxID
         }
         return nil
+    }
+
+    private func isUnderCoveringTape(_ point: CGPoint) -> Bool {
+        guard let isCoveredByTape else { return false }
+        let z = max(host.zoomScale, 0.01)
+        let origin = canvasView.bounds.origin
+        return isCoveredByTape(CGPoint(x: (point.x + origin.x) / z, y: (point.y + origin.y) / z))
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
@@ -170,7 +183,11 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard !isHidden, alpha > 0.01, let id = activeID,
               let view = views[id], !view.isHidden else { return nil }
-        return view.hitTest(convert(point, to: view), with: event)
+        let local = convert(point, to: view)
+        if let chrome = view.chromeHitTest(local, with: event) { return chrome }
+        // Text under covering tape is hidden; the touch goes through to peel it.
+        if isUnderCoveringTape(point) { return nil }
+        return view.hitTest(local, with: event)
     }
 
     /// True while the host is replacing the boxes (undo/redo, page edits):
@@ -559,14 +576,18 @@ private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteracti
     var isEditingText: Bool { textView.isFirstResponder }
     var currentText: String { textView.text ?? "" }
 
-    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        if chromeVisible {
-            for v in [toolbar, dragHandle, resizeHandle] {
-                let local = convert(point, to: v)
-                if let hit = v.hitTest(local, with: event) { return hit }
-            }
+    /// The toolbar or a handle at `point`, if the editing chrome is showing.
+    func chromeHitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard chromeVisible else { return nil }
+        for v in [toolbar, dragHandle, resizeHandle] where !v.isHidden {
+            let local = convert(point, to: v)
+            if let hit = v.hitTest(local, with: event) { return hit }
         }
-        return super.hitTest(point, with: event)
+        return nil
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        chromeHitTest(point, with: event) ?? super.hitTest(point, with: event)
     }
 
     private var lastAppliedSize: CGSize = .zero
