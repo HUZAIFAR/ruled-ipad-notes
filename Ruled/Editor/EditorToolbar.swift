@@ -10,6 +10,9 @@ struct EditorToolbar: View {
     let onShowAudio: () -> Void
 
     @State private var cornerInset = CGSize.zero
+    /// Lives here, not in the button: ViewThatFits rebuilds the button when the
+    /// layout variant changes, which used to close the open Live popover.
+    @State private var showLive = false
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -426,7 +429,7 @@ struct EditorToolbar: View {
 
             moreMenu(pages: pages)
 
-            LiveButton()
+            ToolbarLiveButton(isPresented: $showLive)
 
             Menu {
                 Section("Share whole note") {
@@ -735,5 +738,54 @@ private extension View {
         opacity(visible ? 1 : 0)
             .allowsHitTesting(visible)
             .accessibilityHidden(!visible)
+    }
+}
+
+/// The Live button with its popover state held by the toolbar, so the popover
+/// survives a change of toolbar layout.
+private struct ToolbarLiveButton: View {
+    @Binding var isPresented: Bool
+    @ObservedObject private var live = LiveShareService.shared
+
+    var body: some View {
+        Button { isPresented = true } label: {
+            Image(systemName: "dot.radiowaves.left.and.right")
+                .font(.system(size: 18, weight: .regular))
+                .frame(width: 38, height: 38)
+                .overlay(alignment: .topTrailing) {
+                    if let color = indicatorColor {
+                        Circle()
+                            .fill(color)
+                            .frame(width: 9, height: 9)
+                            .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                            .offset(x: -3, y: 6)
+                    }
+                }
+        }
+        .popover(isPresented: $isPresented, arrowEdge: .top) {
+            LivePanel()
+                .presentationCompactAdaptation(.popover)
+        }
+        .accessibilityLabel("Live to Computer")
+        .accessibilityValue(accessibilityStatus)
+    }
+
+    private var indicatorColor: Color? {
+        switch live.indicator {
+        case .off: return nil
+        case .upToDate: return .green
+        case .sending: return .blue
+        case .problem: return .orange
+        }
+    }
+
+    private var accessibilityStatus: String {
+        guard let session = live.currentSession else { return "Offline" }
+        let name = "\(session.title) (\(session.provider.label))"
+        switch live.indicator {
+        case .off, .upToDate: return "Shared with \(name), up to date"
+        case .sending: return "Shared with \(name), sending"
+        case .problem: return live.lastError ?? "Shared with \(name), needs attention"
+        }
     }
 }
