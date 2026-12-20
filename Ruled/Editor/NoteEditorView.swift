@@ -137,7 +137,7 @@ struct NoteEditorView: View {
                 .animation(.easeInOut(duration: 0.18), value: audio.showsStatusPill)
 
                 if let progress = model.exportProgress {
-                    ExportProgressView(progress: progress)
+                    ExportProgressView(progress: progress) { model.exportCancellation?.cancel() }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(Color.black.opacity(0.12))
                 }
@@ -235,6 +235,7 @@ struct CanvasRepresentable: UIViewControllerRepresentable {
 
 private struct ExportProgressView: View {
     let progress: Double
+    let onCancel: () -> Void
 
     var body: some View {
         VStack(spacing: 12) {
@@ -244,6 +245,8 @@ private struct ExportProgressView: View {
             Text("Preparing export… \(Int(progress * 100))%")
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.secondary)
+            Button("Cancel", role: .cancel, action: onCancel)
+                .font(.subheadline.weight(.medium))
         }
         .padding(24)
         .background(RoundedRectangle(cornerRadius: 16).fill(.regularMaterial))

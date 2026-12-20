@@ -191,6 +191,8 @@ final class NoteEditorModel: ObservableObject {
     /// show empty, and the store keeps their files (plus a backup copy) from
     /// being saved over until the user chooses to start them fresh.
     @Published var unreadableLayers: Set<NoteLayer> = []
+    /// Cancels the export in progress, if any.
+    var exportCancellation: ExportCancellation?
     /// A save of this note that didn't reach disk, for the editor to show.
     @Published var saveFailure: LibraryStore.SaveFailure?
 

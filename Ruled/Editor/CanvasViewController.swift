@@ -1547,6 +1547,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         let pdfURL = model.pdfURL
         let pdfPageMap = model.pdfPageMap
         model.exportProgress = 0
+        let cancellation = ExportCancellation()
+        model.exportCancellation = cancellation
         let model = self.model
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let progress: (Double) -> Void = { value in
@@ -1568,6 +1570,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                                                      imagesFolder: imagesFolder,
                                                      tapes: tapes,
                                                      pageCount: explicitPageCount,
+                                                     cancellation: cancellation,
                                                      progress: progress)]
                 case .png:
                     urls = try NoteExporter.makePNGs(drawing: drawing,
@@ -1582,17 +1585,29 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                                                      imagesFolder: imagesFolder,
                                                      tapes: tapes,
                                                      pageCount: explicitPageCount,
+                                                     cancellation: cancellation,
                                                      progress: progress)
                 }
+            } catch is CancellationError {
+                // The user tapped Cancel: the exporter removed its files.
+                DispatchQueue.main.async {
+                    model.exportProgress = nil
+                    model.exportCancellation = nil
+                }
+                return
             } catch {
                 DispatchQueue.main.async {
                     model.exportProgress = nil
+                    model.exportCancellation = nil
                     self?.showError("Couldn't export the note", error)
                 }
                 return
             }
             DispatchQueue.main.async {
                 model.exportProgress = nil
+                model.exportCancellation = nil
+                // Cancelled just as it finished: nothing to share after all.
+                guard !cancellation.isCancelled else { return }
                 self?.presentShareSheet(urls)
             }
         }
