@@ -79,7 +79,10 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         removeUnusedImageFiles()
     }
 
-    override var undoManager: UndoManager? { noteUndoManager }
+    /// None while the ink is hidden: the canvas then shows a blank stand-in
+    /// drawing, and PencilKit's steps would act on that (this also stops
+    /// shake and keyboard undo, which don't go through `undo()`).
+    override var undoManager: UndoManager? { hiddenDrawing == nil ? noteUndoManager : nil }
 
     var zoomScale: CGFloat { canvasView.zoomScale }
 
@@ -406,6 +409,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         noteUndoManager.enableUndoRegistration()
         isApplyingInternalChange = false
         refreshKnownStrokeCount(force: true)
+        updateUndoState() // no undo or redo while the ink is hidden
     }
 
     private static func clamp(_ value: CGFloat, to range: ClosedRange<CGFloat>) -> CGFloat {
@@ -803,7 +807,9 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             let wasInternal = isApplyingInternalChange
             isApplyingInternalChange = true
             noteUndoManager.disableUndoRegistration()
-            if model.annotationsHidden || model.inkHidden {
+            // Where the ink is now, not where the settings say it will be
+            // (visibility is applied a main-queue hop after they change).
+            if hiddenDrawing != nil {
                 hiddenDrawing = drawing
             } else {
                 canvasView.drawing = drawing
@@ -994,7 +1000,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     func undo() {
         selection.clear()
         afterTextEditingEnds { [weak self] in
-            guard let self, self.noteUndoManager.canUndo else { return }
+            guard let self, self.hiddenDrawing == nil, self.noteUndoManager.canUndo else { return }
             self.gesturesPausedUntil = CACurrentMediaTime() + 0.5
             self.noteUndoManager.undo()
             self.updateUndoState()
@@ -1004,7 +1010,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     func redo() {
         selection.clear()
         afterTextEditingEnds { [weak self] in
-            guard let self, self.noteUndoManager.canRedo else { return }
+            guard let self, self.hiddenDrawing == nil, self.noteUndoManager.canRedo else { return }
             self.gesturesPausedUntil = CACurrentMediaTime() + 0.5
             self.noteUndoManager.redo()
             self.updateUndoState()
@@ -1385,8 +1391,11 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     }
 
     private func updateUndoState() {
-        let canUndo = noteUndoManager.canUndo
-        let canRedo = noteUndoManager.canRedo
+        // While the ink is hidden the canvas holds a blank stand-in drawing,
+        // which undo and redo must not touch.
+        let inkShown = hiddenDrawing == nil
+        let canUndo = inkShown && noteUndoManager.canUndo
+        let canRedo = inkShown && noteUndoManager.canRedo
         if model.canUndo != canUndo { model.canUndo = canUndo }
         if model.canRedo != canRedo { model.canRedo = canRedo }
     }
