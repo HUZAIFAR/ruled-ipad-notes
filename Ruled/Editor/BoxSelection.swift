@@ -220,7 +220,25 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         let curW = max(minW, point.x - rect.minX)
         let curH = max(minH, point.y - rect.minY)
         let curDiag = hypot(curW, curH)
-        return min(max(curDiag / baseDiag, 0.25), 4.0)
+        return min(max(curDiag / baseDiag, 0.25), maxScale(for: rect))
+    }
+
+    /// The largest scale that keeps the ink on the canvas: resizing grows
+    /// right and down from the selection's top-left corner, and ink past the
+    /// canvas edge or the last possible page can't be reached again.
+    private func maxScale(for rect: CGRect) -> CGFloat {
+        // The selection frame is the ink's bounds plus 8 points of padding.
+        let inkRight = rect.maxX - 8
+        let inkBottom = rect.maxY - 8
+        var limit: CGFloat = 4
+        if inkRight > rect.minX {
+            limit = min(limit, (PageLayout.canvasWidth - rect.minX) / (inkRight - rect.minX))
+        }
+        let lastPageBottom = PageLayout.pageRect(PageLayout.maxPages - 1).maxY
+        if inkBottom > rect.minY {
+            limit = min(limit, (lastPageBottom - rect.minY) / (inkBottom - rect.minY))
+        }
+        return max(limit, 1) // ink already past an edge may shrink, not grow
     }
 
     /// Cancels any active move/resize drag synchronously, restoring the original
