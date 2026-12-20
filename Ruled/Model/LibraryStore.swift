@@ -1,7 +1,25 @@
+import CryptoKit
 import Foundation
 import os
 import PencilKit
 import UIKit
+
+/// The parts of a note stored in separate files.
+enum NoteLayer: String, CaseIterable, Hashable {
+    case drawing, stickies, textBoxes, images, tapes, audio
+
+    /// For messages, e.g. "Some of this note's sticky notes couldn't be read".
+    var label: String {
+        switch self {
+        case .drawing: return "handwriting"
+        case .stickies: return "sticky notes"
+        case .textBoxes: return "text boxes"
+        case .images: return "images"
+        case .tapes: return "study tape"
+        case .audio: return "recordings"
+        }
+    }
+}
 
 /// Owns the folder tree, note metadata and the ink files on disk.
 ///
@@ -539,71 +557,27 @@ final class LibraryStore: ObservableObject {
     }
 
     func loadStickies(for id: UUID) -> [StickyNote] {
-        guard let data = try? Data(contentsOf: stickiesURL(for: id)),
-              let notes = try? JSONDecoder().decode(LossyArray<StickyNote>.self, from: data).elements else {
-            return []
-        }
-        return notes
+        readList(StickyNote.self, .stickies, at: stickiesURL(for: id), of: id)
     }
 
     func saveStickies(_ stickies: [StickyNote], for id: UUID) {
-        let url = stickiesURL(for: id)
-        enqueue {
-            if stickies.isEmpty {
-                try? FileManager.default.removeItem(at: url)
-                return
-            }
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            guard let data = try? encoder.encode(stickies) else { return }
-            try? data.write(to: url, options: .atomic)
-        }
+        saveList(stickies, .stickies, to: stickiesURL(for: id), of: id)
     }
 
     func loadTextBoxes(for id: UUID) -> [PageTextBox] {
-        guard let data = try? Data(contentsOf: textBoxesURL(for: id)),
-              let items = try? JSONDecoder().decode(LossyArray<PageTextBox>.self, from: data).elements else {
-            return []
-        }
-        return items
+        readList(PageTextBox.self, .textBoxes, at: textBoxesURL(for: id), of: id)
     }
 
     func saveTextBoxes(_ items: [PageTextBox], for id: UUID) {
-        let url = textBoxesURL(for: id)
-        enqueue {
-            if items.isEmpty {
-                try? FileManager.default.removeItem(at: url)
-                return
-            }
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            guard let data = try? encoder.encode(items) else { return }
-            try? data.write(to: url, options: .atomic)
-        }
+        saveList(items, .textBoxes, to: textBoxesURL(for: id), of: id)
     }
 
     func loadPageImages(for id: UUID) -> [PageImage] {
-        guard let data = try? Data(contentsOf: imagesIndexURL(for: id)),
-              let items = try? JSONDecoder().decode(LossyArray<PageImage>.self, from: data).elements else {
-            return []
-        }
-        return items
+        readList(PageImage.self, .images, at: imagesIndexURL(for: id), of: id)
     }
 
     func savePageImages(_ items: [PageImage], for id: UUID) {
-        let folder = imagesFolderURL(for: id)
-        let indexURL = imagesIndexURL(for: id)
-        enqueue {
-            if items.isEmpty {
-                try? FileManager.default.removeItem(at: indexURL)
-                return
-            }
-            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            guard let data = try? encoder.encode(items) else { return }
-            try? data.write(to: indexURL, options: .atomic)
-        }
+        saveList(items, .images, to: imagesIndexURL(for: id), of: id)
     }
 
     private func safeChildURL(in folder: URL, fileName: String) -> URL? {
@@ -662,32 +636,20 @@ final class LibraryStore: ObservableObject {
     }
 
     func deletePageImageFile(_ fileName: String, for id: UUID) {
-        guard let fileURL = safeChildURL(in: imagesFolderURL(for: id), fileName: fileName) else { return }
+        // While images.json is unreadable, any image file may be one it lists.
+        guard !isUnreadable(.images, of: id),
+              let fileURL = safeChildURL(in: imagesFolderURL(for: id), fileName: fileName) else { return }
         enqueue {
             try? FileManager.default.removeItem(at: fileURL)
         }
     }
 
     func loadTapes(for id: UUID) -> [TapeStrip] {
-        guard let data = try? Data(contentsOf: tapesURL(for: id)),
-              let items = try? JSONDecoder().decode(LossyArray<TapeStrip>.self, from: data).elements else {
-            return []
-        }
-        return items
+        readList(TapeStrip.self, .tapes, at: tapesURL(for: id), of: id)
     }
 
     func saveTapes(_ items: [TapeStrip], for id: UUID) {
-        let url = tapesURL(for: id)
-        enqueue {
-            if items.isEmpty {
-                try? FileManager.default.removeItem(at: url)
-                return
-            }
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            guard let data = try? encoder.encode(items) else { return }
-            try? data.write(to: url, options: .atomic)
-        }
+        saveList(items, .tapes, to: tapesURL(for: id), of: id)
     }
 
     func hasAudio(for id: UUID) -> Bool {
@@ -695,40 +657,24 @@ final class LibraryStore: ObservableObject {
     }
 
     func loadAudioRecordings(for id: UUID) -> [AudioRecording] {
-        guard let data = try? Data(contentsOf: audioIndexURL(for: id)),
-              let items = try? JSONDecoder().decode(LossyArray<AudioRecording>.self, from: data).elements else {
-            return []
-        }
-        return items
+        readList(AudioRecording.self, .audio, at: audioIndexURL(for: id), of: id)
     }
 
     func saveAudioRecordings(_ items: [AudioRecording], for id: UUID) {
-        let folder = audioFolderURL(for: id)
-        let indexURL = audioIndexURL(for: id)
-        enqueue {
-            if items.isEmpty {
-                try? FileManager.default.removeItem(at: indexURL)
-                return
-            }
-            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            guard let data = try? encoder.encode(items) else { return }
-            try? data.write(to: indexURL, options: .atomic)
-        }
+        saveList(items, .audio, to: audioIndexURL(for: id), of: id)
     }
 
     func deleteAudioFile(_ fileName: String, for id: UUID) {
-        guard let fileURL = safeChildURL(in: audioFolderURL(for: id), fileName: fileName) else { return }
+        // While audio.json is unreadable, any recording may be one it lists.
+        guard !isUnreadable(.audio, of: id),
+              let fileURL = safeChildURL(in: audioFolderURL(for: id), fileName: fileName) else { return }
         enqueue {
             try? FileManager.default.removeItem(at: fileURL)
         }
     }
 
     func loadDrawing(for id: UUID) -> PKDrawing {
-        guard let data = try? Data(contentsOf: drawingURL(for: id)),
-              let drawing = try? PKDrawing(data: data) else { return PKDrawing() }
-        return drawing
+        readDrawing(at: drawingURL(for: id), of: id)
     }
 
     /// Saves ink (and optionally updated stickies / PDF page map) off the main
@@ -745,6 +691,9 @@ final class LibraryStore: ObservableObject {
         let pdfFileURL: URL? = hasPDF ? pdfURL(for: id) : nil
         let firstPDFPage: Int? = (hasPDF && activeMap != nil && !(activeMap?.isEmpty ?? true)) ? activeMap?[0] : nil
         let firstPageStickies = stickies?.filter { $0.pageIndex == 0 } ?? []
+        // A layer whose file couldn't be read this session is never written over.
+        let inkWritable = !isUnreadable(.drawing, of: id)
+        let stickiesToWrite = isUnreadable(.stickies, of: id) ? nil : stickies
 
         index.notes[i].modified = Date()
         index.notes[i].pageCount = min(PageLayout.maxPages, max(1, pageCount))
@@ -753,23 +702,18 @@ final class LibraryStore: ObservableObject {
         let drawingURL = drawingURL(for: id)
         let thumbURL = thumbnailURL(for: id)
         let stickyURL = stickiesURL(for: id)
-        enqueue {
-            try? drawing.dataRepresentation().write(to: drawingURL, options: .atomic)
-            if let stickies {
-                if stickies.isEmpty {
-                    try? FileManager.default.removeItem(at: stickyURL)
-                } else {
-                    let encoder = JSONEncoder()
-                    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-                    if let data = try? encoder.encode(stickies) {
-                        try? data.write(to: stickyURL, options: .atomic)
-                    }
-                }
+        enqueue { [self] in
+            if inkWritable, !isUnreadable(.drawing, of: id) {
+                try? drawing.dataRepresentation().write(to: drawingURL, options: .atomic)
+            }
+            if let stickiesToWrite, !isUnreadable(.stickies, of: id) {
+                writeList(stickiesToWrite, to: stickyURL)
             }
         }
         // The ink lands before library.json records the page count and PDF
         // page map that go with it.
         persist()
+        guard inkWritable else { return }
         enqueue { [weak self] in
             if let png = Self.renderThumbnail(for: drawing, style: style, paperColor: paperColor,
                                               pdfURL: pdfFileURL, pdfPageIndex: firstPDFPage,
@@ -854,6 +798,179 @@ final class LibraryStore: ObservableObject {
         }
     }
 
+    // MARK: Layer files
+
+    private struct LayerState {
+        /// Layers whose files exist but couldn't be read this session, with
+        /// whether a copy of the file was kept.
+        var unreadable: [UUID: [NoteLayer: Bool]] = [:]
+        /// Files already copied aside this session.
+        var copiedAside: Set<String> = []
+    }
+    private let layerState = OSAllocatedUnfairLock(initialState: LayerState())
+
+    /// Layers of a note whose files exist but couldn't be read this session
+    /// (they loaded as empty). Saves to them are refused until the app is
+    /// relaunched, so the file is never replaced; a copy of it was kept
+    /// beside it as `<file>.unreadable-<fingerprint>`. The editor should
+    /// tell the user. Safe from any thread.
+    func unreadableLayers(for id: UUID) -> Set<NoteLayer> {
+        layerState.withLock { Set(($0.unreadable[id] ?? [:]).keys) }
+    }
+
+    /// Lets an unreadable layer be saved again, for when the user chooses to
+    /// start that part of the note over. Only allowed when a copy of the
+    /// unreadable file was kept; returns whether saving is now allowed.
+    @discardableResult
+    func allowSavingOverUnreadableLayer(_ layer: NoteLayer, for id: UUID) -> Bool {
+        layerState.withLock { state in
+            guard let copied = state.unreadable[id]?[layer] else { return true }
+            guard copied else { return false }
+            state.unreadable[id]?[layer] = nil
+            return true
+        }
+    }
+
+    private func isUnreadable(_ layer: NoteLayer, of id: UUID) -> Bool {
+        layerState.withLock { $0.unreadable[id]?[layer] != nil }
+    }
+
+    /// Whether `layer` of note `id` may be written: the layer's file wasn't
+    /// unreadable this session.
+    private func mayWrite(_ layer: NoteLayer, of id: UUID) -> Bool {
+        guard !isUnreadable(layer, of: id) else {
+            NSLog("Ruled: not saving a note's \(layer.label): its file couldn't be read this session")
+            return false
+        }
+        return true
+    }
+
+    /// Reads one of a note's list files. A missing file is an empty list. A
+    /// file that exists but can't be read is copied aside and its layer
+    /// marked unreadable, so it is never saved over this session. When only
+    /// some entries can't be read, the rest load and a copy is kept, since
+    /// the next save leaves those entries out.
+    private func readList<T: Decodable>(_ type: T.Type, _ layer: NoteLayer, at url: URL, of id: UUID) -> [T] {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            if !Self.isMissingFile(error) { layerUnreadable(layer, of: id, at: url, data: nil, error: error) }
+            return []
+        }
+        do {
+            let list = try JSONDecoder().decode(LossyArray<T>.self, from: data)
+            if list.dropped > 0 {
+                let copy = copyAside(url, data: data)
+                NSLog("Ruled: \(list.dropped) of a note's \(layer.label) couldn't be read; kept a copy (\(copy ?? "none"))")
+            }
+            return list.elements
+        } catch {
+            layerUnreadable(layer, of: id, at: url, data: data, error: error)
+            return []
+        }
+    }
+
+    /// Reads a note's ink; see `readList` for what happens when it can't be read.
+    private func readDrawing(at url: URL, of id: UUID) -> PKDrawing {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            if !Self.isMissingFile(error) { layerUnreadable(.drawing, of: id, at: url, data: nil, error: error) }
+            return PKDrawing()
+        }
+        do {
+            return try PKDrawing(data: data)
+        } catch {
+            layerUnreadable(.drawing, of: id, at: url, data: data, error: error)
+            return PKDrawing()
+        }
+    }
+
+    private func layerUnreadable(_ layer: NoteLayer, of id: UUID, at url: URL, data: Data?, error: Error) {
+        let copy = copyAside(url, data: data)
+        layerState.withLock { state in
+            let kept = state.unreadable[id]?[layer] ?? false
+            state.unreadable[id, default: [:]][layer] = kept || copy != nil
+        }
+        NSLog("Ruled: a note's \(layer.label) couldn't be read (\(error)); kept a copy (\(copy ?? "none")); not saving it until relaunch")
+    }
+
+    /// Keeps a copy of a file that couldn't be fully read beside it, named
+    /// `<file>.unreadable-<fingerprint of its bytes>` (or a timestamp when
+    /// the bytes couldn't be read), at most once per file per session and
+    /// once per distinct content. Returns the copy's name, if one exists.
+    @discardableResult
+    private func copyAside(_ url: URL, data: Data?) -> String? {
+        let suffix = data.map(Self.fingerprint) ?? "\(Int(Date().timeIntervalSince1970))"
+        let copy = url.deletingLastPathComponent()
+            .appendingPathComponent(url.lastPathComponent + ".unreadable-" + suffix)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: copy.path) { return copy.lastPathComponent }
+        guard layerState.withLock({ $0.copiedAside.insert(url.path).inserted }) else { return nil }
+        do {
+            if let data {
+                try data.write(to: copy, options: .atomic)
+            } else {
+                try fm.copyItem(at: url, to: copy)
+            }
+            return copy.lastPathComponent
+        } catch {
+            NSLog("Ruled: couldn't keep a copy of an unreadable file (\(error))")
+            return nil
+        }
+    }
+
+    private static func fingerprint(_ data: Data) -> String {
+        SHA256.hash(data: data).prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// True for "there is no such file", as opposed to a file that exists
+    /// but couldn't be read.
+    private static func isMissingFile(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain, ns.code == NSFileReadNoSuchFileError || ns.code == NSFileNoSuchFileError {
+            return true
+        }
+        if ns.domain == NSPOSIXErrorDomain, ns.code == Int(ENOENT) { return true }
+        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? Error { return isMissingFile(underlying) }
+        return false
+    }
+
+    /// Queues a write of one of a note's list files (an empty list removes
+    /// the file), unless the layer was unreadable.
+    private func saveList<T: Encodable>(_ items: [T], _ layer: NoteLayer, to url: URL, of id: UUID) {
+        guard mayWrite(layer, of: id) else { return }
+        enqueue { [self] in
+            guard !isUnreadable(layer, of: id) else { return }
+            writeList(items, to: url)
+        }
+    }
+
+    /// Writes a list file now, or removes it when the list is empty.
+    /// Returns whether it succeeded. Call on the io queue or a worker.
+    @discardableResult
+    private func writeList<T: Encodable>(_ items: [T], to url: URL) -> Bool {
+        let fm = FileManager.default
+        do {
+            if items.isEmpty {
+                do {
+                    try fm.removeItem(at: url)
+                } catch where Self.isMissingFile(error) {}
+                return true
+            }
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(items).write(to: url, options: .atomic)
+            return true
+        } catch {
+            NSLog("Ruled: couldn't save \(url.lastPathComponent) (\(error))")
+            return false
+        }
+    }
+
     // MARK: Helpers
 
     /// A folder id, or the top level if that folder has been deleted: nothing
@@ -870,6 +987,9 @@ final class LibraryStore: ObservableObject {
 
     private func removeFiles(for ids: [UUID]) {
         NoteViewState.forget(ids)
+        layerState.withLock { state in
+            for id in ids { state.unreadable[id] = nil }
+        }
         for id in ids {
             ThumbnailCache.shared.invalidate(id)
             thumbnailVersions.removeValue(forKey: id)
