@@ -672,6 +672,14 @@ private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteracti
     var isEditingText: Bool { textView.isFirstResponder }
     var currentText: String { textView.text ?? "" }
 
+    /// Typing undo stays inside this box (shortcut bar, three-finger swipe,
+    /// ⌘Z while editing). Without this the text view registers keystrokes on
+    /// the note's undo manager, where they would outlive the editing session
+    /// and later rewrite a text view the model no longer matches; the overlay
+    /// reports the whole session as one undoable step instead.
+    private let typingUndoManager = UndoManager()
+    override var undoManager: UndoManager? { typingUndoManager }
+
     /// The caret's line in `container` coordinates (the whole box if unknown).
     func caretRect(in container: UIView) -> CGRect {
         guard let end = textView.selectedTextRange?.end else { return convert(bounds, to: container) }
@@ -798,6 +806,7 @@ private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteracti
     }
 
     func textViewDidEndEditing(_ textView: UITextView) {
+        typingUndoManager.removeAllActions()
         applyStyleIfNeeded()
         onEndEditing?(box.id)
     }

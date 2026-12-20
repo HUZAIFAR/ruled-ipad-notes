@@ -671,6 +671,12 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
 
     var isEditingText: Bool { bodyView.isFirstResponder || titleField.isFirstResponder }
 
+    /// Typing undo stays inside this note while it's edited (see TextBoxView):
+    /// keystrokes don't land on the note's undo manager, where they'd outlive
+    /// the editing session; the overlay reports the session as one step.
+    private let typingUndoManager = UndoManager()
+    override var undoManager: UndoManager? { typingUndoManager }
+
     func scribbleInteraction(_ interaction: UIScribbleInteraction, shouldBeginAt location: CGPoint) -> Bool {
         isEditingText
     }
@@ -731,10 +737,12 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
     }
 
     func textViewDidEndEditing(_ textView: UITextView) {
+        if !titleField.isFirstResponder { typingUndoManager.removeAllActions() }
         onEndEditing?(note.id)
     }
 
     func textFieldDidEndEditing(_ textField: UITextField) {
+        if !bodyView.isFirstResponder { typingUndoManager.removeAllActions() }
         onEndEditing?(note.id)
     }
 
