@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct OpenNote: Identifiable, Equatable {
     let id: UUID
@@ -154,6 +155,8 @@ struct FolderView: View {
     @EnvironmentObject private var exporter: LibraryExporter
     @EnvironmentObject private var importer: CollaNoteImporter
     @State private var pickingImport = false
+    @State private var pickingPDF = false
+    @State private var pdfImportError: String?
     /// The session each note is shared with, for the badge on its card. Only
     /// this part of the Live service is watched: watching all of it would
     /// redraw the library on every sync while you write in a note.
@@ -299,11 +302,18 @@ struct FolderView: View {
                     .disabled(!hasNotes(in: folderID))
                     .accessibilityLabel(folderID == nil ? "Share all notes" : "Share this folder")
 
-                    Button { pickingImport = true } label: {
+                    Menu {
+                        Button { pickingPDF = true } label: {
+                            Label("Import PDF", systemImage: "doc.badge.plus")
+                        }
+                        Button { pickingImport = true } label: {
+                            Label("Import from CollaNote", systemImage: "tray.and.arrow.down")
+                        }
+                        .disabled(importer.job != nil)
+                    } label: {
                         Image(systemName: "square.and.arrow.down")
                     }
-                    .disabled(importer.job != nil)
-                    .accessibilityLabel("Import from CollaNote")
+                    .accessibilityLabel("Import")
 
                     Button {
                         mergeSelection = []
@@ -347,6 +357,24 @@ struct FolderView: View {
                 importer.start(urls, into: folderID, store: store)
             }
         }
+        .fileImporter(isPresented: $pickingPDF, allowedContentTypes: [.pdf],
+                      allowsMultipleSelection: false) { result in
+            guard case .success(let urls) = result, let url = urls.first else { return }
+            store.importPDF(from: url, in: folderID) { outcome in
+                switch outcome {
+                case .success(let note):
+                    openNote = OpenNote(id: note.id)
+                case .failure(let error):
+                    pdfImportError = error.localizedDescription
+                }
+            }
+        }
+        .alert("Couldn’t Import PDF", isPresented: Binding(get: { pdfImportError != nil },
+                                                           set: { if !$0 { pdfImportError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(pdfImportError ?? "")
+        }
         .alert("New Folder", isPresented: $newFolderPrompt) {
             TextField("Folder name", text: $newFolderName)
             Button("Cancel", role: .cancel) {}
@@ -386,9 +414,14 @@ struct FolderView: View {
                 openNote = OpenNote(id: id)
             }
         }) {
-            NewNoteSheet { style, title in
-                noteToOpen = store.createNote(title: title, in: folderID, style: style).id
-            }
+            NewNoteSheet(
+                onCreate: { style, color, title in
+                    let created = store.createNote(title: title, in: folderID, style: style)
+                    store.setPaperColor(color, for: created.id)
+                    noteToOpen = created.id
+                },
+                onImportPDF: { pickingPDF = true }
+            )
         }
     }
 

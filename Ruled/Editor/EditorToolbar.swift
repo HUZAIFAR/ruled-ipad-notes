@@ -7,15 +7,9 @@ struct EditorToolbar: View {
     let onDeletePage: () -> Void
     let onShowPages: () -> Void
 
-    /// The part of the toolbar's top-leading corner that the system covers:
-    /// the window controls of a windowed app on iPadOS 26. Zero in full screen.
     @State private var cornerInset = CGSize.zero
 
     var body: some View {
-        // The first variant that fits the width is used, so the order is the
-        // order of preference: one row in landscape, two rows on a portrait
-        // iPad mini, then the shapes for narrow windows. A variant with a
-        // shorter title follows each, so a long title never costs a row.
         ViewThatFits(in: .horizontal) {
             singleRow(titleWidth: 140)
             singleRow(titleWidth: 96)
@@ -34,8 +28,6 @@ struct EditorToolbar: View {
 
     // MARK: Variants
 
-    /// Landscape. Spaced more tightly than the other variants: at 1133 points
-    /// the row has to hold everything.
     private func singleRow(titleWidth: CGFloat) -> some View {
         HStack(spacing: 0) {
             leading(titleWidth: titleWidth)
@@ -49,7 +41,6 @@ struct EditorToolbar: View {
         .frame(height: 54)
     }
 
-    /// Portrait.
     private func twoRows(titleWidth: CGFloat) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
@@ -67,9 +58,6 @@ struct EditorToolbar: View {
         }
     }
 
-    /// A window too narrow for the portrait rows: the page buttons move into
-    /// the ••• menu (the chip stays), the title takes what is left and the
-    /// tools scroll.
     private var narrowRows: some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
@@ -84,9 +72,6 @@ struct EditorToolbar: View {
         }
     }
 
-    /// The last resort, so it has to fit by itself: with the window controls
-    /// in the corner even a 320 point window can't hold the title and every
-    /// button in one row, so the buttons get a row of their own.
     private var narrowestRows: some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
@@ -108,7 +93,6 @@ struct EditorToolbar: View {
         }
     }
 
-    /// The tools, centred when they fit and scrolling sideways when they don't.
     private var scrollingTools: some View {
         ViewThatFits(in: .horizontal) {
             tools()
@@ -116,7 +100,6 @@ struct EditorToolbar: View {
                 tools().padding(.horizontal, 8)
             }
         }
-        // No ideal width of its own, so the variant is chosen by its top row alone.
         .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity)
         .frame(height: 44)
         .padding(.bottom, 4)
@@ -124,13 +107,10 @@ struct EditorToolbar: View {
 
     // MARK: Window controls
 
-    /// Leading padding for a row whose top edge is `rowTop` points down the
-    /// toolbar, so nothing sits under the window controls.
     private func cornerPadding(rowTop: CGFloat) -> CGFloat {
         cornerInset.height > rowTop ? cornerInset.width : 0
     }
 
-    /// Asks the system how much of the corner it covers; nothing here guesses a size.
     @ViewBuilder private var cornerInsetReader: some View {
         if #available(iOS 26.0, *) {
             GeometryReader { geo in
@@ -144,15 +124,10 @@ struct EditorToolbar: View {
 
     // MARK: Groups
 
-    /// Which page controls a variant shows in its row of buttons: all of them,
-    /// only the chip, or none. First, Last and Add page go in the ••• menu
-    /// whenever they aren't buttons.
     private enum PageControls {
         case buttons, chip, none
     }
 
-    /// Back and the title. A nil `titleWidth` lets the title take all the room
-    /// that is left, however little.
     private func leading(titleWidth: CGFloat?) -> some View {
         HStack(spacing: 6) {
             Button(action: onClose) {
@@ -163,12 +138,19 @@ struct EditorToolbar: View {
             .accessibilityLabel("Back to library")
 
             Button(action: onRename) {
-                Text(model.title)
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .frame(idealWidth: titleWidth == nil ? 60 : nil, maxWidth: titleWidth ?? .infinity,
-                           alignment: .leading)
+                HStack(spacing: 5) {
+                    if model.hasPDF {
+                        Image(systemName: "doc.richtext")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(model.title)
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
+                .frame(idealWidth: titleWidth == nil ? 60 : nil, maxWidth: titleWidth ?? .infinity,
+                       alignment: .leading)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Rename note")
@@ -180,27 +162,29 @@ struct EditorToolbar: View {
             toolButton(.pen, icon: "pencil.tip", label: "Pen")
             toolButton(.highlighter, icon: "highlighter", label: "Highlighter")
             toolButton(.eraser, icon: "eraser", label: "Eraser")
-            toolButton(.box, icon: "rectangle.dashed", label: "Box select")
+            toolButton(.box, icon: model.selectionMode.symbol, label: "Select (\(model.selectionMode.label))")
+            toolIcon("checkmark.rectangle", label: "Select all", selected: false) { model.canvas?.selectAll() }
+            toolButton(.space, icon: "arrow.up.and.down.text.horizontal", label: "Insert space")
+            toolIcon("note.text.badge.plus", label: "Add sticky note", selected: false) {
+                model.canvas?.addStickyNote()
+            }
+            toolButton(.laser, icon: "cursorarrow.rays", label: "Laser pointer")
 
             divider(tight: tight)
 
-            // Each tool shows its own options. All share the pen's footprint
-            // (the highlighter's is identical), so the toolbar keeps its width
-            // (and its row layout) when the tool changes. The box hint is laid
-            // over it so its text can never widen it.
             ZStack(alignment: .leading) {
                 inkOptions(.pen, tight: tight).shown(model.tool == .pen)
                 inkOptions(.highlighter, tight: tight).shown(model.tool == .highlighter)
                 eraserOptions(tight: tight).shown(model.tool == .eraser)
             }
             .overlay(alignment: .leading) {
-                boxOptions.shown(model.tool == .box)
+                selectionOptions(tight: tight).shown(model.tool == .box)
+                hint("Touch where you need space, then drag down").shown(model.tool == .space)
+                hint("Point over the page — laser trail fades out").shown(model.tool == .laser)
             }
         }
     }
 
-    /// Colours and widths for the pen or the highlighter. Both have five
-    /// colours and four widths in the same frames, so they take the same room.
     private func inkOptions(_ tool: EditorTool, tight: Bool) -> some View {
         let pen = tool == .pen
         let palette = pen ? PenColor.palette : Highlighter.palette
@@ -285,8 +269,32 @@ struct EditorToolbar: View {
         }
     }
 
-    private var boxOptions: some View {
-        Text("Draw a box around writing, then drag it to move")
+    private func selectionOptions(tight: Bool) -> some View {
+        HStack(spacing: tight ? 6 : 10) {
+            HStack(spacing: 2) {
+                ForEach(SelectionMode.allCases) { mode in
+                    let selected = model.selectionMode == mode
+                    Button { model.select(selectionMode: mode) } label: {
+                        Label(mode.label, systemImage: mode.symbol)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(selected ? Color.white : Color.primary)
+                            .padding(.horizontal, 12)
+                            .frame(height: 30)
+                            .background(Capsule().fill(selected ? Color.accentColor : Color.clear))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(3)
+            .background(Capsule().fill(Color.black.opacity(0.06)))
+
+            hint(model.selectionMode == .lasso ? "Circle ink to select & edit" : "Drag a box to select & edit")
+        }
+    }
+
+    private func hint(_ text: String) -> some View {
+        Text(text)
             .font(.footnote)
             .foregroundStyle(.secondary)
             .lineLimit(1)
@@ -301,9 +309,38 @@ struct EditorToolbar: View {
     private func actions(history showsHistory: Bool = true, pages: PageControls, tight: Bool = false) -> some View {
         HStack(spacing: tight ? 0 : 4) {
             if showsHistory { history }
+
+            // Eye toggle: hide or show writing & sticky notes (ideal for studying PDFs!).
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    model.annotationsHidden.toggle()
+                }
+            } label: {
+                Image(systemName: model.annotationsHidden ? "eye.slash.fill" : "eye")
+                    .font(.system(size: 17, weight: model.annotationsHidden ? .semibold : .regular))
+                    .foregroundStyle(model.annotationsHidden ? Color.white : Color.accentColor)
+                    .frame(width: 34, height: 32)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8)
+                            .fill(model.annotationsHidden ? Color.orange : Color.clear)
+                    )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(model.annotationsHidden ? "Show writing" : "Hide writing")
+
+            // Bookmark current page
+            Button { model.toggleCurrentPageBookmark() } label: {
+                Image(systemName: model.isCurrentPageBookmarked ? "bookmark.fill" : "bookmark")
+                    .font(.system(size: 17, weight: .regular))
+                    .foregroundStyle(model.isCurrentPageBookmarked ? Color.orange : Color.accentColor)
+                    .frame(width: 32, height: 36)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(model.isCurrentPageBookmarked ? "Remove bookmark" : "Bookmark page")
+
             if pages == .buttons {
                 iconButton("arrow.up.to.line", label: "First page", disabled: false) { model.canvas?.goToFirstPage() }
-                    .padding(.leading, tight ? 6 : 8)
+                    .padding(.leading, tight ? 2 : 4)
                 pageChip
                 iconButton("arrow.down.to.line", label: "Last page", disabled: false) { model.canvas?.goToLastPage() }
                 iconButton("doc.badge.plus", label: "Add page",
@@ -326,18 +363,76 @@ struct EditorToolbar: View {
                     .disabled(model.pageCount >= PageLayout.maxPages)
                     Divider()
                 }
-                Picker(selection: $model.paperStyle) {
-                    ForEach(PaperStyle.allCases) { style in
-                        Label(style.label, systemImage: style.symbol).tag(style)
+
+                // Templates
+                Menu {
+                    Picker("Style", selection: $model.paperStyle) {
+                        ForEach(PaperStyle.allCases) { style in
+                            Label(style.label, systemImage: style.symbol).tag(style)
+                        }
+                    }
+                    Divider()
+                    Picker("Paper Color", selection: $model.paperColor) {
+                        ForEach(PaperColor.allCases) { tint in
+                            Text(tint.label).tag(tint)
+                        }
                     }
                 } label: {
-                    Label("Page Style", systemImage: "doc.text")
+                    Label("Page Template", systemImage: "doc.text")
                 }
-                .pickerStyle(.menu)
+
+                // Natural Pen Gestures
+                Menu {
+                    Toggle(isOn: $model.scribbleToErase) {
+                        Label("Scribble to Erase", systemImage: "scribble.variable")
+                    }
+                    Toggle(isOn: $model.circleToLasso) {
+                        Label("Circle to Lasso", systemImage: "lasso")
+                    }
+                    Toggle(isOn: $model.shapeSnapping) {
+                        Label("Hold to Snap Shapes", systemImage: "square.on.circle")
+                    }
+                } label: {
+                    Label("Pen Gestures", systemImage: "hand.point.up.left")
+                }
+
+                // Sticky Notes
+                Menu {
+                    Menu("Add Sticky Note") {
+                        ForEach(StickyColor.allCases) { color in
+                            Button {
+                                model.stickyDefaultColor = color
+                                model.canvas?.addStickyNote(color: color)
+                            } label: {
+                                Text(color.label)
+                            }
+                        }
+                    }
+                    Button { model.canvas?.collapseAllStickies() } label: {
+                        Label("Collapse All Notes", systemImage: "arrow.down.right.and.arrow.up.left")
+                    }
+                    .disabled(model.stickyCount == 0)
+                    Button { model.canvas?.expandAllStickies() } label: {
+                        Label("Expand All Notes", systemImage: "arrow.up.left.and.arrow.down.right")
+                    }
+                    .disabled(model.stickyCount == 0)
+                    Divider()
+                    Toggle(isOn: $model.stickiesHidden) {
+                        Label("Hide Sticky Notes", systemImage: "note.text")
+                    }
+                } label: {
+                    Label("Sticky Notes", systemImage: "note.text")
+                }
+
+                Toggle(isOn: $model.annotationsHidden) {
+                    Label("Hide Writing", systemImage: "eye.slash")
+                }
 
                 Toggle(isOn: $model.fingerDrawing) {
                     Label("Draw with Finger", systemImage: "hand.draw")
                 }
+
+                Divider()
                 Button { onRename() } label: { Label("Rename", systemImage: "pencil") }
                 Button { model.canvas?.insertPage(after: model.currentPage - 1) } label: {
                     Label("Insert Page After Page \(model.currentPage)", systemImage: "plus.rectangle.on.rectangle")
@@ -349,7 +444,7 @@ struct EditorToolbar: View {
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .font(.system(size: 19, weight: .regular))
-                    .frame(width: 38, height: 38)
+                    .frame(width: 36, height: 38)
             }
             .accessibilityLabel("More")
 
@@ -357,13 +452,20 @@ struct EditorToolbar: View {
 
             Menu {
                 Section("Share whole note") {
-                    Button { model.canvas?.share(.pdf) } label: { Label("PDF", systemImage: "doc.richtext") }
-                    Button { model.canvas?.share(.png) } label: { Label("PNG Images", systemImage: "photo.on.rectangle") }
+                    Button { model.canvas?.share(.pdf) } label: {
+                        Label("PDF (with writing)", systemImage: "doc.richtext")
+                    }
+                    Button { model.canvas?.share(.pdfClean) } label: {
+                        Label("Clean PDF (without writing)", systemImage: "doc")
+                    }
+                    Button { model.canvas?.share(.png) } label: {
+                        Label("PNG Images", systemImage: "photo.on.rectangle")
+                    }
                 }
             } label: {
                 Image(systemName: "square.and.arrow.up")
                     .font(.system(size: 19, weight: .regular))
-                    .frame(width: 38, height: 38)
+                    .frame(width: 36, height: 38)
             }
             .background(GeometryReader { geo in
                 Color.clear
@@ -376,19 +478,14 @@ struct EditorToolbar: View {
 
     // MARK: Pieces
 
-    /// "3 / 6": where you are in the note. Opens the Pages overview.
     private var pageChip: some View {
         Button(action: onShowPages) {
-            // Sized for the widest text this note can show, so the toolbar
-            // doesn't shift (or change rows) as the page number changes.
             Text("\(model.pageCount) / \(model.pageCount)")
                 .hidden()
                 .overlay { Text("\(model.currentPage) / \(model.pageCount)") }
                 .font(.system(size: 13, weight: .semibold).monospacedDigit())
                 .foregroundStyle(.primary)
                 .lineLimit(1)
-                // Never squeezed: the row offers its buttons a share of the
-                // width before the title, and text gives way where icons can't.
                 .fixedSize()
                 .padding(.horizontal, 7)
                 .frame(height: 28)
@@ -401,7 +498,6 @@ struct EditorToolbar: View {
         .accessibilityValue("Page \(model.currentPage) of \(model.pageCount)")
     }
 
-    /// The gap between tools and between their options.
     private func toolSpacing(_ tight: Bool) -> CGFloat {
         tight ? 2 : 6
     }
@@ -410,7 +506,7 @@ struct EditorToolbar: View {
         Rectangle()
             .fill(Color.black.opacity(0.12))
             .frame(width: 1, height: 24)
-            .padding(.horizontal, tight ? 4 : 6)
+            .padding(.horizontal, tight ? 3 : 5)
     }
 
     private func selection(_ selected: Bool) -> some View {
@@ -419,12 +515,15 @@ struct EditorToolbar: View {
     }
 
     private func toolButton(_ tool: EditorTool, icon: String, label: String) -> some View {
-        let selected = model.tool == tool
-        return Button { model.tool = tool } label: {
+        toolIcon(icon, label: label, selected: model.tool == tool) { model.tool = tool }
+    }
+
+    private func toolIcon(_ icon: String, label: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 19, weight: selected ? .semibold : .regular))
+                .font(.system(size: 18, weight: selected ? .semibold : .regular))
                 .foregroundStyle(selected ? Color.white : Color.primary)
-                .frame(width: 40, height: 36)
+                .frame(width: 36, height: 36)
                 .background(
                     RoundedRectangle(cornerRadius: 10)
                         .fill(selected ? Color.accentColor : Color.clear)
@@ -439,8 +538,8 @@ struct EditorToolbar: View {
     private func iconButton(_ icon: String, label: String, disabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 18, weight: .regular))
-                .frame(width: 38, height: 38)
+                .font(.system(size: 17, weight: .regular))
+                .frame(width: 34, height: 38)
         }
         .disabled(disabled)
         .accessibilityLabel(label)
@@ -448,7 +547,6 @@ struct EditorToolbar: View {
 }
 
 private extension View {
-    /// Keeps a view's size in the layout but hides it and its controls.
     func shown(_ visible: Bool) -> some View {
         opacity(visible ? 1 : 0)
             .allowsHitTesting(visible)

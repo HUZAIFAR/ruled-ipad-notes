@@ -69,14 +69,29 @@ enum PaperRenderer {
     static let ruleColor = UIColor(red: 0.776, green: 0.843, blue: 0.925, alpha: 1)
     static let marginColor = UIColor(red: 0.949, green: 0.690, blue: 0.690, alpha: 1)
     static let gridColor = UIColor(red: 0.765, green: 0.835, blue: 0.925, alpha: 1)
+    static let dotColor = UIColor(red: 0.620, green: 0.665, blue: 0.735, alpha: 1)
     static let edgeColor = UIColor(white: 0, alpha: 0.10)
 
     /// Draws one page in page-local coordinates: (0, 0) is the page's top-left
     /// corner and one unit is one `PageLayout` point.
-    static func drawPaper(in ctx: CGContext, style: PaperStyle, lineWidth: CGFloat = 1) {
+    static func drawPaper(in ctx: CGContext, style: PaperStyle, color: PaperColor = .white, lineWidth: CGFloat = 1) {
         let size = PageLayout.pageSize
-        ctx.setFillColor(paperColor.cgColor)
+        ctx.setFillColor(color.uiColor.cgColor)
         ctx.fill(CGRect(origin: .zero, size: size))
+
+        let lineTint: UIColor
+        let marginTint: UIColor
+        switch color {
+        case .white:
+            lineTint = ruleColor
+            marginTint = marginColor
+        case .cream:
+            lineTint = UIColor(red: 0.835, green: 0.805, blue: 0.745, alpha: 1)
+            marginTint = UIColor(red: 0.895, green: 0.640, blue: 0.600, alpha: 1)
+        case .yellow:
+            lineTint = UIColor(red: 0.805, green: 0.805, blue: 0.665, alpha: 1)
+            marginTint = UIColor(red: 0.880, green: 0.600, blue: 0.560, alpha: 1)
+        }
 
         switch style {
         case .blank:
@@ -84,7 +99,7 @@ enum PaperRenderer {
 
         case .lined:
             ctx.setLineWidth(lineWidth)
-            ctx.setStrokeColor(ruleColor.cgColor)
+            ctx.setStrokeColor(lineTint.cgColor)
             var y = PageLayout.firstLineY
             let lastY = size.height - PageLayout.bottomPadding
             while y <= lastY {
@@ -94,7 +109,7 @@ enum PaperRenderer {
             }
             ctx.strokePath()
 
-            ctx.setStrokeColor(marginColor.cgColor)
+            ctx.setStrokeColor(marginTint.cgColor)
             ctx.move(to: CGPoint(x: PageLayout.marginLineX, y: 0))
             ctx.addLine(to: CGPoint(x: PageLayout.marginLineX, y: size.height))
             ctx.strokePath()
@@ -105,7 +120,7 @@ enum PaperRenderer {
             let startX = (size.width - (size.width / step).rounded(.down) * step) / 2
             let startY = (size.height - (size.height / step).rounded(.down) * step) / 2
             ctx.setLineWidth(lineWidth * 0.8)
-            ctx.setStrokeColor(gridColor.cgColor)
+            ctx.setStrokeColor((color == .white ? gridColor : lineTint).cgColor)
             var x = startX == 0 ? step : startX
             while x < size.width {
                 ctx.move(to: CGPoint(x: x, y: 0))
@@ -119,6 +134,70 @@ enum PaperRenderer {
                 y += step
             }
             ctx.strokePath()
+
+        case .dotted:
+            let step = PageLayout.gridSpacing
+            let startX = (size.width - (size.width / step).rounded(.down) * step) / 2
+            let startY = (size.height - (size.height / step).rounded(.down) * step) / 2
+            let radius = max(1.1, lineWidth * 1.15)
+            ctx.setFillColor((color == .white ? dotColor : lineTint).cgColor)
+            var y = startY == 0 ? step : startY
+            while y < size.height {
+                var x = startX == 0 ? step : startX
+                while x < size.width {
+                    ctx.fillEllipse(in: CGRect(x: x - radius, y: y - radius, width: radius * 2, height: radius * 2))
+                    x += step
+                }
+                y += step
+            }
+
+        case .cornell:
+            let headerY: CGFloat = 104
+            let summaryY: CGFloat = size.height - 176
+            let cueX: CGFloat = 216
+
+            // Ruled lines inside the notes body (right of cue column, above summary).
+            ctx.setLineWidth(lineWidth)
+            ctx.setStrokeColor(lineTint.cgColor)
+            var y = headerY + PageLayout.lineSpacing
+            while y <= summaryY - 12 {
+                ctx.move(to: CGPoint(x: cueX, y: y))
+                ctx.addLine(to: CGPoint(x: size.width, y: y))
+                y += PageLayout.lineSpacing
+            }
+            ctx.strokePath()
+
+            // Light lines in summary box.
+            ctx.setStrokeColor(lineTint.withAlphaComponent(0.6).cgColor)
+            var sy = summaryY + PageLayout.lineSpacing
+            while sy <= size.height - 24 {
+                ctx.move(to: CGPoint(x: 24, y: sy))
+                ctx.addLine(to: CGPoint(x: size.width - 24, y: sy))
+                sy += PageLayout.lineSpacing
+            }
+            ctx.strokePath()
+
+            // Cornell divider lines.
+            ctx.setLineWidth(max(1.4, lineWidth * 1.4))
+            ctx.setStrokeColor(marginTint.cgColor)
+            ctx.move(to: CGPoint(x: 0, y: headerY))
+            ctx.addLine(to: CGPoint(x: size.width, y: headerY))
+            ctx.move(to: CGPoint(x: 0, y: summaryY))
+            ctx.addLine(to: CGPoint(x: size.width, y: summaryY))
+            ctx.move(to: CGPoint(x: cueX, y: headerY))
+            ctx.addLine(to: CGPoint(x: cueX, y: summaryY))
+            ctx.strokePath()
+
+            // Subtle section labels.
+            UIGraphicsPushContext(ctx)
+            let labelAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 10, weight: .semibold),
+                .foregroundColor: UIColor(white: 0.48, alpha: 0.7),
+            ]
+            ("CUES / QUESTIONS" as NSString).draw(at: CGPoint(x: 20, y: headerY + 8), withAttributes: labelAttrs)
+            ("NOTES" as NSString).draw(at: CGPoint(x: cueX + 16, y: headerY + 8), withAttributes: labelAttrs)
+            ("SUMMARY" as NSString).draw(at: CGPoint(x: 20, y: summaryY + 8), withAttributes: labelAttrs)
+            UIGraphicsPopContext()
         }
     }
 }

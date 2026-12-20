@@ -1,31 +1,48 @@
 import PencilKit
 import UIKit
 
-/// Rectangle selection: drag a box around ink, then drag inside the box to
-/// move it. A small menu offers Duplicate and Delete.
+enum SelectionMode: String, CaseIterable, Identifiable {
+    case lasso, box
+    var id: String { rawValue }
+    var label: String { self == .lasso ? "Lasso" : "Box" }
+    var symbol: String { self == .lasso ? "lasso" : "rectangle.dashed" }
+}
+
+/// Freeform Lasso & Rectangle Box selection: loop (or drag a box) around ink
+/// to move, resize, duplicate, recolor, or delete it. Also receives automatic
+/// Circle-to-Lasso selections triggered while writing with the pen.
 final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
     private unowned let host: CanvasViewController
     private var canvasView: PKCanvasView { host.canvasView }
 
-    /// Longest side, in pixels, of the picture that stands in for ink being moved.
-    private static let maxSnapshotSide: CGFloat = 4096
+    /// Longest side, in pixels, of the picture that stands in for ink being moved/resized.
+    static let maxSnapshotSide: CGFloat = 4096
 
-    /// A press with no delay, so the box starts the moment the Pencil lands.
+    /// A press with no delay, so the lasso/box starts the moment the Pencil lands.
     private let press = UILongPressGestureRecognizer()
     private let marquee = SelectionFrameView(style: .marquee)
+    private let lassoView = LassoPathView()
     private let frameView = SelectionFrameView(style: .selection)
+    private let resizeHandle = ResizeHandleView()
     private let menu = SelectionMenuView()
     private var snapshotView: UIImageView?
+    /// What the snapshot shows, in drawing coordinates.
+    private var snapshotRect = CGRect.zero
 
     /// Selected stroke indices in the canvas drawing, and their box in drawing coordinates.
     private var selectedIndices: [Int] = []
     private var selectionRect: CGRect?
+    private var keepCircleAction: (() -> Void)?
+
+    var mode: SelectionMode = .lasso
 
     private enum Drag {
         /// Touch is down but has not moved enough to count as a drag yet.
         case pending(start: CGPoint)
         case marquee(start: CGPoint)
+        case lasso(points: [CGPoint])
         case move(start: CGPoint, base: PKDrawing, rest: [PKStroke], moving: [PKStroke], rect: CGRect)
+        case resize(start: CGPoint, base: PKDrawing, rest: [PKStroke], moving: [PKStroke], rect: CGRect, snapBase: CGRect)
         /// A second finger landed (scroll/zoom): ignore the rest of this touch.
         case abandoned
     }
@@ -41,8 +58,10 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
 
     private(set) var isCommitting = false
     var isDragging: Bool {
-        if case .move = drag { return true }
-        return false
+        switch drag {
+        case .move, .resize: return true
+        default: return false
+        }
     }
 
     init(host: CanvasViewController) {
@@ -60,8 +79,11 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         isEnabled = false
 
         menu.onDuplicate = { [weak self] in self?.duplicate() }
+        menu.onRecolor = { [weak self] color in self?.recolor(to: color) }
         menu.onDelete = { [weak self] in self?.deleteSelection() }
-        for v in [marquee, frameView, menu] as [UIView] {
+        menu.onKeepCircle = { [weak self] in self?.keepCircle() }
+
+        for v in [marquee, lassoView, frameView, resizeHandle, menu] as [UIView] {
             v.isHidden = true
             canvas.addSubview(v)
         }
@@ -76,14 +98,14 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
     // MARK: Gestures
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        // Let the Duplicate / Delete buttons get their taps.
+        // Let buttons & menus inside SelectionMenuView receive their taps directly.
         if let view = touch.view, view is UIControl || view.isDescendant(of: menu) { return false }
         return true
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-        // Two-finger scroll and pinch keep working while the box tool is on.
+        // Two-finger scroll and pinch keep working while the lasso/box tool is on.
         other === canvasView.panGestureRecognizer || other === canvasView.pinchGestureRecognizer
     }
 
@@ -109,19 +131,47 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
             case let .pending(start):
                 // About 3 screen points of movement turns a tap into a drag.
                 guard hypot(point.x - start.x, point.y - start.y) * host.zoomScale > 3 else { return }
-                if let rect = selectionRect, rect.insetBy(dx: -12, dy: -12).contains(start) {
-                    beginMove(at: start, rect: rect)
-                } else {
-                    clear()
-                    drag = .marquee(start: start)
+                if let rect = selectionRect {
+                    let handleCenter = CGPoint(x: rect.maxX, y: rect.maxY)
+                    if hypot(start.x - handleCenter.x, start.y - handleCenter.y) * host.zoomScale <= 24 {
+                        beginResize(at: start, rect: rect)
+                        handlePress(g)
+                        return
+                    }
+                    if rect.insetBy(dx: -12, dy: -12).contains(start) {
+                        beginMove(at: start, rect: rect)
+                        handlePress(g)
+                        return
+                    }
                 }
+                clear()
+                drag = mode == .lasso ? .lasso(points: [start]) : .marquee(start: start)
                 handlePress(g)
             case .marquee:
                 updateMarquee(to: point)
+            case var .lasso(points):
+                if let last = points.last, hypot(point.x - last.x, point.y - last.y) >= 2.5 / max(host.zoomScale, 0.1) {
+                    points.append(point)
+                    drag = .lasso(points: points)
+                    updateLasso(points)
+                }
             case let .move(start, _, _, _, rect):
                 let moved = rect.offsetBy(dx: point.x - start.x, dy: point.y - start.y)
-                place(snapshotView, at: moved)
-                place(frameView, at: moved)
+                place(snapshotView, at: snapshotRect.offsetBy(dx: point.x - start.x, dy: point.y - start.y))
+                placeFrame(at: moved)
+                placeResizeHandle(at: moved)
+            case let .resize(_, _, _, _, rect, snapBase):
+                let scale = resizeScale(for: point, in: rect)
+                let scaled = CGRect(x: rect.minX, y: rect.minY, width: rect.width * scale, height: rect.height * scale)
+                let scaledSnap = CGRect(
+                    x: rect.minX + (snapBase.minX - rect.minX) * scale,
+                    y: rect.minY + (snapBase.minY - rect.minY) * scale,
+                    width: snapBase.width * scale,
+                    height: snapBase.height * scale
+                )
+                place(snapshotView, at: scaledSnap)
+                placeFrame(at: scaled)
+                placeResizeHandle(at: scaled)
             case .abandoned, nil:
                 break
             }
@@ -133,8 +183,12 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
                 clear()
             case let .marquee(start):
                 finishMarquee(from: start, to: point)
+            case let .lasso(points):
+                finishLasso(points: points)
             case let .move(start, _, _, _, _):
                 finishMove(dx: point.x - start.x, dy: point.y - start.y)
+            case let .resize(_, _, _, _, rect, _):
+                finishResize(scale: resizeScale(for: point, in: rect), anchor: rect.origin)
             case .abandoned, nil:
                 break
             }
@@ -147,13 +201,26 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         }
     }
 
+    private func resizeScale(for point: CGPoint, in rect: CGRect) -> CGFloat {
+        let baseDiag = max(hypot(rect.width, rect.height), 1)
+        let curW = max(24, point.x - rect.minX)
+        let curH = max(24, point.y - rect.minY)
+        let curDiag = hypot(curW, curH)
+        return min(max(curDiag / baseDiag, 0.25), 4.0)
+    }
+
     private func abandonDrag() {
-        if case .move = drag { finishMove(dx: 0, dy: 0) }
+        switch drag {
+        case .move: finishMove(dx: 0, dy: 0)
+        case let .resize(_, _, _, _, rect, _): finishResize(scale: 1, anchor: rect.origin)
+        default: break
+        }
         marquee.isHidden = true
+        lassoView.isHidden = true
         drag = .abandoned
     }
 
-    // MARK: Marquee
+    // MARK: Marquee & Lasso
 
     private func updateMarquee(to point: CGPoint) {
         guard case let .marquee(start) = drag else { return }
@@ -176,6 +243,28 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         for (i, stroke) in strokes.enumerated() where Self.stroke(stroke, isInside: box) {
             indices.append(i)
         }
+        keepCircleAction = nil
+        select(indices, in: strokes)
+    }
+
+    private func updateLasso(_ points: [CGPoint]) {
+        guard points.count >= 2 else { return }
+        lassoView.isHidden = false
+        canvasView.bringSubviewToFront(lassoView)
+        lassoView.frame = canvasView.bounds
+        let z = host.zoomScale
+        let origin = canvasView.bounds.origin
+        let localPoints = points.map { CGPoint(x: $0.x * z - origin.x, y: $0.y * z - origin.y) }
+        lassoView.setPath(points: localPoints)
+    }
+
+    private func finishLasso(points: [CGPoint]) {
+        lassoView.isHidden = true
+        drag = nil
+        guard points.count >= 3 else { return }
+        let strokes = canvasView.drawing.strokes
+        let indices = PenGestures.strokeIndices(inside: points, in: strokes, minimumFraction: 0.5)
+        keepCircleAction = nil
         select(indices, in: strokes)
     }
 
@@ -193,45 +282,74 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         return total > 0 && Double(inside) / Double(total) >= 0.5
     }
 
+    /// Selects every stroke in the note.
+    func selectAll() {
+        let strokes = canvasView.drawing.strokes
+        keepCircleAction = nil
+        select(Array(strokes.indices), in: strokes)
+    }
+
+    /// Selects strokes enclosed by an automatic Circle-to-Lasso pen gesture,
+    /// offering a one-tap "Keep Circle" button in case the circle was meant as ink.
+    func selectFromCircleGesture(indices: [Int], onKeepCircle: @escaping () -> Void) {
+        let strokes = canvasView.drawing.strokes
+        let valid = indices.filter { $0 >= 0 && $0 < strokes.count }
+        guard !valid.isEmpty else { return }
+        keepCircleAction = onKeepCircle
+        select(valid, in: strokes)
+    }
+
     private func select(_ indices: [Int], in strokes: [PKStroke]) {
         guard !indices.isEmpty else { clear(); return }
         selectedIndices = indices
         let union = indices.map { strokes[$0].renderBounds }.reduce(CGRect.null) { $0.union($1) }
         selectionRect = union.insetBy(dx: -8, dy: -8)
+        menu.setShowsKeepCircle(keepCircleAction != nil)
         layout()
     }
 
-    // MARK: Moving
+    // MARK: Moving & Resizing
 
-    private func beginMove(at start: CGPoint, rect: CGRect) {
-        let base = canvasView.drawing
+    private func liftSnapshot(moving: [PKStroke], rect: CGRect) -> CGRect {
+        let z = host.zoomScale
+        let sharp = canvasView.traitCollection.displayScale * z
+        let screen = canvasView.bounds
+        let nearby = screen.insetBy(dx: -screen.width / 2, dy: -screen.height / 2)
+            .applying(CGAffineTransform(scaleX: 1 / z, y: 1 / z))
+        let pictured = rect.intersection(nearby)
+        let snapRect = pictured.isNull ? rect : pictured
+        let scale = min(sharp, Self.maxSnapshotSide / max(snapRect.width, snapRect.height, 1))
+        var image: UIImage?
+        UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+            image = PKDrawing(strokes: moving).image(from: snapRect, scale: scale)
+        }
+        let snapshot = UIImageView(image: image)
+        snapshot.contentMode = .scaleToFill
+        canvasView.addSubview(snapshot)
+        snapshotView = snapshot
+        place(snapshot, at: snapRect)
+        menu.isHidden = true
+        canvasView.bringSubviewToFront(frameView)
+        canvasView.bringSubviewToFront(resizeHandle)
+        return snapRect
+    }
+
+    private func splitSelection(in base: PKDrawing) -> (rest: [PKStroke], moving: [PKStroke]) {
         let chosen = Set(selectedIndices)
         var rest: [PKStroke] = []
         var moving: [PKStroke] = []
         for (i, stroke) in base.strokes.enumerated() {
             if chosen.contains(i) { moving.append(stroke) } else { rest.append(stroke) }
         }
+        return (rest, moving)
+    }
+
+    private func beginMove(at start: CGPoint, rect: CGRect) {
+        let base = canvasView.drawing
+        let (rest, moving) = splitSelection(in: base)
         guard !moving.isEmpty else { clear(); return }
 
-        // Lift the ink into a snapshot so dragging is smooth on long notes.
-        // A big selection seen zoomed in would need a picture far larger than
-        // the GPU allows (or a gigabyte of memory), so it's capped: while it
-        // moves it may look a little soft, and the real ink is sharp again on drop.
-        let z = host.zoomScale
-        let sharp = canvasView.traitCollection.displayScale * z
-        let scale = min(sharp, Self.maxSnapshotSide / max(rect.width, rect.height, 1))
-        var image: UIImage?
-        UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
-            image = PKDrawing(strokes: moving).image(from: rect, scale: scale)
-        }
-        let snapshot = UIImageView(image: image)
-        snapshot.contentMode = .scaleToFill
-        canvasView.addSubview(snapshot)
-        snapshotView = snapshot
-        place(snapshot, at: rect)
-        menu.isHidden = true
-        canvasView.bringSubviewToFront(frameView)
-
+        snapshotRect = liftSnapshot(moving: moving, rect: rect)
         drag = .move(start: start, base: base, rest: rest, moving: moving, rect: rect)
         isCommitting = true
         canvasView.drawing = PKDrawing(strokes: rest)
@@ -241,6 +359,8 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
     private func finishMove(dx: CGFloat, dy: CGFloat) {
         guard case let .move(_, base, rest, moving, rect) = drag else { return }
         drag = nil
+        keepCircleAction = nil
+        menu.setShowsKeepCircle(false)
         let shift = CGAffineTransform(translationX: dx, y: dy)
         let moved = moving.map { stroke -> PKStroke in
             var s = stroke
@@ -250,7 +370,7 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         let result = PKDrawing(strokes: rest + moved)
         isCommitting = true
         if dx == 0 && dy == 0 {
-            canvasView.drawing = base // nothing moved: restore without an undo step
+            canvasView.drawing = base
         } else {
             host.commit(result, previous: base, actionName: "Move")
         }
@@ -260,8 +380,52 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         selectedIndices = dx == 0 && dy == 0 ? selectedIndices : Array(count..<(count + moved.count))
         selectionRect = rect.offsetBy(dx: dx, dy: dy)
         layout()
+        retireSnapshot()
+    }
 
-        // Let PencilKit render the moved ink before removing the snapshot.
+    private func beginResize(at start: CGPoint, rect: CGRect) {
+        let base = canvasView.drawing
+        let (rest, moving) = splitSelection(in: base)
+        guard !moving.isEmpty else { clear(); return }
+
+        let snapRect = liftSnapshot(moving: moving, rect: rect)
+        snapshotRect = snapRect
+        drag = .resize(start: start, base: base, rest: rest, moving: moving, rect: rect, snapBase: snapRect)
+        isCommitting = true
+        canvasView.drawing = PKDrawing(strokes: rest)
+        isCommitting = false
+    }
+
+    private func finishResize(scale: CGFloat, anchor: CGPoint) {
+        guard case let .resize(_, base, rest, moving, rect, _) = drag else { return }
+        drag = nil
+        keepCircleAction = nil
+        menu.setShowsKeepCircle(false)
+        let t = CGAffineTransform(translationX: -anchor.x, y: -anchor.y)
+            .concatenating(CGAffineTransform(scaleX: scale, y: scale))
+            .concatenating(CGAffineTransform(translationX: anchor.x, y: anchor.y))
+        let scaled = moving.map { stroke -> PKStroke in
+            var s = stroke
+            s.transform = s.transform.concatenating(t)
+            return s
+        }
+        let result = PKDrawing(strokes: rest + scaled)
+        isCommitting = true
+        if abs(scale - 1.0) < 0.01 {
+            canvasView.drawing = base
+        } else {
+            host.commit(result, previous: base, actionName: "Resize")
+        }
+        isCommitting = false
+
+        let count = rest.count
+        selectedIndices = abs(scale - 1.0) < 0.01 ? selectedIndices : Array(count..<(count + scaled.count))
+        selectionRect = CGRect(x: rect.minX, y: rect.minY, width: rect.width * scale, height: rect.height * scale)
+        layout()
+        retireSnapshot()
+    }
+
+    private func retireSnapshot() {
         let snapshot = snapshotView
         snapshotView = nil
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { snapshot?.removeFromSuperview() }
@@ -271,19 +435,41 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
 
     private func duplicate() {
         guard let rect = selectionRect else { return }
+        keepCircleAction = nil
+        menu.setShowsKeepCircle(false)
         let base = canvasView.drawing
         let offset = CGAffineTransform(translationX: 24, y: 24)
+        let strokes = base.strokes
         let copies = selectedIndices.map { i -> PKStroke in
-            var s = base.strokes[i]
+            var s = strokes[i]
             s.transform = s.transform.concatenating(offset)
             return s
         }
         isCommitting = true
-        host.commit(PKDrawing(strokes: base.strokes + copies), previous: base, actionName: "Duplicate")
+        host.commit(PKDrawing(strokes: strokes + copies), previous: base, actionName: "Duplicate")
         isCommitting = false
-        let start = base.strokes.count
+        let start = strokes.count
         selectedIndices = Array(start..<(start + copies.count))
         selectionRect = rect.offsetBy(dx: 24, dy: 24)
+        layout()
+    }
+
+    private func recolor(to color: UIColor) {
+        let base = canvasView.drawing
+        let chosen = Set(selectedIndices)
+        guard !chosen.isEmpty else { return }
+        keepCircleAction = nil
+        menu.setShowsKeepCircle(false)
+        let recolored = base.strokes.enumerated().map { idx, stroke -> PKStroke in
+            guard chosen.contains(idx) else { return stroke }
+            var s = stroke
+            let alpha: CGFloat = s.ink.inkType == .marker ? Highlighter.opacity : 1.0
+            s.ink = PKInk(s.ink.inkType, color: color.withAlphaComponent(alpha))
+            return s
+        }
+        isCommitting = true
+        host.commit(PKDrawing(strokes: recolored), previous: base, actionName: "Recolor")
+        isCommitting = false
         layout()
     }
 
@@ -295,38 +481,81 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         host.commit(PKDrawing(strokes: kept), previous: base, actionName: "Delete")
     }
 
+    private func keepCircle() {
+        let action = keepCircleAction
+        clear()
+        action?()
+    }
+
     // MARK: Layout
 
     func clear() {
         selectedIndices = []
         selectionRect = nil
+        keepCircleAction = nil
         frameView.isHidden = true
+        resizeHandle.isHidden = true
         menu.isHidden = true
+        menu.setShowsKeepCircle(false)
         marquee.isHidden = true
+        lassoView.isHidden = true
     }
 
     /// Re-positions the selection views for the current zoom.
     func layout() {
         guard let rect = selectionRect else {
             frameView.isHidden = true
+            resizeHandle.isHidden = true
             menu.isHidden = true
             return
         }
         frameView.isHidden = false
         canvasView.bringSubviewToFront(frameView)
-        place(frameView, at: rect)
-        if let snapshotView { place(snapshotView, at: rect) }
+        placeFrame(at: rect)
+        placeResizeHandle(at: rect)
+        if let snapshotView { place(snapshotView, at: snapshotRect) }
         guard !isDragging else { return }
 
         let z = host.zoomScale
         let box = CGRect(x: rect.minX * z, y: rect.minY * z, width: rect.width * z, height: rect.height * z)
         let size = menu.intrinsicContentSize
-        var y = box.minY - size.height - 10
-        if y < canvasView.bounds.minY + 8 { y = box.maxY + 10 }
+        var y = box.minY - size.height - 12
+        if y < canvasView.bounds.minY + 8 {
+            y = box.maxY + 12
+            if y + size.height > canvasView.bounds.maxY - 8, box.intersects(canvasView.bounds) {
+                y = canvasView.bounds.minY + 8
+            }
+        }
         let x = min(max(box.midX - size.width / 2, canvasView.bounds.minX + 8), canvasView.bounds.maxX - size.width - 8)
         menu.frame = CGRect(origin: CGPoint(x: x, y: y), size: size)
         menu.isHidden = false
         canvasView.bringSubviewToFront(menu)
+    }
+
+    /// Places the dashed frame. A selection can be the whole note, and a dashed
+    /// outline that tall is too much to draw, so the parts off the screen are
+    /// cut off, in steps that keep the dashes still while scrolling.
+    private func placeFrame(at rect: CGRect) {
+        let z = host.zoomScale
+        let step: CGFloat = 100
+        let above = max(0, ((canvasView.bounds.minY - rect.minY * z) / step).rounded(.down) - 1) * step
+        let below = max(0, ((rect.maxY * z - canvasView.bounds.maxY) / step).rounded(.down) - 1) * step
+        let height = rect.height * z - above - below
+        guard height > 0 else { frameView.isHidden = true; return }
+        frameView.isHidden = false
+        frameView.frame = CGRect(x: rect.minX * z, y: rect.minY * z + above, width: rect.width * z, height: height)
+    }
+
+    private func placeResizeHandle(at rect: CGRect) {
+        let z = host.zoomScale
+        let size: CGFloat = 22
+        let center = CGPoint(x: rect.maxX * z, y: rect.maxY * z)
+        let visible = canvasView.bounds.insetBy(dx: -24, dy: -24).contains(center) && rect.height * z < canvasView.bounds.height * 2
+        resizeHandle.isHidden = !visible
+        if visible {
+            resizeHandle.frame = CGRect(x: center.x - size / 2, y: center.y - size / 2, width: size, height: size)
+            canvasView.bringSubviewToFront(resizeHandle)
+        }
     }
 
     private func place(_ view: UIView?, at rect: CGRect) {
@@ -367,17 +596,71 @@ final class SelectionFrameView: UIView {
     }
 }
 
-final class SelectionMenuView: UIView {
-    var onDuplicate: (() -> Void)?
-    var onDelete: (() -> Void)?
-    private let stack = UIStackView()
+final class LassoPathView: UIView {
+    private let shape = CAShapeLayer()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = UIColor(white: 0.12, alpha: 0.92)
-        layer.cornerRadius = 18
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+        let tint = UIColor(red: 0.20, green: 0.42, blue: 0.90, alpha: 1)
+        shape.fillColor = tint.withAlphaComponent(0.08).cgColor
+        shape.strokeColor = tint.cgColor
+        shape.lineWidth = 2.0
+        shape.lineDashPattern = [6, 4]
+        shape.lineJoin = .round
+        shape.lineCap = .round
+        layer.addSublayer(shape)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func setPath(points: [CGPoint]) {
+        guard let first = points.first else { shape.path = nil; return }
+        let p = UIBezierPath()
+        p.move(to: first)
+        for pt in points.dropFirst() { p.addLine(to: pt) }
+        p.close()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        shape.frame = bounds
+        shape.path = p.cgPath
+        CATransaction.commit()
+    }
+}
+
+final class ResizeHandleView: UIView {
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        backgroundColor = .white
+        layer.cornerRadius = 11
+        layer.borderWidth = 2.5
+        layer.borderColor = UIColor(red: 0.20, green: 0.42, blue: 0.90, alpha: 1).cgColor
         layer.shadowColor = UIColor.black.cgColor
         layer.shadowOpacity = 0.18
+        layer.shadowRadius = 3
+        layer.shadowOffset = CGSize(width: 0, height: 1)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+}
+
+final class SelectionMenuView: UIView {
+    var onDuplicate: (() -> Void)?
+    var onRecolor: ((UIColor) -> Void)?
+    var onDelete: (() -> Void)?
+    var onKeepCircle: (() -> Void)?
+
+    private let stack = UIStackView()
+    private var keepCircleButton: UIButton!
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = UIColor(white: 0.12, alpha: 0.94)
+        layer.cornerRadius = 19
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowOpacity = 0.20
         layer.shadowRadius = 8
         layer.shadowOffset = CGSize(width: 0, height: 3)
 
@@ -391,27 +674,67 @@ final class SelectionMenuView: UIView {
             stack.topAnchor.constraint(equalTo: topAnchor),
             stack.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
+
         stack.addArrangedSubview(button("Duplicate", icon: "plus.square.on.square", color: .white) { [weak self] in self?.onDuplicate?() })
+        stack.addArrangedSubview(recolorButton())
+        keepCircleButton = button("Keep Ring", icon: "circle", color: UIColor(red: 0.56, green: 0.78, blue: 1, alpha: 1)) { [weak self] in self?.onKeepCircle?() }
+        keepCircleButton.isHidden = true
+        stack.addArrangedSubview(keepCircleButton)
         stack.addArrangedSubview(button("Delete", icon: "trash", color: UIColor(red: 1, green: 0.45, blue: 0.42, alpha: 1)) { [weak self] in self?.onDelete?() })
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func setShowsKeepCircle(_ show: Bool) {
+        keepCircleButton.isHidden = !show
+        invalidateIntrinsicContentSize()
+    }
 
     override var intrinsicContentSize: CGSize {
         let fitted = stack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
         return CGSize(width: ceil(fitted.width) + 12, height: 38)
     }
 
+    private func recolorButton() -> UIButton {
+        var config = UIButton.Configuration.plain()
+        config.title = "Color"
+        config.image = UIImage(systemName: "paintpalette", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold))
+        config.imagePadding = 5
+        config.baseForegroundColor = .white
+        config.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 10)
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
+            var a = attrs
+            a.font = UIFont.systemFont(ofSize: 13.5, weight: .semibold)
+            return a
+        }
+        let btn = UIButton(configuration: config)
+        btn.showsMenuAsPrimaryAction = true
+        btn.menu = UIMenu(title: "Change Color", children: PenColor.palette.map { penColor in
+            UIAction(title: penColor.name, image: Self.swatch(penColor.uiColor)) { [weak self] _ in
+                self?.onRecolor?(penColor.uiColor)
+            }
+        })
+        return btn
+    }
+
+    private static func swatch(_ color: UIColor) -> UIImage {
+        let size = CGSize(width: 16, height: 16)
+        return UIGraphicsImageRenderer(size: size).image { ctx in
+            ctx.cgContext.setFillColor(color.cgColor)
+            ctx.cgContext.fillEllipse(in: CGRect(origin: .zero, size: size))
+        }.withRenderingMode(.alwaysOriginal)
+    }
+
     private func button(_ title: String, icon: String, color: UIColor, action: @escaping () -> Void) -> UIButton {
         var config = UIButton.Configuration.plain()
         config.title = title
         config.image = UIImage(systemName: icon, withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold))
-        config.imagePadding = 6
+        config.imagePadding = 5
         config.baseForegroundColor = color
-        config.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12)
+        config.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 10)
         config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
             var a = attrs
-            a.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
+            a.font = UIFont.systemFont(ofSize: 13.5, weight: .semibold)
             return a
         }
         return UIButton(configuration: config, primaryAction: UIAction { _ in action() })

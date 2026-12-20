@@ -28,16 +28,24 @@ enum NoteExporter {
 
     /// Writes the note as a PDF into a fresh export folder and returns its URL.
     static func makePDF(drawing: PKDrawing, title: String, style: PaperStyle,
+                        paperColor: PaperColor = .white,
+                        pdfURL: URL? = nil, pdfPageMap: [Int?]? = nil,
+                        stickies: [StickyNote] = [], pageCount: Int? = nil,
                         progress: (Double) -> Void) throws -> URL {
         let url = try freshExportFolder().appendingPathComponent(fileName(title) + ".pdf")
-        try writePDF(drawing: drawing, title: title, style: style, to: url, progress: progress)
+        try writePDF(drawing: drawing, title: title, style: style,
+                     paperColor: paperColor, pdfURL: pdfURL, pdfPageMap: pdfPageMap,
+                     stickies: stickies, pageCount: pageCount, to: url, progress: progress)
         return url
     }
 
     /// Writes one PNG per page into a fresh export folder.
     static func makePNGs(drawing: PKDrawing, title: String, style: PaperStyle,
+                         paperColor: PaperColor = .white,
+                         pdfURL: URL? = nil, pdfPageMap: [Int?]? = nil,
+                         stickies: [StickyNote] = [], pageCount: Int? = nil,
                          progress: (Double) -> Void) throws -> [URL] {
-        let count = exportPageCount(for: drawing)
+        let count = pageCount.map { max(exportPageCount(for: drawing), $0) } ?? exportPageCount(for: drawing)
         let inked = inkedPages(drawing)
         let folder = try freshExportFolder()
         let format = UIGraphicsImageRendererFormat()
@@ -48,8 +56,12 @@ enum NoteExporter {
         var urls: [URL] = []
         for index in 0..<count {
             try autoreleasepool {
+                let pdfPageIndex = (pdfURL != nil && pdfPageMap != nil && index < pdfPageMap!.count) ? pdfPageMap![index] : nil
+                let pageStickies = stickies.filter { $0.pageIndex == index }
                 let data = renderer.pngData { ctx in
-                    drawPage(index, of: drawing, style: style, inked: inked, in: ctx.cgContext, inkScale: pngScale)
+                    drawPage(index, of: drawing, style: style, paperColor: paperColor,
+                             pdfURL: pdfURL, pdfPageIndex: pdfPageIndex,
+                             stickies: pageStickies, inked: inked, in: ctx.cgContext, inkScale: pngScale)
                 }
                 let name = count == 1 ? base : "\(base) - Page \(index + 1)"
                 let url = folder.appendingPathComponent(name + ".png")
@@ -62,9 +74,12 @@ enum NoteExporter {
     }
 
     /// Renders a note to a PDF file at `url`.
-    static func writePDF(drawing: PKDrawing, title: String, style: PaperStyle, to url: URL,
-                         progress: (Double) -> Void = { _ in }) throws {
-        let count = exportPageCount(for: drawing)
+    static func writePDF(drawing: PKDrawing, title: String, style: PaperStyle,
+                         paperColor: PaperColor = .white,
+                         pdfURL: URL? = nil, pdfPageMap: [Int?]? = nil,
+                         stickies: [StickyNote] = [], pageCount: Int? = nil,
+                         to url: URL, progress: (Double) -> Void = { _ in }) throws {
+        let count = pageCount.map { max(exportPageCount(for: drawing), $0) } ?? exportPageCount(for: drawing)
         let inked = inkedPages(drawing)
         let scale = pdfPageWidth / PageLayout.pageSize.width
         let pdfSize = CGSize(width: pdfPageWidth, height: PageLayout.pageSize.height * scale)
@@ -82,7 +97,11 @@ enum NoteExporter {
                     let cg = ctx.cgContext
                     cg.saveGState()
                     cg.scaleBy(x: scale, y: scale)
-                    drawPage(index, of: drawing, style: style, inked: inked, in: cg, inkScale: inkScale)
+                    let pdfPageIndex = (pdfURL != nil && pdfPageMap != nil && index < pdfPageMap!.count) ? pdfPageMap![index] : nil
+                    let pageStickies = stickies.filter { $0.pageIndex == index }
+                    drawPage(index, of: drawing, style: style, paperColor: paperColor,
+                             pdfURL: pdfURL, pdfPageIndex: pdfPageIndex,
+                             stickies: pageStickies, inked: inked, in: cg, inkScale: inkScale)
                     cg.restoreGState()
                 }
                 progress(Double(index + 1) / Double(count))
@@ -97,6 +116,8 @@ enum NoteExporter {
     /// Returns the top folder's URL.
     static func exportFolder(_ folderID: UUID?, named name: String, index: LibraryIndex,
                              loadDrawing: (UUID) -> PKDrawing,
+                             pdfURL: (UUID) -> URL? = { _ in nil },
+                             loadStickies: (UUID) -> [StickyNote] = { _ in [] },
                              progress: (_ fraction: Double, _ noteTitle: String) -> Void) throws -> URL {
         let root = try freshExportFolder().appendingPathComponent(fileName(name), isDirectory: true)
         let fm = FileManager.default
@@ -126,7 +147,17 @@ enum NoteExporter {
         for (i, job) in jobs.enumerated() {
             try autoreleasepool {
                 let drawing = loadDrawing(job.note.id)
-                try writePDF(drawing: drawing, title: job.note.title, style: job.note.paperStyle, to: job.url) { pageFraction in
+                let pdf = job.note.hasPDF ? pdfURL(job.note.id) : nil
+                let stickies = loadStickies(job.note.id)
+                try writePDF(drawing: drawing,
+                             title: job.note.title,
+                             style: job.note.paperStyle,
+                             paperColor: job.note.paperColor,
+                             pdfURL: pdf,
+                             pdfPageMap: job.note.pdfPageMap,
+                             stickies: stickies,
+                             pageCount: job.note.hasPDF ? job.note.pageCount : nil,
+                             to: job.url) { pageFraction in
                     progress((Double(i) + pageFraction) / Double(jobs.count), job.note.title)
                 }
             }
@@ -156,7 +187,10 @@ enum NoteExporter {
     }
 
     /// One page as a PNG, exactly as the PNG export draws it (used by Live).
-    static func pagePNG(_ index: Int, of drawing: PKDrawing, style: PaperStyle, scale: CGFloat = pngScale) -> Data {
+    static func pagePNG(_ index: Int, of drawing: PKDrawing, style: PaperStyle,
+                        paperColor: PaperColor = .white,
+                        pdfURL: URL? = nil, pdfPageIndex: Int? = nil,
+                        scale: CGFloat = pngScale) -> Data {
         let format = UIGraphicsImageRendererFormat()
         format.scale = scale
         format.opaque = true
@@ -165,22 +199,37 @@ enum NoteExporter {
         let rect = PageLayout.pageRect(index)
         let inked: Set<Int> = drawing.strokes.contains { $0.renderBounds.intersects(rect) } ? [index] : []
         return renderer.pngData { ctx in
-            drawPage(index, of: drawing, style: style, inked: inked, in: ctx.cgContext, inkScale: scale)
+            drawPage(index, of: drawing, style: style, paperColor: paperColor,
+                     pdfURL: pdfURL, pdfPageIndex: pdfPageIndex,
+                     stickies: [], inked: inked, in: ctx.cgContext, inkScale: scale)
         }
     }
 
     // MARK: Drawing
 
-    /// Paper first, then the page's ink, in page-local coordinates.
-    private static func drawPage(_ index: Int, of drawing: PKDrawing, style: PaperStyle, inked: Set<Int>,
-                                 in ctx: CGContext, inkScale: CGFloat) {
-        PaperRenderer.drawPaper(in: ctx, style: style)
-        guard inked.contains(index) else { return }
-        var ink: UIImage?
-        UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
-            ink = drawing.image(from: PageLayout.pageRect(index), scale: inkScale)
+    /// Paper or PDF background first, then the page's ink, then sticky notes.
+    private static func drawPage(_ index: Int, of drawing: PKDrawing, style: PaperStyle,
+                                 paperColor: PaperColor,
+                                 pdfURL: URL?, pdfPageIndex: Int?,
+                                 stickies: [StickyNote],
+                                 inked: Set<Int>, in ctx: CGContext, inkScale: CGFloat) {
+        if let pdfURL, let pdfPageIndex {
+            ctx.setFillColor(paperColor.uiColor.cgColor)
+            ctx.fill(CGRect(origin: .zero, size: PageLayout.pageSize))
+            PDFBackdrop.drawDirect(pageIndex: pdfPageIndex, from: pdfURL, in: ctx)
+        } else {
+            PaperRenderer.drawPaper(in: ctx, style: style, color: paperColor)
         }
-        ink?.draw(in: CGRect(origin: .zero, size: PageLayout.pageSize))
+        if inked.contains(index) {
+            var ink: UIImage?
+            UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+                ink = drawing.image(from: PageLayout.pageRect(index), scale: inkScale)
+            }
+            ink?.draw(in: CGRect(origin: .zero, size: PageLayout.pageSize))
+        }
+        for sticky in stickies {
+            sticky.drawInExportContext(ctx)
+        }
     }
 
     /// Pages touched by at least one stroke, so blank pages skip ink rendering.

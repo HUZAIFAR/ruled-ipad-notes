@@ -4,7 +4,13 @@ A lined-paper handwriting notes app for iPad mini, inspired by Colla-style note 
 
 ## Features
 
-- **Three page styles**: Lined, Blank or Grid (squares for maths). Pick one in the New Note popup, or change it later in the ••• menu. Pages are A4-shaped and sized to the iPad mini's screen width. Pinch to zoom from 0.5× to 5×, and the paper stays crisp at any zoom.
+- **Five page templates & paper tints**: Lined, Blank, Grid, Dotted, or Cornell notes, in White, Warm Cream, or Yellow Pad. Pick them in the New Note popup, or change them later in the ••• menu. Pages are A4-shaped and sized to the iPad mini's screen width. Pinch to zoom from 0.5× to 5×, and the paper stays crisp at any zoom.
+- **PDF import & annotation**: Import any PDF from the library (Import button › **Import PDF**, or inside the New Note popup) and write, highlight, and add sticky notes directly on its pages. Export as **PDF (with writing)**, **Clean PDF (without writing)**, or PNGs.
+- **Hide / Show writing**: Tap the eye button in the toolbar to hide all handwriting and sticky notes temporarily (handy for reviewing PDFs or testing yourself), and tap it again to bring everything back.
+- **Collapsible Post-It sticky notes**: Add pastel sticky notes pinned to any page from the toolbar. Drag them around, resize from the corner, give them a title, change color, collapse them into compact tabs, or expand/collapse all from the ••• menu.
+- **Natural pen gestures**: **Scribble to Erase** lets you scratch back and forth over mistakes to erase them without switching tools; **Circle to Lasso** lets you draw a loop around strokes to select them (with a **Keep Ring** button if you meant to circle ink); **Hold to Snap Shapes** snaps lines, triangles, rectangles, circles, and ellipses when you pause briefly at the end of a stroke. Each gesture can be toggled in the ••• menu under **Pen Gestures**.
+- **Page bookmarks**: Tap the bookmark icon in the toolbar to mark important pages, then filter by **Bookmarked** in the Pages overview.
+- **Laser pointer**: Draw a glowing fading trail while presenting or reviewing notes and PDFs without leaving ink.
 - **Endless scrolling pages.** A fresh blank page is added automatically when you write on the last page (up to 500 pages). You can also add or delete pages from the toolbar, and jump to the first page or to your last page with writing on it.
 - **Pages overview.** The page number in the toolbar (“3 / 6”) opens a grid of every page: tap one to jump there, or touch and hold it to insert a page after it or delete it. Both can be undone. **Insert Page After** is also in the ••• menu.
 - **Picks up where you left off.** A note reopens at the place you last scrolled to. When iPadOS restarts the app after it has been in the background, it comes back to the folder and note you were in; if the app is stopped while it is on screen (a reinstall from Xcode, for example), it starts at the top level.
@@ -16,7 +22,9 @@ A lined-paper handwriting notes app for iPad mini, inspired by Colla-style note 
 - **Highlighter**: 5 see-through colours (yellow, green, pink, blue, orange) × 4 thicknesses, remembered separately from the pen's.
 - **Eraser**: Pixel (erases only where you rub, the default) or Object (removes whole strokes), in 4 sizes. The options appear in the toolbar when the eraser is selected.
 - **Apple Pencil double-tap** flips between the eraser and the pen or highlighter, whichever you used last.
-- **Box select**: drag a box around ink, drag inside it to move, or use Duplicate / Delete. Everything is undoable.
+- **Lasso & Box select**: circle ink freehand (Lasso) or drag a box around it, drag inside to move, drag the corner knob to resize, or use Duplicate / Color / Delete. Everything is undoable.
+- **Select All**: the button next to Box select selects everything in the note, to move, duplicate or delete.
+- **Insert space**: touch the page where you need room and drag down. Writing that no longer fits goes to a new page after it, so later pages stay as they were. (PencilKit's own finger-hold menu with these two is turned off.)
 - **Share a note** as one **PDF** or **PNG images** (one per page) from the share button in the note, or as a PDF from the library (long-press it).
 - **Share a whole folder** (share button in the folder, or long-press a folder card) as a **folder of PDFs** that keeps its subfolders, or as a single **ZIP file**. At the top level this shares all your notes.
 - **Live to Mac**: share a note with one of your Claude Code sessions on your Mac as you write, or keep it offline. See below.

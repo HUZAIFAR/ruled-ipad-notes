@@ -80,12 +80,32 @@ struct NoteCard: View {
                         .resizable()
                         .scaledToFill()
                 } else {
-                    PaperPreview(style: note.paperStyle)
+                    PaperPreview(style: note.paperStyle, color: note.paperColor)
                 }
             }
             .aspectRatio(cardAspect, contentMode: .fit)
             .clipShape(RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.black.opacity(0.08)))
+            .overlay(alignment: .topLeading) {
+                if note.hasPDF {
+                    Text("PDF")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color(red: 0.85, green: 0.22, blue: 0.22)))
+                        .padding(6)
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if !note.bookmarkedPages.isEmpty {
+                    Image(systemName: "bookmark.fill")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.orange)
+                        .shadow(color: .black.opacity(0.2), radius: 2, y: 1)
+                        .padding(6)
+                }
+            }
             .overlay(alignment: .bottomLeading) {
                 if let sharedWith {
                     Label(sharedWith, systemImage: "dot.radiowaves.left.and.right")
@@ -125,13 +145,14 @@ struct NoteCard: View {
 /// A page of the given style, drawn by the same code as the real paper.
 struct PaperPreview: View {
     let style: PaperStyle
+    var color: PaperColor = .white
 
     var body: some View {
         Canvas { context, size in
             let scale = size.width / PageLayout.pageSize.width
             context.withCGContext { cg in
                 cg.scaleBy(x: scale, y: scale)
-                PaperRenderer.drawPaper(in: cg, style: style, lineWidth: max(1, 0.6 / scale))
+                PaperRenderer.drawPaper(in: cg, style: style, color: color, lineWidth: max(1, 0.6 / scale))
             }
         }
     }

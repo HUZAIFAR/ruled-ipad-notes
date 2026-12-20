@@ -34,6 +34,8 @@ final class LibraryExporter: ObservableObject {
                 let folder = try NoteExporter.exportFolder(
                     folderID, named: name, index: index,
                     loadDrawing: { store.loadDrawing(for: $0) },
+                    pdfURL: { store.pdfURL(for: $0) },
+                    loadStickies: { store.loadStickies(for: $0) },
                     progress: { fraction, title in
                         DispatchQueue.main.async {
                             self?.job?.progress = fraction
@@ -57,7 +59,16 @@ final class LibraryExporter: ObservableObject {
             store.waitForPendingWrites()
             do {
                 let drawing = store.loadDrawing(for: note.id)
-                let url = try NoteExporter.makePDF(drawing: drawing, title: note.title, style: note.paperStyle) { fraction in
+                let pdf = note.hasPDF ? store.pdfURL(for: note.id) : nil
+                let stickies = store.loadStickies(for: note.id)
+                let url = try NoteExporter.makePDF(drawing: drawing,
+                                                   title: note.title,
+                                                   style: note.paperStyle,
+                                                   paperColor: note.paperColor,
+                                                   pdfURL: pdf,
+                                                   pdfPageMap: note.pdfPageMap,
+                                                   stickies: stickies,
+                                                   pageCount: note.hasPDF ? note.pageCount : nil) { fraction in
                     DispatchQueue.main.async { self?.job?.progress = fraction }
                 }
                 self?.finish([url], started: started)

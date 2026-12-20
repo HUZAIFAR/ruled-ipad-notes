@@ -1,0 +1,503 @@
+import PencilKit
+import UIKit
+
+/// Passthrough overlay sitting above `PKCanvasView` that hosts collapsible
+/// Post-It / sticky notes locked to page coordinates.
+///
+/// Empty-space touches fall straight through (`hitTest` returns nil), so
+/// drawing, scrolling, and zooming keep working normally.
+final class StickyNotesOverlay: UIView {
+    private unowned let host: CanvasViewController
+    private var canvasView: PKCanvasView { host.canvasView }
+
+    private(set) var notes: [StickyNote] = []
+    private var views: [UUID: StickyNoteView] = [:]
+    private var activeNoteID: UUID?
+
+    var areHidden = false {
+        didSet { updateVisibility() }
+    }
+
+    var onChange: (([StickyNote], _ actionName: String?) -> Void)?
+
+    init(host: CanvasViewController) {
+        self.host = host
+        super.init(frame: .zero)
+        backgroundColor = .clear
+        autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    // Passthrough: only intercept touches inside an actual sticky note view.
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden, alpha > 0.01 else { return nil }
+        for subview in subviews.reversed() where !subview.isHidden && subview.alpha > 0.01 {
+            let local = convert(point, to: subview)
+            if let hit = subview.hitTest(local, with: event) {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    func setNotes(_ newNotes: [StickyNote]) {
+        notes = newNotes
+        syncViews()
+        layoutNotes()
+    }
+
+    func addNote(on pageIndex: Int, at pagePoint: CGPoint, color: StickyColor = .yellow) -> StickyNote {
+        var note = StickyNote(
+            pageIndex: pageIndex,
+            x: pagePoint.x - StickyNote.defaultSize.width / 2,
+            y: pagePoint.y - StickyNote.defaultSize.height / 2,
+            color: color,
+            isCollapsed: false
+        )
+        note.clampToPage()
+        notes.append(note)
+        syncViews()
+        layoutNotes()
+        if let v = views[note.id] {
+            bringSubviewToFront(v)
+            v.animateIn()
+            v.focusText()
+        }
+        onChange?(notes, "Add Sticky Note")
+        return note
+    }
+
+    func collapseAll() {
+        var changed = false
+        for i in notes.indices where !notes[i].isCollapsed {
+            notes[i].isCollapsed = true
+            notes[i].modified = Date()
+            changed = true
+        }
+        guard changed else { return }
+        dismissKeyboard()
+        syncViews()
+        UIView.animate(withDuration: 0.25, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0.5) {
+            self.layoutNotes()
+        }
+        onChange?(notes, "Collapse Sticky Notes")
+    }
+
+    func expandAll() {
+        var changed = false
+        for i in notes.indices where notes[i].isCollapsed {
+            notes[i].isCollapsed = false
+            notes[i].clampToPage()
+            notes[i].modified = Date()
+            changed = true
+        }
+        guard changed else { return }
+        syncViews()
+        UIView.animate(withDuration: 0.25, delay: 0, usingSpringWithDamping: 0.82, initialSpringVelocity: 0.5) {
+            self.layoutNotes()
+        }
+        onChange?(notes, "Expand Sticky Notes")
+    }
+
+    func dismissKeyboard() {
+        endEditing(true)
+    }
+
+    func updateVisibility() {
+        isHidden = areHidden
+        if areHidden { dismissKeyboard() }
+    }
+
+    func layoutNotes() {
+        let z = max(host.zoomScale, 0.01)
+        let origin = canvasView.bounds.origin
+        for note in notes {
+            guard let view = views[note.id] else { continue }
+            let page = PageLayout.pageRect(note.pageIndex)
+            let canvasX = page.minX + note.x
+            let canvasY = page.minY + note.y
+            let screenX = canvasX * z - origin.x
+            let screenY = canvasY * z - origin.y
+
+            let unscaledSize = view.unscaledSize(for: note)
+            let visibleRect = CGRect(x: screenX, y: screenY,
+                                     width: unscaledSize.width * z,
+                                     height: unscaledSize.height * z)
+            let offscreen = !visibleRect.intersects(bounds.insetBy(dx: -80, dy: -80)) && activeNoteID != note.id
+            view.isHidden = offscreen
+            if offscreen { continue }
+
+            view.applyZoom(z, topLeft: CGPoint(x: screenX, y: screenY), size: unscaledSize)
+        }
+    }
+
+    // MARK: Internal sync
+
+    private func syncViews() {
+        let keepIDs = Set(notes.map(\.id))
+        for (id, view) in views where !keepIDs.contains(id) {
+            view.removeFromSuperview()
+            views.removeValue(forKey: id)
+        }
+        for note in notes {
+            if let existing = views[note.id] {
+                existing.configure(with: note)
+            } else {
+                let v = StickyNoteView(note: note)
+                v.onToggleCollapse = { [weak self] id in self?.toggleCollapse(id) }
+                v.onTextChange = { [weak self] id, title, text in self?.updateText(id, title: title, text: text) }
+                v.onColorChange = { [weak self] id, color in self?.updateColor(id, color: color) }
+                v.onMove = { [weak self] id, deltaScreen, ended in self?.move(id, deltaScreen: deltaScreen, ended: ended) }
+                v.onResize = { [weak self] id, deltaScreen, ended in self?.resize(id, deltaScreen: deltaScreen, ended: ended) }
+                v.onDelete = { [weak self] id in self?.delete(id) }
+                v.onBringToFront = { [weak self] id in self?.bringToFront(id) }
+                addSubview(v)
+                views[note.id] = v
+            }
+        }
+        updateVisibility()
+    }
+
+    private func bringToFront(_ id: UUID) {
+        activeNoteID = id
+        if let v = views[id] { bringSubviewToFront(v) }
+    }
+
+    private func toggleCollapse(_ id: UUID) {
+        guard let i = notes.firstIndex(where: { $0.id == id }) else { return }
+        dismissKeyboard()
+        notes[i].isCollapsed.toggle()
+        notes[i].clampToPage()
+        notes[i].modified = Date()
+        views[id]?.configure(with: notes[i])
+        UIView.animate(withDuration: 0.24, delay: 0, usingSpringWithDamping: 0.82, initialSpringVelocity: 0.6) {
+            self.layoutNotes()
+        }
+        onChange?(notes, nil)
+    }
+
+    private func updateText(_ id: UUID, title: String, text: String) {
+        guard let i = notes.firstIndex(where: { $0.id == id }) else { return }
+        notes[i].title = title
+        notes[i].text = text
+        notes[i].modified = Date()
+        onChange?(notes, nil)
+    }
+
+    private func updateColor(_ id: UUID, color: StickyColor) {
+        guard let i = notes.firstIndex(where: { $0.id == id }) else { return }
+        notes[i].color = color
+        notes[i].modified = Date()
+        views[id]?.configure(with: notes[i])
+        onChange?(notes, "Change Sticky Color")
+    }
+
+    private func move(_ id: UUID, deltaScreen: CGPoint, ended: Bool) {
+        guard let i = notes.firstIndex(where: { $0.id == id }) else { return }
+        let z = max(host.zoomScale, 0.01)
+        notes[i].x += deltaScreen.x / z
+        notes[i].y += deltaScreen.y / z
+        notes[i].clampToPage()
+        notes[i].modified = Date()
+        layoutNotes()
+        if ended {
+            onChange?(notes, "Move Sticky Note")
+        }
+    }
+
+    private func resize(_ id: UUID, deltaScreen: CGPoint, ended: Bool) {
+        guard let i = notes.firstIndex(where: { $0.id == id }) else { return }
+        let z = max(host.zoomScale, 0.01)
+        notes[i].width += deltaScreen.x / z
+        notes[i].height += deltaScreen.y / z
+        notes[i].clampToPage()
+        notes[i].modified = Date()
+        layoutNotes()
+        if ended {
+            onChange?(notes, "Resize Sticky Note")
+        }
+    }
+
+    private func delete(_ id: UUID) {
+        guard let i = notes.firstIndex(where: { $0.id == id }) else { return }
+        dismissKeyboard()
+        notes.remove(at: i)
+        if let v = views.removeValue(forKey: id) {
+            UIView.animate(withDuration: 0.16, animations: {
+                v.alpha = 0
+                v.transform = v.transform.scaledBy(x: 0.75, y: 0.75)
+            }, completion: { _ in v.removeFromSuperview() })
+        }
+        onChange?(notes, "Delete Sticky Note")
+    }
+}
+
+// MARK: - Individual Sticky Note View
+
+private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDelegate {
+    private var note: StickyNote
+
+    var onToggleCollapse: ((UUID) -> Void)?
+    var onTextChange: ((UUID, _ title: String, _ text: String) -> Void)?
+    var onColorChange: ((UUID, StickyColor) -> Void)?
+    var onMove: ((UUID, CGPoint, _ ended: Bool) -> Void)?
+    var onResize: ((UUID, CGPoint, _ ended: Bool) -> Void)?
+    var onDelete: ((UUID) -> Void)?
+    var onBringToFront: ((UUID) -> Void)?
+
+    private let headerView = UIView()
+    private let titleField = UITextField()
+    private let moreButton = UIButton(type: .system)
+    private let collapseButton = UIButton(type: .system)
+    private let bodyView = UITextView()
+    private let resizeHandle = UIView()
+    private let resizeDots = CAShapeLayer()
+
+    // Collapsed pill views
+    private let collapsedButton = UIButton(type: .custom)
+    private let collapsedIcon = UIImageView()
+    private let collapsedLabel = UILabel()
+
+    private let headerHeight: CGFloat = 30
+
+    init(note: StickyNote) {
+        self.note = note
+        super.init(frame: CGRect(origin: .zero, size: CGSize(width: note.width, height: note.height)))
+        setup()
+        configure(with: note)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func setup() {
+        layer.cornerRadius = 10
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowOpacity = 0.18
+        layer.shadowRadius = 7
+        layer.shadowOffset = CGSize(width: 0, height: 3)
+        clipsToBounds = false
+
+        // Header bar (expanded)
+        headerView.layer.cornerRadius = 10
+        headerView.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+        addSubview(headerView)
+
+        titleField.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        titleField.textColor = UIColor(white: 0.16, alpha: 0.92)
+        titleField.placeholder = "Note"
+        titleField.returnKeyType = .done
+        titleField.delegate = self
+        titleField.addTarget(self, action: #selector(titleChanged), for: .editingChanged)
+        headerView.addSubview(titleField)
+
+        moreButton.setImage(UIImage(systemName: "ellipsis", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)), for: .normal)
+        moreButton.showsMenuAsPrimaryAction = true
+        headerView.addSubview(moreButton)
+
+        collapseButton.setImage(UIImage(systemName: "chevron.up.circle.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)), for: .normal)
+        collapseButton.addTarget(self, action: #selector(toggleCollapse), for: .touchUpInside)
+        collapseButton.accessibilityLabel = "Collapse sticky note"
+        headerView.addSubview(collapseButton)
+
+        let drag = UIPanGestureRecognizer(target: self, action: #selector(handleDrag(_:)))
+        headerView.addGestureRecognizer(drag)
+
+        // Body text
+        bodyView.backgroundColor = .clear
+        bodyView.font = .systemFont(ofSize: 14, weight: .regular)
+        bodyView.textColor = UIColor(white: 0.12, alpha: 1)
+        bodyView.textContainerInset = UIEdgeInsets(top: 8, left: 8, bottom: 18, right: 8)
+        bodyView.delegate = self
+        bodyView.alwaysBounceVertical = true
+        addSubview(bodyView)
+
+        // Bottom-right resize grip
+        resizeHandle.backgroundColor = .clear
+        resizeDots.fillColor = nil
+        resizeDots.lineWidth = 1.6
+        resizeDots.lineCap = .round
+        resizeHandle.layer.addSublayer(resizeDots)
+        let resizePan = UIPanGestureRecognizer(target: self, action: #selector(handleResize(_:)))
+        resizeHandle.addGestureRecognizer(resizePan)
+        addSubview(resizeHandle)
+
+        // Collapsed button
+        collapsedButton.layer.cornerRadius = 10
+        collapsedButton.addTarget(self, action: #selector(toggleCollapse), for: .touchUpInside)
+        let collapsedDrag = UIPanGestureRecognizer(target: self, action: #selector(handleDrag(_:)))
+        collapsedButton.addGestureRecognizer(collapsedDrag)
+        collapsedIcon.image = UIImage(systemName: "note.text", withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold))
+        collapsedIcon.contentMode = .scaleAspectFit
+        collapsedIcon.isUserInteractionEnabled = false
+        collapsedLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        collapsedLabel.textColor = UIColor(white: 0.16, alpha: 0.92)
+        collapsedLabel.lineBreakMode = .byTruncatingTail
+        collapsedLabel.isUserInteractionEnabled = false
+        collapsedButton.addSubview(collapsedIcon)
+        collapsedButton.addSubview(collapsedLabel)
+        addSubview(collapsedButton)
+    }
+
+    func configure(with note: StickyNote) {
+        self.note = note
+        let bg = note.color.backgroundUI
+        let hdr = note.color.headerUI
+        let accent = note.color.accentUI
+
+        backgroundColor = bg
+        layer.borderWidth = 1
+        layer.borderColor = accent.withAlphaComponent(0.28).cgColor
+
+        headerView.backgroundColor = hdr
+        moreButton.tintColor = accent
+        collapseButton.tintColor = accent
+        resizeDots.strokeColor = accent.withAlphaComponent(0.55).cgColor
+
+        if !titleField.isFirstResponder && titleField.text != note.title {
+            titleField.text = note.title
+        }
+        if !bodyView.isFirstResponder && bodyView.text != note.text {
+            bodyView.text = note.text
+        }
+
+        // Update color + delete menu
+        var colorActions: [UIAction] = StickyColor.allCases.map { choice in
+            UIAction(title: choice.label,
+                     state: choice == note.color ? .on : .off) { [weak self] _ in
+                guard let self else { return }
+                self.onColorChange?(self.note.id, choice)
+            }
+        }
+        colorActions.append(UIAction(title: "Delete Note", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
+            guard let self else { return }
+            self.onDelete?(self.note.id)
+        })
+        moreButton.menu = UIMenu(children: colorActions)
+
+        // Collapsed state
+        let collapsed = note.isCollapsed
+        headerView.isHidden = collapsed
+        bodyView.isHidden = collapsed
+        resizeHandle.isHidden = collapsed
+        collapsedButton.isHidden = !collapsed
+        collapsedButton.backgroundColor = bg
+        collapsedIcon.tintColor = accent
+        let trimmedTitle = note.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preview = trimmedTitle.isEmpty
+            ? note.text.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .newlines).first ?? ""
+            : trimmedTitle
+        collapsedLabel.text = preview
+        collapsedLabel.isHidden = preview.isEmpty
+        accessibilityLabel = collapsed ? "Sticky note: \(preview.isEmpty ? "empty" : preview). Tap to expand." : "Sticky note"
+    }
+
+    func unscaledSize(for note: StickyNote) -> CGSize {
+        if note.isCollapsed {
+            let trimmedTitle = note.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let preview = trimmedTitle.isEmpty
+                ? note.text.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .newlines).first ?? ""
+                : trimmedTitle
+            if preview.isEmpty {
+                return CGSize(width: StickyNote.collapsedSize, height: StickyNote.collapsedSize)
+            }
+            let textW = (preview as NSString).size(withAttributes: [.font: UIFont.systemFont(ofSize: 12, weight: .semibold)]).width
+            return CGSize(width: min(148, max(StickyNote.collapsedSize + 24, textW + 42)), height: StickyNote.collapsedSize)
+        }
+        return CGSize(width: note.width, height: note.height)
+    }
+
+    func applyZoom(_ zoom: CGFloat, topLeft: CGPoint, size: CGSize) {
+        transform = .identity
+        bounds = CGRect(origin: .zero, size: size)
+        layoutInternal(size: size)
+        transform = CGAffineTransform(scaleX: zoom, y: zoom)
+        center = CGPoint(x: topLeft.x + size.width * zoom / 2,
+                         y: topLeft.y + size.height * zoom / 2)
+    }
+
+    private func layoutInternal(size: CGSize) {
+        if note.isCollapsed {
+            collapsedButton.frame = CGRect(origin: .zero, size: size)
+            if collapsedLabel.isHidden {
+                collapsedIcon.frame = CGRect(x: (size.width - 20) / 2, y: (size.height - 20) / 2, width: 20, height: 20)
+            } else {
+                collapsedIcon.frame = CGRect(x: 9, y: (size.height - 18) / 2, width: 18, height: 18)
+                collapsedLabel.frame = CGRect(x: 31, y: 0, width: size.width - 40, height: size.height)
+            }
+        } else {
+            headerView.frame = CGRect(x: 0, y: 0, width: size.width, height: headerHeight)
+            collapseButton.frame = CGRect(x: size.width - 30, y: 0, width: 28, height: headerHeight)
+            moreButton.frame = CGRect(x: size.width - 56, y: 0, width: 26, height: headerHeight)
+            titleField.frame = CGRect(x: 10, y: 2, width: max(20, size.width - 68), height: headerHeight - 4)
+            bodyView.frame = CGRect(x: 0, y: headerHeight, width: size.width, height: max(20, size.height - headerHeight))
+            resizeHandle.frame = CGRect(x: size.width - 24, y: size.height - 24, width: 24, height: 24)
+            let p = UIBezierPath()
+            p.move(to: CGPoint(x: 10, y: 20))
+            p.addLine(to: CGPoint(x: 20, y: 10))
+            p.move(to: CGPoint(x: 15, y: 20))
+            p.addLine(to: CGPoint(x: 20, y: 15))
+            resizeDots.path = p.cgPath
+        }
+    }
+
+    func animateIn() {
+        let base = transform
+        alpha = 0
+        transform = base.scaledBy(x: 0.85, y: 0.85)
+        UIView.animate(withDuration: 0.22, delay: 0, usingSpringWithDamping: 0.78, initialSpringVelocity: 0.6) {
+            self.alpha = 1
+            self.transform = base
+        }
+    }
+
+    func focusText() {
+        bodyView.becomeFirstResponder()
+    }
+
+    // MARK: Actions
+
+    @objc private func toggleCollapse() {
+        onBringToFront?(note.id)
+        onToggleCollapse?(note.id)
+    }
+
+    @objc private func titleChanged() {
+        onTextChange?(note.id, titleField.text ?? "", bodyView.text ?? "")
+    }
+
+    @objc private func handleDrag(_ g: UIPanGestureRecognizer) {
+        if g.state == .began { onBringToFront?(note.id) }
+        guard let container = superview else { return }
+        let delta = g.translation(in: container)
+        g.setTranslation(.zero, in: container)
+        onMove?(note.id, delta, g.state == .ended || g.state == .cancelled)
+    }
+
+    @objc private func handleResize(_ g: UIPanGestureRecognizer) {
+        if g.state == .began { onBringToFront?(note.id) }
+        guard let container = superview else { return }
+        let delta = g.translation(in: container)
+        g.setTranslation(.zero, in: container)
+        onResize?(note.id, delta, g.state == .ended || g.state == .cancelled)
+    }
+
+    // MARK: Text delegates
+
+    func textViewDidBeginEditing(_ textView: UITextView) {
+        onBringToFront?(note.id)
+    }
+
+    func textViewDidChange(_ textView: UITextView) {
+        onTextChange?(note.id, titleField.text ?? "", bodyView.text ?? "")
+    }
+
+    func textFieldDidBeginEditing(_ textField: UITextField) {
+        onBringToFront?(note.id)
+    }
+
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        bodyView.becomeFirstResponder()
+        return false
+    }
+}

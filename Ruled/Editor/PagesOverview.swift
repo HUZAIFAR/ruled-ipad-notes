@@ -1,36 +1,64 @@
 import PencilKit
 import SwiftUI
 
-/// Every page of the note as a grid of thumbnails. Tap a page to jump to it;
-/// touch and hold for Insert Page After and Delete Page.
+/// Every page of the note as a grid of thumbnails, with PDF backgrounds,
+/// bookmark indicators, and a filter for bookmarked pages.
 struct PagesOverview: View {
     @ObservedObject var model: NoteEditorModel
     @StateObject private var thumbnails: PageThumbnails
     @Environment(\.dismiss) private var dismiss
     @State private var confirmDelete = false
-    /// The page the delete alert is asking about (0-based).
     @State private var pageToDelete = 0
+    @State private var filterBookmarksOnly = false
 
     private let columns = [GridItem(.adaptive(minimum: 140, maximum: 180), spacing: 18)]
 
     init(model: NoteEditorModel) {
         self.model = model
-        _thumbnails = StateObject(wrappedValue: PageThumbnails(drawing: model.canvas?.canvasView.drawing ?? PKDrawing(),
-                                                               style: model.paperStyle))
+        let drawing = model.canvas?.activeDrawing ?? PKDrawing()
+        let stickies = model.canvas?.currentStickies ?? []
+        _thumbnails = StateObject(wrappedValue: PageThumbnails(drawing: drawing,
+                                                               style: model.paperStyle,
+                                                               paperColor: model.paperColor,
+                                                               pdfURL: model.pdfURL,
+                                                               pdfPageMap: model.pdfPageMap,
+                                                               stickies: stickies))
     }
 
     var body: some View {
+        let indices = (0..<model.pageCount).filter { !filterBookmarksOnly || model.bookmarkedPages.contains($0) }
+
         NavigationStack {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVGrid(columns: columns, spacing: 18) {
-                        ForEach(0..<model.pageCount, id: \.self) { index in
-                            cell(index)
+            VStack(spacing: 0) {
+                if !model.bookmarkedPages.isEmpty {
+                    Picker("Filter", selection: $filterBookmarksOnly) {
+                        Text("All Pages (\(model.pageCount))").tag(false)
+                        Text("Bookmarked (\(model.bookmarkedPages.count))").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 10)
+                    .background(Color(uiColor: PaperRenderer.deskColor))
+                }
+
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        if indices.isEmpty {
+                            Text("No bookmarked pages yet.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 48)
+                        } else {
+                            LazyVGrid(columns: columns, spacing: 18) {
+                                ForEach(indices, id: \.self) { index in
+                                    cell(index)
+                                }
+                            }
+                            .padding(20)
                         }
                     }
-                    .padding(20)
+                    .onAppear { proxy.scrollTo(model.currentPage - 1, anchor: .center) }
                 }
-                .onAppear { proxy.scrollTo(model.currentPage - 1, anchor: .center) }
             }
             .background(Color(uiColor: PaperRenderer.deskColor))
             .navigationTitle("Pages")
@@ -41,7 +69,7 @@ struct PagesOverview: View {
                 }
             }
         }
-        .preferredColorScheme(.light) // matches the editor: white paper on a light desk
+        .preferredColorScheme(.light)
         .alert("Delete page \(pageToDelete + 1)?", isPresented: $confirmDelete) {
             Button("Cancel", role: .cancel) {}
             Button("Delete Page", role: .destructive) { delete(pageToDelete) }
@@ -52,11 +80,16 @@ struct PagesOverview: View {
 
     private func cell(_ index: Int) -> some View {
         let current = index == model.currentPage - 1
+        let bookmarked = model.bookmarkedPages.contains(index)
         return Button { open(index) } label: {
-            PageThumbnail(index: index, current: current, thumbnails: thumbnails)
+            PageThumbnail(index: index, current: current, bookmarked: bookmarked, thumbnails: thumbnails)
         }
         .buttonStyle(.plain)
         .contextMenu {
+            Button { toggleBookmark(index) } label: {
+                Label(bookmarked ? "Remove Bookmark" : "Bookmark Page",
+                      systemImage: bookmarked ? "bookmark.slash" : "bookmark")
+            }
             Button { insert(after: index) } label: {
                 Label("Insert Page After", systemImage: "plus.rectangle.on.rectangle")
             }
@@ -68,7 +101,7 @@ struct PagesOverview: View {
                 Label("Delete Page", systemImage: "trash")
             }
         }
-        .accessibilityLabel("Page \(index + 1)")
+        .accessibilityLabel("Page \(index + 1)\(bookmarked ? ", bookmarked" : "")")
         .accessibilityAddTraits(current ? .isSelected : [])
     }
 
@@ -77,41 +110,60 @@ struct PagesOverview: View {
         dismiss()
     }
 
+    private func toggleBookmark(_ index: Int) {
+        if model.bookmarkedPages.contains(index) {
+            model.bookmarkedPages.remove(index)
+        } else {
+            model.bookmarkedPages.insert(index)
+        }
+        model.store.setBookmarkedPages(model.bookmarkedPages, for: model.noteID)
+    }
+
     private func insert(after index: Int) {
         guard let canvas = model.canvas else { return }
         canvas.insertPage(after: index)
-        thumbnails.update(canvas.canvasView.drawing, from: index + 1)
+        thumbnails.update(canvas.activeDrawing, pdfPageMap: model.pdfPageMap, stickies: canvas.currentStickies, from: index + 1)
     }
 
     private func delete(_ index: Int) {
         guard let canvas = model.canvas else { return }
         canvas.deletePage(index)
-        thumbnails.update(canvas.canvasView.drawing, from: index)
+        thumbnails.update(canvas.activeDrawing, pdfPageMap: model.pdfPageMap, stickies: canvas.currentStickies, from: index)
     }
 }
 
-/// One page in the grid: its picture, with its number underneath.
 private struct PageThumbnail: View {
     let index: Int
     let current: Bool
+    let bookmarked: Bool
     @ObservedObject var thumbnails: PageThumbnails
     @State private var image: UIImage?
 
     var body: some View {
         VStack(spacing: 6) {
-            ZStack {
-                Color(uiColor: PaperRenderer.paperColor) // blank paper until the picture is ready
-                if let image {
-                    Image(uiImage: image)
-                        .resizable()
+            ZStack(alignment: .topTrailing) {
+                ZStack {
+                    Color(uiColor: PaperRenderer.paperColor)
+                    if let image {
+                        Image(uiImage: image)
+                            .resizable()
+                    }
+                }
+                .aspectRatio(PageLayout.pageSize.width / PageLayout.pageSize.height, contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(current ? Color.accentColor : Color.black.opacity(0.12), lineWidth: current ? 3 : 1)
+                )
+
+                if bookmarked {
+                    Image(systemName: "bookmark.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(.orange)
+                        .shadow(color: .black.opacity(0.2), radius: 2, y: 1)
+                        .padding(6)
                 }
             }
-            .aspectRatio(PageLayout.pageSize.width / PageLayout.pageSize.height, contentMode: .fit)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
-            .overlay(
-                RoundedRectangle(cornerRadius: 6)
-                    .strokeBorder(current ? Color.accentColor : Color.black.opacity(0.12), lineWidth: current ? 3 : 1)
-            )
 
             Text("\(index + 1)")
                 .font(.system(size: 13, weight: .semibold).monospacedDigit())
@@ -123,7 +175,6 @@ private struct PageThumbnail: View {
         .contentShape(Rectangle())
         .onAppear(perform: load)
         .onDisappear {
-            // Only the pages on screen keep a picture; the rest come back from the cache.
             thumbnails.cancel(index)
             image = nil
         }
@@ -138,29 +189,31 @@ private struct PageThumbnail: View {
     }
 }
 
-/// Renders page thumbnails off the main thread, one at a time and only for the
-/// pages the grid is showing: a note can have 500 pages.
 final class PageThumbnails: ObservableObject {
-    /// Goes up when an insert or delete changes the pages from `changedFrom` on.
     @Published private(set) var revision = 0
     private(set) var changedFrom = 0
 
     private var drawing: PKDrawing
     private let style: PaperStyle
+    private let paperColor: PaperColor
+    private let pdfURL: URL?
+    private var pdfPageMap: [Int?]?
+    private var stickies: [StickyNote]
     private let cache = NSCache<NSNumber, UIImage>()
-    /// Pages with a cell on screen. A render whose cell has scrolled away by
-    /// the time its turn comes is skipped.
     private var wanted = Set<Int>()
     private let queue = DispatchQueue(label: "ruled.page-thumbnails", qos: .userInitiated)
 
-    init(drawing: PKDrawing, style: PaperStyle) {
+    init(drawing: PKDrawing, style: PaperStyle, paperColor: PaperColor = .white,
+         pdfURL: URL? = nil, pdfPageMap: [Int?]? = nil, stickies: [StickyNote] = []) {
         self.drawing = drawing
         self.style = style
+        self.paperColor = paperColor
+        self.pdfURL = pdfURL
+        self.pdfPageMap = pdfPageMap
+        self.stickies = stickies
         cache.countLimit = 60
     }
 
-    /// Calls `completion` on the main thread with the page's picture: at once
-    /// if it is cached, otherwise when it has been rendered.
     func load(_ page: Int, completion: @escaping (UIImage) -> Void) {
         let key = page as NSNumber
         if let hit = cache.object(forKey: key) {
@@ -170,12 +223,18 @@ final class PageThumbnails: ObservableObject {
         wanted.insert(page)
         let drawing = drawing
         let style = style
+        let paperColor = paperColor
+        let pdfURL = pdfURL
+        let pdfPageIndex: Int? = (pdfURL != nil && pdfPageMap != nil && page >= 0 && page < pdfPageMap!.count) ? pdfPageMap![page] : nil
+        let pageStickies = stickies.filter { $0.pageIndex == page }
         let revision = revision
         queue.async { [weak self] in
             let current = DispatchQueue.main.sync { self?.revision == revision && self?.wanted.contains(page) == true }
             guard current, let cache = self?.cache else { return }
-            // A cell that left the screen and came back asks twice; render once.
-            let image = cache.object(forKey: key) ?? Self.render(page, of: drawing, style: style)
+            let image = cache.object(forKey: key) ?? Self.render(page, of: drawing, style: style,
+                                                                 paperColor: paperColor,
+                                                                 pdfURL: pdfURL, pdfPageIndex: pdfPageIndex,
+                                                                 stickies: pageStickies)
             DispatchQueue.main.async {
                 guard let self, self.revision == revision else { return }
                 self.cache.setObject(image, forKey: key)
@@ -188,9 +247,10 @@ final class PageThumbnails: ObservableObject {
         wanted.remove(page)
     }
 
-    /// The note changed: pages from `page` on need new pictures.
-    func update(_ drawing: PKDrawing, from page: Int) {
+    func update(_ drawing: PKDrawing, pdfPageMap: [Int?]?, stickies: [StickyNote], from page: Int) {
         self.drawing = drawing
+        self.pdfPageMap = pdfPageMap
+        self.stickies = stickies
         for stale in page..<PageLayout.maxPages {
             cache.removeObject(forKey: stale as NSNumber)
         }
@@ -198,8 +258,9 @@ final class PageThumbnails: ObservableObject {
         revision += 1
     }
 
-    /// One page, paper and ink, 180 points wide.
-    private static func render(_ page: Int, of drawing: PKDrawing, style: PaperStyle) -> UIImage {
+    private static func render(_ page: Int, of drawing: PKDrawing, style: PaperStyle,
+                               paperColor: PaperColor, pdfURL: URL?, pdfPageIndex: Int?,
+                               stickies: [StickyNote]) -> UIImage {
         let width: CGFloat = 180
         let scale = width / PageLayout.pageSize.width
         let size = CGSize(width: width, height: PageLayout.pageSize.height * scale)
@@ -208,7 +269,6 @@ final class PageThumbnails: ObservableObject {
         format.opaque = true
         let rect = PageLayout.pageRect(page)
         var ink: UIImage?
-        // A blank page needs no ink rendering.
         if drawing.strokes.contains(where: { $0.renderBounds.intersects(rect) }) {
             UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
                 ink = drawing.image(from: rect, scale: scale * 2)
@@ -216,8 +276,15 @@ final class PageThumbnails: ObservableObject {
         }
         return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
             ctx.cgContext.scaleBy(x: scale, y: scale)
-            PaperRenderer.drawPaper(in: ctx.cgContext, style: style, lineWidth: 1.5)
+            if let pdfURL, let pdfPageIndex {
+                ctx.cgContext.setFillColor(paperColor.uiColor.cgColor)
+                ctx.cgContext.fill(CGRect(origin: .zero, size: PageLayout.pageSize))
+                PDFBackdrop.drawDirect(pageIndex: pdfPageIndex, from: pdfURL, in: ctx.cgContext)
+            } else {
+                PaperRenderer.drawPaper(in: ctx.cgContext, style: style, color: paperColor, lineWidth: 1.5)
+            }
             ink?.draw(in: CGRect(origin: .zero, size: PageLayout.pageSize))
+            for sticky in stickies { sticky.drawInExportContext(ctx.cgContext) }
         }
     }
 }

@@ -1,0 +1,164 @@
+import CoreGraphics
+import Foundation
+import UIKit
+
+/// Loads and renders pages of a note's imported PDF background.
+///
+/// Rendering happens aspect-fit inside `PageLayout.pageSize` (744 × 1052),
+/// handling PDF crop boxes, transparent backgrounds, and page rotation angles
+/// (0°, 90°, 180°, 270°) so lecture slides, US Letter, and A4 PDFs all align
+/// crisply under PencilKit ink.
+final class PDFBackdrop {
+    let url: URL
+    private let document: CGPDFDocument?
+    let pageCount: Int
+
+    /// Cached rendered bitmaps keyed by "\(pdfPageIndex)@\(scaleBucket)".
+    /// Keeps scrolling through complex vector PDFs fast while preserving sharpness
+    /// when zooming in.
+    private let cache = NSCache<NSString, UIImage>()
+    private let lock = NSLock()
+    private let renderQueue = DispatchQueue(label: "ruled.pdf.render", qos: .userInitiated)
+    private var inFlight = Set<String>()
+
+    init?(url: URL) {
+        self.url = url
+        guard FileManager.default.fileExists(atPath: url.path),
+              let doc = CGPDFDocument(url as CFURL),
+              doc.numberOfPages > 0 else {
+            return nil
+        }
+        self.document = doc
+        self.pageCount = doc.numberOfPages
+        cache.countLimit = 14
+        cache.totalCostLimit = 90 * 1024 * 1024 // ~90 MB ceiling for smooth iPad mini memory use
+    }
+
+    /// Returns a cached bitmap for `pdfPageIndex` at approximately `scale`,
+    /// or triggers an async render and returns nil until ready (caller can
+    /// fall back to direct vector draw or a lower-res cached image).
+    func cachedImage(for pdfPageIndex: Int, scale: CGFloat, onReady: @escaping () -> Void) -> UIImage? {
+        guard pdfPageIndex >= 0, pdfPageIndex < pageCount else { return nil }
+        // Quantize scale into clean buckets so tiny pinch deltas reuse the cache.
+        let bucket: CGFloat
+        if scale <= 1.15 { bucket = 1.0 }
+        else if scale <= 1.75 { bucket = 1.5 }
+        else if scale <= 2.5 { bucket = 2.0 }
+        else { bucket = 3.0 }
+
+        let key = "\(pdfPageIndex)@\(bucket)"
+        if let exact = cache.object(forKey: key as NSString) {
+            return exact
+        }
+
+        // Kick off async render for the desired bucket if not already running.
+        lock.lock()
+        let shouldStart = inFlight.insert(key).inserted
+        lock.unlock()
+        if shouldStart {
+            renderQueue.async { [weak self] in
+                guard let self else { return }
+                let image = self.renderImage(for: pdfPageIndex, scale: bucket)
+                if let image {
+                    let cost = Int(image.size.width * image.scale * image.size.height * image.scale * 4)
+                    self.cache.setObject(image, forKey: key as NSString, cost: cost)
+                }
+                self.lock.lock()
+                self.inFlight.remove(key)
+                self.lock.unlock()
+                DispatchQueue.main.async(execute: onReady)
+            }
+        }
+
+        // While the desired bucket renders, return any other cached resolution for instant display.
+        for fallback in [1.5, 2.0, 1.0, 3.0] where fallback != bucket {
+            if let hit = cache.object(forKey: "\(pdfPageIndex)@\(fallback)" as NSString) {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    func drawPage(_ pdfPageIndex: Int, in ctx: CGContext, target: CGRect = CGRect(origin: .zero, size: PageLayout.pageSize)) {
+        lock.lock()
+        let page = document?.page(at: pdfPageIndex + 1)
+        lock.unlock()
+        guard let page else { return }
+        Self.draw(page, in: ctx, target: target)
+    }
+
+    private func renderImage(for pdfPageIndex: Int, scale: CGFloat) -> UIImage? {
+        let size = PageLayout.pageSize
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        format.opaque = true
+        format.preferredRange = .standard
+        return UIGraphicsImageRenderer(size: size, format: format).image { rendererCtx in
+            let cg = rendererCtx.cgContext
+            cg.setFillColor(UIColor.white.cgColor)
+            cg.fill(CGRect(origin: .zero, size: size))
+            drawPage(pdfPageIndex, in: cg, target: CGRect(origin: .zero, size: size))
+        }
+    }
+
+    // MARK: Static helpers (thumbnails, export, Live)
+
+    /// Returns the number of pages in the PDF at `url`, or 0 if unreadable/encrypted.
+    static func pageCount(of url: URL) -> Int {
+        guard let doc = CGPDFDocument(url as CFURL) else { return 0 }
+        return doc.isUnlocked ? doc.numberOfPages : 0
+    }
+
+    /// Returns whether the PDF at `url` requires a password.
+    static func isEncrypted(_ url: URL) -> Bool {
+        guard let doc = CGPDFDocument(url as CFURL) else { return false }
+        return !doc.isUnlocked
+    }
+
+    /// Draws one 0-based PDF page directly from `url` into a flipped UIKit `CGContext`.
+    static func drawDirect(pageIndex: Int, from url: URL, in ctx: CGContext,
+                           target: CGRect = CGRect(origin: .zero, size: PageLayout.pageSize)) {
+        guard let doc = CGPDFDocument(url as CFURL),
+              let page = doc.page(at: pageIndex + 1) else {
+            return
+        }
+        draw(page, in: ctx, target: target)
+    }
+
+    /// Draws a `CGPDFPage` aspect-fit and centered into `target`, assuming a flipped
+    /// UIKit coordinate system (`(0,0)` top-left, `+y` downward).
+    static func draw(_ page: CGPDFPage, in ctx: CGContext, target: CGRect) {
+        var box = page.getBoxRect(.cropBox)
+        if box.isEmpty || box.isNull { box = page.getBoxRect(.mediaBox) }
+        guard box.width > 0, box.height > 0 else { return }
+
+        let rotation = ((page.rotationAngle % 360) + 360) % 360
+        let rotated = rotation == 90 || rotation == 270
+        let dispW = rotated ? box.height : box.width
+        let dispH = rotated ? box.width : box.height
+
+        let fit = min(target.width / dispW, target.height / dispH)
+        let drawW = dispW * fit
+        let drawH = dispH * fit
+        let dest = CGRect(x: target.minX + (target.width - drawW) / 2,
+                          y: target.minY + (target.height - drawH) / 2,
+                          width: drawW,
+                          height: drawH)
+
+        ctx.saveGState()
+        // White page background so transparent PDFs don't show paper lines/desk through them.
+        ctx.setFillColor(UIColor.white.cgColor)
+        ctx.fill(dest)
+        ctx.clip(to: dest)
+
+        // Flip local destination rect to PDF bottom-left coordinates.
+        ctx.translateBy(x: dest.minX, y: dest.maxY)
+        ctx.scaleBy(x: 1, y: -1)
+        let localRect = CGRect(origin: .zero, size: dest.size)
+        let transform = page.getDrawingTransform(.cropBox, rect: localRect, rotate: 0, preserveAspectRatio: true)
+        ctx.concatenate(transform)
+        ctx.interpolationQuality = .high
+        ctx.drawPDFPage(page)
+        ctx.restoreGState()
+    }
+}

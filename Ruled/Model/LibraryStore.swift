@@ -9,6 +9,8 @@ import UIKit
 ///     RuledLibrary/
 ///       library.json            folders + note metadata
 ///       Notes/<id>.drawing      PencilKit ink, one file per note
+///       PDFs/<id>.pdf           optional imported PDF background per note
+///       Stickies/<id>.json      optional collapsible Post-It notes per note
 ///       Thumbnails/<id>.png     first-page preview for the library grid
 final class LibraryStore: ObservableObject {
     @Published private(set) var index = LibraryIndex()
@@ -17,6 +19,8 @@ final class LibraryStore: ObservableObject {
 
     let rootURL: URL
     let notesURL: URL
+    let pdfsURL: URL
+    let stickiesURL: URL
     let thumbnailsURL: URL
     private var indexURL: URL { rootURL.appendingPathComponent("library.json") }
     private let ioQueue = DispatchQueue(label: "ruled.library.io", qos: .utility)
@@ -25,8 +29,10 @@ final class LibraryStore: ObservableObject {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         self.rootURL = rootURL ?? docs.appendingPathComponent("RuledLibrary", isDirectory: true)
         notesURL = self.rootURL.appendingPathComponent("Notes", isDirectory: true)
+        pdfsURL = self.rootURL.appendingPathComponent("PDFs", isDirectory: true)
+        stickiesURL = self.rootURL.appendingPathComponent("Stickies", isDirectory: true)
         thumbnailsURL = self.rootURL.appendingPathComponent("Thumbnails", isDirectory: true)
-        for dir in [self.rootURL, notesURL, thumbnailsURL] {
+        for dir in [self.rootURL, notesURL, pdfsURL, stickiesURL, thumbnailsURL] {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
         load()
@@ -209,6 +215,26 @@ final class LibraryStore: ObservableObject {
         persist()
     }
 
+    func setPaperColor(_ color: PaperColor, for id: UUID) {
+        guard let i = index.notes.firstIndex(where: { $0.id == id }), index.notes[i].paperColor != color else { return }
+        index.notes[i].paperColor = color
+        index.notes[i].modified = Date()
+        persist()
+    }
+
+    func setPDFPageMap(_ map: [Int?]?, for id: UUID) {
+        guard let i = index.notes.firstIndex(where: { $0.id == id }), index.notes[i].pdfPageMap != map else { return }
+        index.notes[i].pdfPageMap = map
+        index.notes[i].modified = Date()
+        persist()
+    }
+
+    func setBookmarkedPages(_ pages: Set<Int>, for id: UUID) {
+        guard let i = index.notes.firstIndex(where: { $0.id == id }), index.notes[i].bookmarkedPages != pages else { return }
+        index.notes[i].bookmarkedPages = pages
+        persist()
+    }
+
     func moveNote(_ id: UUID, to folderID: UUID?) {
         guard let i = index.notes.firstIndex(where: { $0.id == id }) else { return }
         index.notes[i].folderID = folderID
@@ -232,10 +258,16 @@ final class LibraryStore: ObservableObject {
         copy.modified = Date()
         index.notes.append(copy)
         persist()
-        let pairs = [(drawingURL(for: id), drawingURL(for: copy.id)),
-                     (thumbnailURL(for: id), thumbnailURL(for: copy.id))]
+        var pairs = [(drawingURL(for: id), drawingURL(for: copy.id)),
+                     (thumbnailURL(for: id), thumbnailURL(for: copy.id)),
+                     (stickiesURL(for: id), stickiesURL(for: copy.id))]
+        if original.hasPDF {
+            pairs.append((pdfURL(for: id), pdfURL(for: copy.id)))
+        }
         ioQueue.async { [weak self] in
-            for (from, to) in pairs { try? FileManager.default.copyItem(at: from, to: to) }
+            for (from, to) in pairs where FileManager.default.fileExists(atPath: from.path) {
+                try? FileManager.default.copyItem(at: from, to: to)
+            }
             DispatchQueue.main.async { self?.thumbnailVersions[copy.id, default: 0] += 1 }
         }
         return copy
@@ -304,10 +336,103 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    // MARK: Ink
+    // MARK: Ink, PDF & Stickies
 
     func drawingURL(for id: UUID) -> URL { notesURL.appendingPathComponent("\(id.uuidString).drawing") }
+    func pdfURL(for id: UUID) -> URL { pdfsURL.appendingPathComponent("\(id.uuidString).pdf") }
+    func stickiesURL(for id: UUID) -> URL { stickiesURL.appendingPathComponent("\(id.uuidString).json") }
     func thumbnailURL(for id: UUID) -> URL { thumbnailsURL.appendingPathComponent("\(id.uuidString).png") }
+
+    enum PDFImportError: LocalizedError {
+        case unreadable
+        case encrypted
+        case tooManyPages(Int)
+
+        var errorDescription: String? {
+            switch self {
+            case .unreadable: return "This PDF couldn’t be opened."
+            case .encrypted: return "Password-protected PDFs aren’t supported yet."
+            case .tooManyPages(let count):
+                return "This PDF has \(count) pages; a note can hold up to \(PageLayout.maxPages) pages."
+            }
+        }
+    }
+
+    /// Copies a user-picked PDF into `RuledLibrary/PDFs/` and creates a new note
+    /// backed by its pages (one note page per PDF page).
+    func importPDF(from sourceURL: URL, title: String? = nil, in folderID: UUID?,
+                   completion: @escaping (Result<NoteMeta, PDFImportError>) -> Void) {
+        let folderID = existing(folderID)
+        let newID = UUID()
+        let destURL = pdfURL(for: newID)
+        let thumbURL = thumbnailURL(for: newID)
+        let fallbackTitle = sourceURL.deletingPathExtension().lastPathComponent
+        let chosenTitle = cleaned(title ?? fallbackTitle, fallback: "Imported PDF")
+
+        ioQueue.async { [weak self] in
+            let scoped = sourceURL.startAccessingSecurityScopedResource()
+            defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
+
+            if PDFBackdrop.isEncrypted(sourceURL) {
+                DispatchQueue.main.async { completion(.failure(.encrypted)) }
+                return
+            }
+            let pages = PDFBackdrop.pageCount(of: sourceURL)
+            guard pages > 0 else {
+                DispatchQueue.main.async { completion(.failure(.unreadable)) }
+                return
+            }
+            guard pages <= PageLayout.maxPages else {
+                DispatchQueue.main.async { completion(.failure(.tooManyPages(pages))) }
+                return
+            }
+            do {
+                try? FileManager.default.removeItem(at: destURL)
+                try FileManager.default.copyItem(at: sourceURL, to: destURL)
+            } catch {
+                DispatchQueue.main.async { completion(.failure(.unreadable)) }
+                return
+            }
+            if let png = Self.renderThumbnail(for: PKDrawing(), style: .blank, paperColor: .white,
+                                              pdfURL: destURL, pdfPageIndex: 0).pngData() {
+                try? png.write(to: thumbURL, options: .atomic)
+            }
+            let pageMap: [Int?] = (0..<pages).map { Optional($0) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let note = NoteMeta(id: newID, title: chosenTitle, folderID: self.existing(folderID),
+                                    pageCount: pages, paperStyle: .blank, paperColor: .white,
+                                    hasPDF: true, pdfPageMap: pageMap)
+                self.index.notes.append(note)
+                self.touchFolder(note.folderID)
+                self.persist()
+                self.thumbnailVersions[newID, default: 0] += 1
+                completion(.success(note))
+            }
+        }
+    }
+
+    func loadStickies(for id: UUID) -> [StickyNote] {
+        guard let data = try? Data(contentsOf: stickiesURL(for: id)),
+              let notes = try? JSONDecoder().decode([StickyNote].self, from: data) else {
+            return []
+        }
+        return notes
+    }
+
+    func saveStickies(_ stickies: [StickyNote], for id: UUID) {
+        let url = stickiesURL(for: id)
+        ioQueue.async {
+            if stickies.isEmpty {
+                try? FileManager.default.removeItem(at: url)
+                return
+            }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            guard let data = try? encoder.encode(stickies) else { return }
+            try? data.write(to: url, options: .atomic)
+        }
+    }
 
     func loadDrawing(for id: UUID) -> PKDrawing {
         guard let data = try? Data(contentsOf: drawingURL(for: id)),
@@ -315,20 +440,45 @@ final class LibraryStore: ObservableObject {
         return drawing
     }
 
-    /// Saves ink off the main thread, updates metadata and refreshes the thumbnail.
-    func saveDrawing(_ drawing: PKDrawing, pageCount: Int, for id: UUID) {
-        let style = note(id)?.paperStyle ?? .lined
+    /// Saves ink (and optionally updated stickies / PDF page map) off the main
+    /// thread, updates metadata, and refreshes the library thumbnail.
+    func saveDrawing(_ drawing: PKDrawing, pageCount: Int, for id: UUID,
+                     stickies: [StickyNote]? = nil, pdfPageMap: [Int?]? = nil) {
+        let meta = note(id)
+        let style = meta?.paperStyle ?? .lined
+        let paperColor = meta?.paperColor ?? .white
+        let activeMap = pdfPageMap ?? meta?.pdfPageMap
+        let hasPDF = meta?.hasPDF ?? false
+        let pdfFileURL: URL? = hasPDF ? pdfURL(for: id) : nil
+        let firstPDFPage: Int? = (hasPDF && activeMap != nil && !(activeMap?.isEmpty ?? true)) ? activeMap?[0] : nil
+        let firstPageStickies = stickies?.filter { $0.pageIndex == 0 } ?? []
+
         if let i = index.notes.firstIndex(where: { $0.id == id }) {
             index.notes[i].modified = Date()
             index.notes[i].pageCount = pageCount
+            if let pdfPageMap { index.notes[i].pdfPageMap = pdfPageMap }
             touchFolder(index.notes[i].folderID)
             persist()
         }
         let drawingURL = drawingURL(for: id)
         let thumbURL = thumbnailURL(for: id)
+        let stickyURL = stickiesURL(for: id)
         ioQueue.async { [weak self] in
             try? drawing.dataRepresentation().write(to: drawingURL, options: .atomic)
-            if let png = Self.renderThumbnail(for: drawing, style: style).pngData() {
+            if let stickies {
+                if stickies.isEmpty {
+                    try? FileManager.default.removeItem(at: stickyURL)
+                } else {
+                    let encoder = JSONEncoder()
+                    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                    if let data = try? encoder.encode(stickies) {
+                        try? data.write(to: stickyURL, options: .atomic)
+                    }
+                }
+            }
+            if let png = Self.renderThumbnail(for: drawing, style: style, paperColor: paperColor,
+                                              pdfURL: pdfFileURL, pdfPageIndex: firstPDFPage,
+                                              stickies: firstPageStickies).pngData() {
                 try? png.write(to: thumbURL, options: .atomic)
             }
             DispatchQueue.main.async {
@@ -338,8 +488,11 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    /// First page, paper and ink, about 280pt wide.
-    static func renderThumbnail(for drawing: PKDrawing, style: PaperStyle) -> UIImage {
+    /// First page, paper/PDF, ink, and sticky notes, about 280pt wide.
+    static func renderThumbnail(for drawing: PKDrawing, style: PaperStyle,
+                                paperColor: PaperColor = .white,
+                                pdfURL: URL? = nil, pdfPageIndex: Int? = nil,
+                                stickies: [StickyNote] = []) -> UIImage {
         let width: CGFloat = 280
         let scale = width / PageLayout.pageSize.width
         let size = CGSize(width: width, height: PageLayout.pageSize.height * scale)
@@ -353,8 +506,17 @@ final class LibraryStore: ObservableObject {
         }
         return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
             ctx.cgContext.scaleBy(x: scale, y: scale)
-            PaperRenderer.drawPaper(in: ctx.cgContext, style: style, lineWidth: 1.5)
+            if let pdfURL, let pdfPageIndex {
+                ctx.cgContext.setFillColor(paperColor.uiColor.cgColor)
+                ctx.cgContext.fill(CGRect(origin: .zero, size: PageLayout.pageSize))
+                PDFBackdrop.drawDirect(pageIndex: pdfPageIndex, from: pdfURL, in: ctx.cgContext)
+            } else {
+                PaperRenderer.drawPaper(in: ctx.cgContext, style: style, color: paperColor, lineWidth: 1.5)
+            }
             ink?.draw(in: CGRect(origin: .zero, size: PageLayout.pageSize))
+            for sticky in stickies {
+                sticky.drawInExportContext(ctx.cgContext)
+            }
         }
     }
 
@@ -411,7 +573,7 @@ final class LibraryStore: ObservableObject {
 
     private func removeFiles(for ids: [UUID]) {
         NoteViewState.forget(ids)
-        let urls = ids.flatMap { [drawingURL(for: $0), thumbnailURL(for: $0)] }
+        let urls = ids.flatMap { [drawingURL(for: $0), pdfURL(for: $0), stickiesURL(for: $0), thumbnailURL(for: $0)] }
         ioQueue.async {
             for url in urls { try? FileManager.default.removeItem(at: url) }
         }

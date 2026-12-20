@@ -3,7 +3,7 @@ import SwiftUI
 import UIKit
 
 enum EditorTool: String {
-    case pen, highlighter, eraser, box
+    case pen, highlighter, eraser, box, space, laser
 }
 
 /// Pixel erases only what the eraser passes over; object removes whole strokes.
@@ -30,7 +30,7 @@ struct EraserSize: Identifiable, Equatable {
 }
 
 enum ExportFormat {
-    case pdf, png
+    case pdf, pdfClean, png
 }
 
 struct PenColor: Identifiable, Equatable {
@@ -64,8 +64,6 @@ struct PenWidth: Identifiable, Equatable {
 
 /// The highlighter's own colours and widths, and how see-through its ink is.
 enum Highlighter {
-    /// Opacity of highlighter ink, from 0 (invisible) to 1 (solid). This is
-    /// the one number to tune if highlights look too faint or hide the writing.
     static let opacity: CGFloat = 0.5
 
     static let palette: [PenColor] = [
@@ -76,8 +74,6 @@ enum Highlighter {
         PenColor(id: "orange", name: "Orange", uiColor: UIColor(red: 1.00, green: 0.62, blue: 0.16, alpha: 1)),
     ]
 
-    // Much wider than the pen's: a highlight goes over a line of writing,
-    // and the lines are ruled 32 points apart.
     static let widths: [PenWidth] = [
         PenWidth(id: 0, name: "Fine", points: 10, dot: 7),
         PenWidth(id: 1, name: "Medium", points: 16, dot: 11),
@@ -91,10 +87,16 @@ final class NoteEditorModel: ObservableObject {
     let noteID: UUID
     let store: LibraryStore
     let initialDrawing: PKDrawing
+    let initialStickies: [StickyNote]
+    let hasPDF: Bool
+    let pdfURL: URL?
 
     @Published var title: String
     @Published var tool: EditorTool = .pen {
         didSet { if tool == .pen || tool == .highlighter { lastInkTool = tool } }
+    }
+    @Published var selectionMode: SelectionMode {
+        didSet { defaults.set(selectionMode.rawValue, forKey: Keys.selectionMode) }
     }
     @Published var colorIndex: Int { didSet { defaults.set(colorIndex, forKey: Keys.color) } }
     @Published var widthIndex: Int { didSet { defaults.set(widthIndex, forKey: Keys.width) } }
@@ -113,13 +115,37 @@ final class NoteEditorModel: ObservableObject {
             canvas?.paperStyleDidChange()
         }
     }
+    @Published var paperColor: PaperColor {
+        didSet {
+            guard paperColor != oldValue else { return }
+            store.setPaperColor(paperColor, for: noteID)
+            canvas?.paperStyleDidChange()
+        }
+    }
     @Published var fingerDrawing: Bool { didSet { defaults.set(fingerDrawing, forKey: Keys.finger) } }
+
+    // Natural pen gestures
+    @Published var scribbleToErase: Bool { didSet { defaults.set(scribbleToErase, forKey: Keys.scribbleToErase) } }
+    @Published var circleToLasso: Bool { didSet { defaults.set(circleToLasso, forKey: Keys.circleToLasso) } }
+    @Published var shapeSnapping: Bool { didSet { defaults.set(shapeSnapping, forKey: Keys.shapeSnapping) } }
+
+    // Visibility & overlays
+    @Published var annotationsHidden = false
+    @Published var stickiesHidden = false
+    @Published var stickyCount: Int
+    @Published var stickyDefaultColor: StickyColor = .yellow
+
+    // PDF map & bookmarks
+    var pdfPageMap: [Int?]?
+    @Published var bookmarkedPages: Set<Int>
 
     @Published var pageCount: Int
     @Published var currentPage = 1
     @Published var canUndo = false
     @Published var canRedo = false
     @Published var exportProgress: Double?
+    /// Transient subtle status toast ("Erased", "Snapped Circle", etc.).
+    @Published var statusToast: String?
     /// Window-space frame of the share button, used to anchor the share sheet popover.
     var shareButtonFrame: CGRect = .zero
 
@@ -135,10 +161,13 @@ final class NoteEditorModel: ObservableObject {
         static let width = "pen.width"
         static let highlighterColor = "highlighter.color"
         static let highlighterWidth = "highlighter.width"
-        // A fresh key so everyone starts on the pixel eraser.
         static let eraserMode = "eraser.mode.v2"
         static let eraserSize = "eraser.size"
         static let finger = "draw.withFinger"
+        static let selectionMode = "selection.mode"
+        static let scribbleToErase = "gesture.scribbleToErase"
+        static let circleToLasso = "gesture.circleToLasso"
+        static let shapeSnapping = "gesture.shapeSnapping"
     }
 
     init(note: NoteMeta, store: LibraryStore) {
@@ -146,10 +175,21 @@ final class NoteEditorModel: ObservableObject {
         self.store = store
         title = note.title
         paperStyle = note.paperStyle
+        paperColor = note.paperColor
+        hasPDF = note.hasPDF
+        pdfURL = note.hasPDF ? store.pdfURL(for: note.id) : nil
+        pdfPageMap = note.pdfPageMap
+        bookmarkedPages = note.bookmarkedPages
+
         let drawing = store.loadDrawing(for: note.id)
         initialDrawing = drawing
-        pageCount = max(note.pageCount, PageLayout.pagesNeeded(for: drawing.bounds))
+        let stickies = store.loadStickies(for: note.id)
+        initialStickies = stickies
+        stickyCount = stickies.count
+        let minPages = max(note.pageCount, note.pdfPageMap?.count ?? 1)
+        pageCount = max(minPages, PageLayout.pagesNeeded(for: drawing.bounds))
 
+        selectionMode = SelectionMode(rawValue: defaults.string(forKey: Keys.selectionMode) ?? "") ?? .lasso
         colorIndex = min(defaults.integer(forKey: Keys.color), PenColor.palette.count - 1)
         widthIndex = min(defaults.object(forKey: Keys.width) as? Int ?? 1, PenWidth.all.count - 1)
         highlighterColorIndex = min(defaults.integer(forKey: Keys.highlighterColor), Highlighter.palette.count - 1)
@@ -157,6 +197,9 @@ final class NoteEditorModel: ObservableObject {
                                     Highlighter.widths.count - 1)
         eraserMode = EraserMode(rawValue: defaults.string(forKey: Keys.eraserMode) ?? "") ?? .pixel
         eraserSizeIndex = min(defaults.object(forKey: Keys.eraserSize) as? Int ?? 1, EraserSize.all.count - 1)
+        scribbleToErase = defaults.object(forKey: Keys.scribbleToErase) as? Bool ?? true
+        circleToLasso = defaults.object(forKey: Keys.circleToLasso) as? Bool ?? true
+        shapeSnapping = defaults.object(forKey: Keys.shapeSnapping) as? Bool ?? true
         #if targetEnvironment(simulator)
         let fingerDefault = true // the simulator has no Pencil
         #else
@@ -170,6 +213,26 @@ final class NoteEditorModel: ObservableObject {
     var highlighterColor: PenColor { Highlighter.palette[highlighterColorIndex] }
     var highlighterWidth: PenWidth { Highlighter.widths[highlighterWidthIndex] }
     var eraserSize: EraserSize { EraserSize.all[eraserSizeIndex] }
+
+    var isCurrentPageBookmarked: Bool {
+        bookmarkedPages.contains(currentPage - 1)
+    }
+
+    func pdfPageIndex(for notePage: Int) -> Int? {
+        guard hasPDF, let map = pdfPageMap, notePage >= 0, notePage < map.count else { return nil }
+        return map[notePage]
+    }
+
+    func toggleCurrentPageBookmark() {
+        let index = currentPage - 1
+        if bookmarkedPages.contains(index) {
+            bookmarkedPages.remove(index)
+        } else {
+            bookmarkedPages.insert(index)
+        }
+        store.setBookmarkedPages(bookmarkedPages, for: noteID)
+        showToast(bookmarkedPages.contains(index) ? "Page bookmarked" : "Bookmark removed")
+    }
 
     func select(color index: Int) {
         colorIndex = index
@@ -201,10 +264,27 @@ final class NoteEditorModel: ObservableObject {
         tool = .eraser
     }
 
+    func select(selectionMode mode: SelectionMode) {
+        selectionMode = mode
+        tool = .box
+    }
+
     /// Apple Pencil double-tap: flip between the eraser and the pen or
     /// highlighter, whichever was in use last.
     func toggleEraser() {
         tool = tool == .eraser ? lastInkTool : .eraser
+    }
+
+    /// Back to the pen or highlighter, after a tool that is used once.
+    func backToInk() {
+        tool = lastInkTool
+    }
+
+    func showToast(_ message: String) {
+        statusToast = message
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.25) { [weak self] in
+            if self?.statusToast == message { self?.statusToast = nil }
+        }
     }
 
     func rename(to newTitle: String) {

@@ -5,15 +5,18 @@ import UIKit
 /// current scroll offset and zoom, so lines stay crisp at any zoom and memory
 /// stays at one screen's worth no matter how many pages the note has.
 ///
-/// It must not live inside the PKCanvasView: PencilKit rebuilds its ink tiles
-/// after zoom and rotation and can insert them beneath any view placed there,
-/// which hides the ink.
+/// For PDF-backed notes, pages mapped to a PDF page render asynchronously via
+/// `PDFBackdrop`'s bitmap cache so scrolling stays smooth while staying sharp
+/// as you pinch to zoom.
 final class PaperBackgroundView: UIView {
     var zoomScale: CGFloat = 1
     /// The canvas's content offset (its bounds origin), in zoomed points.
     var contentOrigin: CGPoint = .zero
     var pageCount: Int = 1
     var style: PaperStyle = .lined
+    var paperColor: PaperColor = .white
+    var pdfBackdrop: PDFBackdrop?
+    var pdfPageMap: [Int?]?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -26,11 +29,16 @@ final class PaperBackgroundView: UIView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     /// Matches the canvas's scroll position and zoom, then redraws.
-    func update(contentOrigin: CGPoint, zoomScale: CGFloat, pageCount: Int, style: PaperStyle) {
+    func update(contentOrigin: CGPoint, zoomScale: CGFloat, pageCount: Int,
+                style: PaperStyle, paperColor: PaperColor = .white,
+                pdfBackdrop: PDFBackdrop? = nil, pdfPageMap: [Int?]? = nil) {
         self.contentOrigin = contentOrigin
         self.zoomScale = zoomScale
         self.pageCount = pageCount
         self.style = style
+        self.paperColor = paperColor
+        self.pdfBackdrop = pdfBackdrop
+        self.pdfPageMap = pdfPageMap
         setNeedsDisplay()
     }
 
@@ -44,6 +52,9 @@ final class PaperBackgroundView: UIView {
         let first = PageLayout.pageIndex(atY: visibleTop - PageLayout.pageStride)
         let last = min(pageCount - 1, PageLayout.pageIndex(atY: visibleBottom))
         guard first <= last else { return }
+
+        let displayScale = z * max(1, traitCollection.displayScale)
+        let pageRectLocal = CGRect(origin: .zero, size: PageLayout.pageSize)
 
         for index in first...last {
             let page = PageLayout.pageRect(index)
@@ -63,7 +74,25 @@ final class PaperBackgroundView: UIView {
             ctx.clip(to: onScreen)
             ctx.translateBy(x: onScreen.minX, y: onScreen.minY)
             ctx.scaleBy(x: z, y: z)
-            PaperRenderer.drawPaper(in: ctx, style: style, lineWidth: max(0.6 / z, 1))
+
+            if let backdrop = pdfBackdrop,
+               let map = pdfPageMap, index >= 0, index < map.count,
+               let pdfPageIndex = map[index] {
+                ctx.setFillColor(paperColor.uiColor.cgColor)
+                ctx.fill(pageRectLocal)
+                if let image = backdrop.cachedImage(for: pdfPageIndex, scale: displayScale, onReady: { [weak self] in
+                    self?.setNeedsDisplay()
+                }) {
+                    image.draw(in: pageRectLocal)
+                } else {
+                    // Instant white placeholder while async render finishes (avoids scroll hitch).
+                    ctx.setFillColor(UIColor.white.cgColor)
+                    ctx.fill(pageRectLocal)
+                }
+            } else {
+                PaperRenderer.drawPaper(in: ctx, style: style, color: paperColor, lineWidth: max(0.6 / z, 1))
+            }
+
             ctx.restoreGState()
         }
     }

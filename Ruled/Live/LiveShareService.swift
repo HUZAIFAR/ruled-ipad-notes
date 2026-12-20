@@ -8,11 +8,14 @@ struct LiveSnapshot {
     let noteID: UUID
     let title: String
     let style: PaperStyle
+    var paperColor: PaperColor = .white
     let drawing: PKDrawing
     let pageCount: Int
     /// 1-based.
     let currentPage: Int
     let editedAt: Date
+    var pdfURL: URL? = nil
+    var pdfPageMap: [Int?]? = nil
 }
 
 /// Where Live gets the open note from: the editor.
@@ -477,8 +480,13 @@ final class LiveShareService: ObservableObject {
     private func sendPage(_ page: Int, of snapshot: LiveSnapshot, fingerprint: String,
                           over connection: LiveConnection) async throws {
         let drawing = snapshot.drawing, style = snapshot.style
+        let paperColor = snapshot.paperColor
+        let pdfURL = snapshot.pdfURL
+        let idx = page - 1
+        let pdfPageIndex: Int? = (pdfURL != nil && snapshot.pdfPageMap != nil && idx >= 0 && idx < snapshot.pdfPageMap!.count) ? snapshot.pdfPageMap![idx] : nil
         let png = await Task.detached(priority: .userInitiated) {
-            NoteExporter.pagePNG(page - 1, of: drawing, style: style)
+            NoteExporter.pagePNG(idx, of: drawing, style: style, paperColor: paperColor,
+                                 pdfURL: pdfURL, pdfPageIndex: pdfPageIndex)
         }.value
         let reply = try await connection.request(["type": "page", "index": page, "fingerprint": fingerprint],
                                                  payload: png, timeout: 20)

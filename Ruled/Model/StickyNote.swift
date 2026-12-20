@@ -1,0 +1,183 @@
+import Foundation
+import UIKit
+import SwiftUI
+
+/// Pastel colors for collapsible Post-It / sticky notes.
+enum StickyColor: String, Codable, CaseIterable, Identifiable {
+    case yellow, pink, blue, green, purple, orange
+
+    var id: String { rawValue }
+
+    var label: String {
+        rawValue.capitalized
+    }
+
+    var backgroundUI: UIColor {
+        switch self {
+        case .yellow: return UIColor(red: 1.00, green: 0.95, blue: 0.62, alpha: 1)
+        case .pink:   return UIColor(red: 1.00, green: 0.80, blue: 0.87, alpha: 1)
+        case .blue:   return UIColor(red: 0.74, green: 0.89, blue: 1.00, alpha: 1)
+        case .green:  return UIColor(red: 0.76, green: 0.94, blue: 0.76, alpha: 1)
+        case .purple: return UIColor(red: 0.88, green: 0.80, blue: 0.99, alpha: 1)
+        case .orange: return UIColor(red: 1.00, green: 0.85, blue: 0.68, alpha: 1)
+        }
+    }
+
+    var headerUI: UIColor {
+        switch self {
+        case .yellow: return UIColor(red: 0.97, green: 0.88, blue: 0.42, alpha: 1)
+        case .pink:   return UIColor(red: 0.97, green: 0.67, blue: 0.78, alpha: 1)
+        case .blue:   return UIColor(red: 0.56, green: 0.80, blue: 0.97, alpha: 1)
+        case .green:  return UIColor(red: 0.58, green: 0.86, blue: 0.58, alpha: 1)
+        case .purple: return UIColor(red: 0.78, green: 0.66, blue: 0.96, alpha: 1)
+        case .orange: return UIColor(red: 0.97, green: 0.74, blue: 0.50, alpha: 1)
+        }
+    }
+
+    var accentUI: UIColor {
+        switch self {
+        case .yellow: return UIColor(red: 0.68, green: 0.54, blue: 0.04, alpha: 1)
+        case .pink:   return UIColor(red: 0.72, green: 0.22, blue: 0.40, alpha: 1)
+        case .blue:   return UIColor(red: 0.14, green: 0.42, blue: 0.74, alpha: 1)
+        case .green:  return UIColor(red: 0.16, green: 0.50, blue: 0.20, alpha: 1)
+        case .purple: return UIColor(red: 0.42, green: 0.24, blue: 0.72, alpha: 1)
+        case .orange: return UIColor(red: 0.74, green: 0.38, blue: 0.06, alpha: 1)
+        }
+    }
+
+    var color: Color { Color(uiColor: headerUI) }
+}
+
+/// A collapsible Post-It note placed on a specific page of a note.
+/// Coordinates (`x`, `y`, `width`, `height`) are in page-local `PageLayout`
+/// points (0…744 × 0…1052), so inserting/deleting pages shifts `pageIndex`
+/// cleanly and every sticky stays pinned to the right spot on its page.
+struct StickyNote: Codable, Identifiable, Equatable {
+    static let defaultSize = CGSize(width: 230, height: 185)
+    static let minSize = CGSize(width: 140, height: 100)
+    static let maxSize = CGSize(width: 560, height: 640)
+    static let collapsedSize: CGFloat = 38
+
+    var id = UUID()
+    var pageIndex: Int
+    var x: CGFloat
+    var y: CGFloat
+    var width: CGFloat = StickyNote.defaultSize.width
+    var height: CGFloat = StickyNote.defaultSize.height
+    var title: String = ""
+    var text: String = ""
+    var color: StickyColor = .yellow
+    var isCollapsed: Bool = false
+    var modified: Date = Date()
+
+    /// Bounding rect in full canvas drawing coordinates when expanded.
+    var expandedCanvasRect: CGRect {
+        let page = PageLayout.pageRect(pageIndex)
+        return CGRect(x: page.minX + x, y: page.minY + y, width: width, height: height)
+    }
+
+    /// Clamps the note's top-left corner inside its page so it can't get lost off-screen.
+    mutating func clampToPage() {
+        let w = isCollapsed ? Self.collapsedSize : width
+        let h = isCollapsed ? Self.collapsedSize : height
+        width = min(max(width, Self.minSize.width), Self.maxSize.width)
+        height = min(max(height, Self.minSize.height), Self.maxSize.height)
+        x = min(max(x, 8), max(8, PageLayout.pageSize.width - w - 8))
+        y = min(max(y, 8), max(8, PageLayout.pageSize.height - h - 8))
+    }
+
+    /// Draws an expanded sticky note into a CoreGraphics context in page-local coordinates (for PDF/PNG export).
+    func drawInExportContext(_ ctx: CGContext) {
+        guard !isCollapsed else {
+            // Draw a subtle folded-corner badge at the collapsed position so readers see there is a note.
+            let s: CGFloat = 22
+            let rect = CGRect(x: x, y: y, width: s, height: s)
+            ctx.saveGState()
+            let path = UIBezierPath(roundedRect: rect, cornerRadius: 4)
+            ctx.setFillColor(color.backgroundUI.cgColor)
+            ctx.addPath(path.cgPath)
+            ctx.fillPath()
+            ctx.setStrokeColor(color.accentUI.withAlphaComponent(0.55).cgColor)
+            ctx.setLineWidth(1)
+            ctx.addPath(path.cgPath)
+            ctx.strokePath()
+            // Horizontal tiny lines suggesting text.
+            ctx.setStrokeColor(color.accentUI.withAlphaComponent(0.75).cgColor)
+            ctx.setLineWidth(1.2)
+            for row in 0..<3 {
+                let ly = rect.minY + 6 + CGFloat(row) * 4.5
+                ctx.move(to: CGPoint(x: rect.minX + 4, y: ly))
+                ctx.addLine(to: CGPoint(x: rect.maxX - (row == 2 ? 7 : 4), y: ly))
+            }
+            ctx.strokePath()
+            ctx.restoreGState()
+            return
+        }
+
+        let rect = CGRect(x: x, y: y, width: width, height: height)
+        let headerH: CGFloat = 26
+        let corner: CGFloat = 8
+
+        ctx.saveGState()
+        // Shadow
+        ctx.setShadow(offset: CGSize(width: 0, height: 2), blur: 6, color: UIColor(white: 0, alpha: 0.16).cgColor)
+        let cardPath = UIBezierPath(roundedRect: rect, cornerRadius: corner)
+        ctx.setFillColor(color.backgroundUI.cgColor)
+        ctx.addPath(cardPath.cgPath)
+        ctx.fillPath()
+        ctx.setShadow(offset: .zero, blur: 0, color: nil)
+
+        // Header strip
+        ctx.saveGState()
+        ctx.addPath(cardPath.cgPath)
+        ctx.clip()
+        ctx.setFillColor(color.headerUI.cgColor)
+        ctx.fill(CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: headerH))
+        ctx.restoreGState()
+
+        // Border
+        ctx.setStrokeColor(color.accentUI.withAlphaComponent(0.28).cgColor)
+        ctx.setLineWidth(1)
+        ctx.addPath(cardPath.cgPath)
+        ctx.strokePath()
+
+        // Title & body text (using UIKit string drawing in flipped context)
+        UIGraphicsPushContext(ctx)
+        if !title.isEmpty {
+            let titleAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 12, weight: .semibold),
+                .foregroundColor: UIColor(white: 0.14, alpha: 0.9),
+            ]
+            let titleRect = CGRect(x: rect.minX + 10, y: rect.minY + 5, width: rect.width - 20, height: 16)
+            (title as NSString).draw(in: titleRect, withAttributes: titleAttrs)
+        }
+        if !text.isEmpty {
+            let bodyAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 13, weight: .regular),
+                .foregroundColor: UIColor(white: 0.12, alpha: 1),
+            ]
+            let bodyRect = CGRect(x: rect.minX + 10, y: rect.minY + headerH + 8,
+                                  width: rect.width - 20, height: rect.height - headerH - 16)
+            (text as NSString).draw(in: bodyRect, withAttributes: bodyAttrs)
+        }
+        UIGraphicsPopContext()
+        ctx.restoreGState()
+    }
+}
+
+extension StickyNote {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        pageIndex = try c.decodeIfPresent(Int.self, forKey: .pageIndex) ?? 0
+        x = try c.decodeIfPresent(CGFloat.self, forKey: .x) ?? 40
+        y = try c.decodeIfPresent(CGFloat.self, forKey: .y) ?? 40
+        width = try c.decodeIfPresent(CGFloat.self, forKey: .width) ?? Self.defaultSize.width
+        height = try c.decodeIfPresent(CGFloat.self, forKey: .height) ?? Self.defaultSize.height
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        color = (try? c.decodeIfPresent(StickyColor.self, forKey: .color)) ?? .yellow
+        isCollapsed = try c.decodeIfPresent(Bool.self, forKey: .isCollapsed) ?? false
+        modified = try c.decodeIfPresent(Date.self, forKey: .modified) ?? Date()
+    }
+}

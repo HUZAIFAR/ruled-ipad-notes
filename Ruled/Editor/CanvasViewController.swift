@@ -1,33 +1,47 @@
 import Combine
 import PencilKit
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 
 /// One PencilKit canvas for the whole note. It scrolls and zooms itself; the
-/// lined pages are drawn by `PaperBackgroundView` behind the ink.
+/// lined paper or PDF pages are drawn by `PaperBackgroundView` behind the ink,
+/// and collapsible Post-It notes float in `StickyNotesOverlay` above it.
 final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPencilInteractionDelegate {
     let model: NoteEditorModel
     let canvasView: PKCanvasView = CatchingCanvasView()
     private let paperView = PaperBackgroundView()
+    private let pdfBackdrop: PDFBackdrop?
     private lazy var selection = BoxSelection(host: self)
+    private lazy var space = InsertSpace(host: self)
+    private lazy var stickyOverlay = StickyNotesOverlay(host: self)
+    private lazy var laser = LaserPointer(host: self)
+    private let holdObserver = ShapeHoldObserver()
     private let noteUndoManager = UndoManager()
+    private let lightHaptic = UIImpactFeedbackGenerator(style: .light)
 
     private var cancellables = Set<AnyCancellable>()
     private var lastLayoutWidth: CGFloat = 0
-    /// False until the first layout has put the note back where it was left.
-    /// Saving the position before then would overwrite it with the top.
     private var positionRestored = false
     private var isLoading = true
+    private var isApplyingInternalChange = false
     private var hasUnsavedChanges = false
     private var saveWork: DispatchWorkItem?
     private var lastPencilTap = Date.distantPast
-    /// When the ink last changed, reported to the Mac by Live.
     private var lastEdit = Date()
+
+    /// Previous stroke snapshot used to detect single-stroke natural pen gestures
+    /// (Scribble to Erase, Circle to Lasso, Hold to Snap Shape).
+    private var previousDrawing = PKDrawing()
+    /// Holds the real drawing safely while `model.annotationsHidden` is true.
+    private var hiddenDrawing: PKDrawing?
+    private var wasAnnotationsHidden = false
+    /// Avoids calling `selection.clear()` inside `applyTool()` during an automatic Circle-to-Lasso switch.
+    private var preservingCircleSelection = false
 
     init(model: NoteEditorModel) {
         self.model = model
+        self.pdfBackdrop = model.pdfURL.flatMap { PDFBackdrop(url: $0) }
         super.init(nibName: nil, bundle: nil)
-        // A box move or page edit keeps two whole copies of the note for undo;
-        // without a limit a long session holds hundreds of them.
         noteUndoManager.levelsOfUndo = 50
     }
 
@@ -37,11 +51,24 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
     var zoomScale: CGFloat { canvasView.zoomScale }
 
+    /// Always returns the real ink drawing, even when annotations are hidden.
+    var activeDrawing: PKDrawing {
+        hiddenDrawing ?? canvasView.drawing
+    }
+
+    var currentStickies: [StickyNote] {
+        stickyOverlay.notes
+    }
+
+    var backdrop: PDFBackdrop? {
+        pdfBackdrop
+    }
+
     // MARK: Lifecycle
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        overrideUserInterfaceStyle = .light // ink must stay dark on white paper
+        overrideUserInterfaceStyle = .light // ink must stay dark on light paper
         view.backgroundColor = PaperRenderer.deskColor
 
         canvasView.frame = view.bounds
@@ -53,19 +80,34 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         canvasView.showsHorizontalScrollIndicator = false
         canvasView.bouncesZoom = true
         canvasView.drawing = model.initialDrawing
+        previousDrawing = model.initialDrawing
         canvasView.delegate = self
         lastEdit = model.store.note(model.noteID)?.modified ?? Date()
-        // The paper sits behind the transparent canvas, not inside it (see PaperBackgroundView).
+
+        // Paper / PDF sits behind the transparent canvas.
         paperView.frame = view.bounds
         paperView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(paperView)
         view.addSubview(canvasView)
 
+        // Collapsible sticky notes sit above the canvas as a passthrough overlay.
+        stickyOverlay.frame = view.bounds
+        stickyOverlay.setNotes(model.initialStickies)
+        stickyOverlay.onChange = { [weak self] notes, actionName in
+            self?.handleStickiesChanged(notes, actionName: actionName)
+        }
+        view.addSubview(stickyOverlay)
+
         let pencil = UIPencilInteraction()
         pencil.delegate = self
         view.addInteraction(pencil)
 
+        FingerSelection.turnOff(in: canvasView)
         selection.install(on: canvasView)
+        space.install(on: canvasView)
+        space.onFinish = { [weak self] in self?.model.backToInk() }
+        laser.install(on: canvasView)
+        holdObserver.install(on: canvasView)
         bindModel()
         observeUndo()
 
@@ -93,13 +135,11 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        stickyOverlay.dismissKeyboard()
         flushSave()
         LiveShareService.shared.detach(self)
     }
 
-    /// Fit the page width to the screen. On rotation keep the same relative
-    /// zoom and the same spot of the note at the top of the screen. The first
-    /// layout opens the note where it was last showing (the top if it is new).
     private func relayoutForWidth(_ width: CGFloat) {
         let firstLayout = lastLayoutWidth == 0
         let oldFit = firstLayout ? 1 : lastLayoutWidth / PageLayout.canvasWidth
@@ -117,14 +157,9 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         canvasView.contentOffset = CGPoint(x: -canvasView.contentInset.left,
                                            y: min(maxY, max(0, topY * canvasView.zoomScale)))
         positionRestored = true
-        // A note that opens part-way down is also a programmatic jump.
         if !firstLayout || canvasView.contentOffset.y > 0 { refreshInkTiles() }
     }
 
-    /// After a programmatic zoom change (rotation) PencilKit only redraws its ink
-    /// tiles at the new scale once the scroll position changes. At the top of a
-    /// note the position doesn't change, so some ink would stay blank until the
-    /// next scroll. Nudging the offset by a point and back forces the redraw.
     private func refreshInkTiles() {
         DispatchQueue.main.async { [weak self] in
             guard let canvas = self?.canvasView else { return }
@@ -143,7 +178,6 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         if canvasView.contentSize != size {
             canvasView.contentSize = size
         }
-        // Center the pages horizontally when zoomed out past the screen width.
         let side = max(0, (canvasView.bounds.width - size.width) / 2)
         if canvasView.contentInset.left != side {
             canvasView.contentInset = UIEdgeInsets(top: 0, left: side, bottom: 0, right: side)
@@ -151,11 +185,17 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     }
 
     private func refreshPaper() {
-        paperView.update(contentOrigin: canvasView.bounds.origin, zoomScale: canvasView.zoomScale,
-                         pageCount: model.pageCount, style: model.paperStyle)
+        paperView.update(contentOrigin: canvasView.bounds.origin,
+                         zoomScale: canvasView.zoomScale,
+                         pageCount: model.pageCount,
+                         style: model.paperStyle,
+                         paperColor: model.paperColor,
+                         pdfBackdrop: pdfBackdrop,
+                         pdfPageMap: model.pdfPageMap)
         selection.layout()
+        stickyOverlay.layoutNotes()
 
-        let centerY = (canvasView.bounds.midY) / max(canvasView.zoomScale, 0.01)
+        let centerY = canvasView.bounds.midY / max(canvasView.zoomScale, 0.01)
         let page = min(model.pageCount, PageLayout.pageIndex(atY: centerY) + 1)
         if page != model.currentPage {
             model.currentPage = page
@@ -163,13 +203,12 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         }
     }
 
-    // MARK: Tools
+    // MARK: Tools & Visibility
 
     private func bindModel() {
-        // @Published fires before the value changes, so apply on the next pass
-        // of the main queue and read the settled values from the model.
         let changes: [AnyPublisher<Void, Never>] = [
             model.$tool.map { _ in () }.eraseToAnyPublisher(),
+            model.$selectionMode.map { _ in () }.eraseToAnyPublisher(),
             model.$colorIndex.map { _ in () }.eraseToAnyPublisher(),
             model.$widthIndex.map { _ in () }.eraseToAnyPublisher(),
             model.$highlighterColorIndex.map { _ in () }.eraseToAnyPublisher(),
@@ -177,6 +216,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             model.$eraserMode.map { _ in () }.eraseToAnyPublisher(),
             model.$eraserSizeIndex.map { _ in () }.eraseToAnyPublisher(),
             model.$fingerDrawing.map { _ in () }.eraseToAnyPublisher(),
+            model.$annotationsHidden.map { _ in () }.eraseToAnyPublisher(),
+            model.$stickiesHidden.map { _ in () }.eraseToAnyPublisher(),
         ]
         Publishers.MergeMany(changes)
             .receive(on: DispatchQueue.main)
@@ -190,6 +231,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     }
 
     private func applyTool() {
+        applyAnnotationsVisibility()
+
         let tool = model.tool
         canvasView.drawingPolicy = model.fingerDrawing ? .anyInput : .pencilOnly
         switch tool {
@@ -203,10 +246,33 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         case .eraser:
             let type: PKEraserTool.EraserType = model.eraserMode == .pixel ? .bitmap : .vector
             canvasView.tool = PKEraserTool(type, width: Self.clamp(model.eraserSize.points, to: type.validWidthRange))
-        case .box:
+        case .box, .space, .laser:
             break
         }
-        setBoxMode(tool == .box, finger: model.fingerDrawing)
+        setTouchMode(tool, finger: model.fingerDrawing)
+    }
+
+    private func applyAnnotationsVisibility() {
+        let hide = model.annotationsHidden
+        stickyOverlay.areHidden = hide || model.stickiesHidden
+        guard hide != wasAnnotationsHidden else { return }
+        wasAnnotationsHidden = hide
+
+        isApplyingInternalChange = true
+        if hide {
+            selection.clear()
+            stickyOverlay.dismissKeyboard()
+            hiddenDrawing = canvasView.drawing
+            canvasView.drawing = PKDrawing()
+            previousDrawing = PKDrawing()
+        } else {
+            let restored = hiddenDrawing ?? PKDrawing()
+            hiddenDrawing = nil
+            canvasView.drawing = restored
+            previousDrawing = restored
+            refreshInkTiles()
+        }
+        isApplyingInternalChange = false
     }
 
     private static func clamp(_ value: CGFloat, to range: ClosedRange<CGFloat>) -> CGFloat {
@@ -214,16 +280,19 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         return min(max(value, range.lowerBound), range.upperBound)
     }
 
-    /// In box mode PencilKit stops drawing and the box gesture takes the Pencil
-    /// (or one finger when finger drawing is on). PencilKit's own scroll gesture
-    /// is left alone: it only ever takes fingers, needing one finger in
-    /// Pencil-only mode and two when finger drawing is on, so scrolling keeps
-    /// working either way.
-    private func setBoxMode(_ on: Bool, finger: Bool) {
-        canvasView.drawingGestureRecognizer.isEnabled = !on
-        selection.isEnabled = on
+    private func setTouchMode(_ tool: EditorTool, finger: Bool) {
+        let inkAllowed = !model.annotationsHidden && (tool == .pen || tool == .highlighter || tool == .eraser)
+        canvasView.drawingGestureRecognizer.isEnabled = inkAllowed
+        selection.mode = model.selectionMode
+        selection.isEnabled = !model.annotationsHidden && tool == .box
         selection.allowsFinger = finger
-        if !on { selection.clear() }
+        space.isEnabled = !model.annotationsHidden && tool == .space
+        space.allowsFinger = finger
+        laser.isEnabled = tool == .laser
+        laser.allowsFinger = finger
+        holdObserver.allowsFinger = finger
+        if tool != .box && !preservingCircleSelection { selection.clear() }
+        preservingCircleSelection = false
     }
 
     // MARK: Apple Pencil double-tap
@@ -238,19 +307,29 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     }
 
     private func handlePencilTap() {
-        // Guard against both delegate methods firing for the same tap.
         guard Date().timeIntervalSince(lastPencilTap) > 0.25 else { return }
         lastPencilTap = Date()
         model.toggleEraser()
     }
 
-    // MARK: Drawing changes
+    // MARK: Drawing changes & natural pen gestures
 
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
-        guard !isLoading else { return }
+        guard !isLoading, !isApplyingInternalChange else { return }
         if !selection.isCommitting && !selection.isDragging {
             selection.clear()
         }
+
+        // Handle natural pen gestures when a single new ink stroke completes.
+        if !model.annotationsHidden,
+           !selection.isCommitting,
+           !selection.isDragging,
+           (model.tool == .pen || model.tool == .highlighter),
+           tryHandleNaturalGesture(on: canvasView.drawing) {
+            return
+        }
+
+        previousDrawing = canvasView.drawing
         growPagesIfNeeded()
         scheduleSave()
         lastEdit = Date()
@@ -258,35 +337,191 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         DispatchQueue.main.async { [weak self] in self?.updateUndoState() }
     }
 
+    /// Returns true if the newly drawn stroke was consumed by Shape Snap,
+    /// Scribble-to-Erase, or Circle-to-Lasso.
+    private func tryHandleNaturalGesture(on newDrawing: PKDrawing) -> Bool {
+        let oldStrokes = previousDrawing.strokes
+        let newStrokes = newDrawing.strokes
+        guard newStrokes.count == oldStrokes.count + 1, let candidate = newStrokes.last else {
+            return false
+        }
+        let baseDrawing = PKDrawing(strokes: oldStrokes)
+        let holdDuration = holdObserver.consumeLastHoldDuration()
+
+        // 1. Hold-to-Snap Shape (highest priority when the user deliberately held still)
+        if model.shapeSnapping && holdDuration >= ShapeHoldObserver.snapThreshold {
+            if let snapped = PenGestures.recognizeShape(from: candidate) {
+                let replaced = PKDrawing(strokes: oldStrokes + [snapped])
+                lightHaptic.impactOccurred()
+                model.showToast("Shape snapped")
+                commitDrawingOnly(replaced, previous: baseDrawing, actionName: "Snap Shape")
+                return true
+            }
+        }
+
+        // 2. Scribble to Erase
+        if model.scribbleToErase,
+           let hits = PenGestures.detectScribble(stroke: candidate, in: oldStrokes) {
+            let hitSet = Set(hits)
+            let kept = oldStrokes.enumerated().filter { !hitSet.contains($0.offset) }.map(\.element)
+            let flashRect = candidate.renderBounds.insetBy(dx: -8, dy: -8)
+            showErasePuff(at: flashRect)
+            lightHaptic.impactOccurred()
+            model.showToast("Erased \(hits.count == 1 ? "stroke" : "\(hits.count) strokes")")
+            commitDrawingOnly(PKDrawing(strokes: kept), previous: baseDrawing, actionName: "Scribble Erase")
+            return true
+        }
+
+        // 3. Circle to Lasso
+        if model.circleToLasso,
+           let match = PenGestures.detectLassoLoop(stroke: candidate, in: oldStrokes) {
+            lightHaptic.impactOccurred()
+            let savedRing = newDrawing
+            isApplyingInternalChange = true
+            canvasView.drawing = baseDrawing
+            previousDrawing = baseDrawing
+            isApplyingInternalChange = false
+
+            preservingCircleSelection = true
+            model.tool = .box
+            selection.selectFromCircleGesture(indices: match.enclosedIndices) { [weak self] in
+                guard let self else { return }
+                self.commitDrawingOnly(savedRing, previous: baseDrawing, actionName: "Keep Circle")
+            }
+            model.showToast("Selected \(match.enclosedIndices.count == 1 ? "1 stroke" : "\(match.enclosedIndices.count) strokes")")
+            return true
+        }
+
+        return false
+    }
+
+    private func commitDrawingOnly(_ newDrawing: PKDrawing, previous: PKDrawing, actionName: String) {
+        isApplyingInternalChange = true
+        commit(newDrawing, previous: previous, actionName: actionName)
+        isApplyingInternalChange = false
+        previousDrawing = newDrawing
+    }
+
+    private func showErasePuff(at rect: CGRect) {
+        let z = zoomScale
+        let origin = canvasView.bounds.origin
+        let screenRect = CGRect(x: rect.minX * z - origin.x,
+                                y: rect.minY * z - origin.y,
+                                width: max(28, rect.width * z),
+                                height: max(28, rect.height * z))
+        let puff = UIView(frame: screenRect)
+        puff.backgroundColor = UIColor.systemGray3.withAlphaComponent(0.32)
+        puff.layer.cornerRadius = min(screenRect.width, screenRect.height) * 0.45
+        puff.isUserInteractionEnabled = false
+        view.insertSubview(puff, aboveSubview: canvasView)
+        UIView.animate(withDuration: 0.24, delay: 0, options: [.curveEaseOut], animations: {
+            puff.alpha = 0
+            puff.transform = CGAffineTransform(scaleX: 1.25, y: 1.25)
+        }, completion: { _ in puff.removeFromSuperview() })
+    }
+
     private func growPagesIfNeeded() {
-        let needed = PageLayout.pagesNeeded(for: canvasView.drawing.bounds)
+        let needed = PageLayout.pagesNeeded(for: activeDrawing.bounds)
         guard needed > model.pageCount else { return }
         model.pageCount = needed
+        if var map = model.pdfPageMap {
+            while map.count < needed { map.append(nil) }
+            model.pdfPageMap = map
+            model.store.setPDFPageMap(map, for: model.noteID)
+        }
         updateContentSize()
         refreshPaper()
     }
 
-    /// Replaces the whole drawing as one undoable step (box moves, deletes, page edits).
-    func commit(_ newDrawing: PKDrawing, previous: PKDrawing, pageCount: Int? = nil, previousPageCount: Int? = nil, actionName: String) {
+    /// Replaces the drawing (and optionally page count, PDF page map, stickies,
+    /// and bookmarks) as one undoable step.
+    func commit(_ newDrawing: PKDrawing,
+                previous: PKDrawing,
+                pageCount: Int? = nil,
+                previousPageCount: Int? = nil,
+                pdfPageMap: [Int?]? = nil,
+                previousPDFPageMap: [Int?]? = nil,
+                stickies: [StickyNote]? = nil,
+                previousStickies: [StickyNote]? = nil,
+                actionName: String) {
         let oldPages = previousPageCount ?? model.pageCount
         let newPages = pageCount ?? model.pageCount
+        let oldMap = previousPDFPageMap ?? model.pdfPageMap
+        let newMap = pdfPageMap ?? model.pdfPageMap
+        let oldStickies = previousStickies ?? stickyOverlay.notes
+        let newStickies = stickies ?? stickyOverlay.notes
+
         noteUndoManager.registerUndo(withTarget: self) { target in
-            target.commit(previous, previous: newDrawing, pageCount: oldPages, previousPageCount: newPages, actionName: actionName)
+            target.commit(previous,
+                          previous: newDrawing,
+                          pageCount: oldPages,
+                          previousPageCount: newPages,
+                          pdfPageMap: oldMap,
+                          previousPDFPageMap: newMap,
+                          stickies: oldStickies,
+                          previousStickies: newStickies,
+                          actionName: actionName)
         }
         noteUndoManager.setActionName(actionName)
+
         if newPages != model.pageCount {
             model.pageCount = newPages
             updateContentSize()
-            // With a page gone the note may now end above where it was showing.
             let maxY = max(0, canvasView.contentSize.height - canvasView.bounds.height)
             if canvasView.contentOffset.y > maxY { canvasView.contentOffset.y = maxY }
         }
-        canvasView.drawing = newDrawing
+        if model.pdfPageMap != newMap {
+            model.pdfPageMap = newMap
+            model.store.setPDFPageMap(newMap, for: model.noteID)
+        }
+        if stickyOverlay.notes != newStickies {
+            stickyOverlay.setNotes(newStickies)
+            model.stickyCount = newStickies.count
+            model.store.saveStickies(newStickies, for: model.noteID)
+        }
+
+        isApplyingInternalChange = true
+        if model.annotationsHidden {
+            hiddenDrawing = newDrawing
+        } else {
+            canvasView.drawing = newDrawing
+        }
+        previousDrawing = newDrawing
+        isApplyingInternalChange = false
+
         refreshPaper()
         scheduleSave()
         updateUndoState()
         lastEdit = Date()
         LiveShareService.shared.noteDidChange()
+    }
+
+    // MARK: Sticky notes
+
+    private func handleStickiesChanged(_ notes: [StickyNote], actionName: String?) {
+        model.stickyCount = notes.count
+        model.store.saveStickies(notes, for: model.noteID)
+        scheduleSave()
+        LiveShareService.shared.noteDidChange()
+    }
+
+    func addStickyNote(color: StickyColor? = nil) {
+        if model.annotationsHidden { model.annotationsHidden = false }
+        if model.stickiesHidden { model.stickiesHidden = false }
+        let z = max(zoomScale, 0.01)
+        let centerCanvas = CGPoint(x: canvasView.bounds.midX / z, y: canvasView.bounds.midY / z)
+        let page = min(max(0, PageLayout.pageIndex(atY: centerCanvas.y)), model.pageCount - 1)
+        let pageRect = PageLayout.pageRect(page)
+        let localPoint = CGPoint(x: centerCanvas.x - pageRect.minX, y: centerCanvas.y - pageRect.minY)
+        _ = stickyOverlay.addNote(on: page, at: localPoint, color: color ?? model.stickyDefaultColor)
+    }
+
+    func collapseAllStickies() {
+        stickyOverlay.collapseAll()
+    }
+
+    func expandAllStickies() {
+        stickyOverlay.expandAll()
     }
 
     // MARK: Commands from the toolbar
@@ -303,7 +538,12 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         updateUndoState()
     }
 
-    /// Redraws the paper and re-saves so the library thumbnail picks up the new style.
+    func selectAll() {
+        if model.annotationsHidden { model.annotationsHidden = false }
+        model.tool = .box
+        selection.selectAll()
+    }
+
     func paperStyleDidChange() {
         refreshPaper()
         scheduleSave()
@@ -313,6 +553,11 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     func addPage() {
         guard model.pageCount < PageLayout.maxPages else { return }
         model.pageCount += 1
+        if var map = model.pdfPageMap {
+            map.append(nil)
+            model.pdfPageMap = map
+            model.store.setPDFPageMap(map, for: model.noteID)
+        }
         updateContentSize()
         refreshPaper()
         scrollToPage(model.pageCount - 1, animated: true)
@@ -325,7 +570,6 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         let y = index == 0 ? 0 : (PageLayout.pageRect(index).minY - PageLayout.pageGap / 2) * z
         let maxY = max(0, canvasView.contentSize.height - canvasView.bounds.height)
         canvasView.setContentOffset(CGPoint(x: canvasView.contentOffset.x, y: min(max(0, y), maxY)), animated: animated)
-        // An animated jump is saved when its animation ends.
         if !animated { savePosition() }
     }
 
@@ -333,20 +577,20 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         scrollToPage(0, animated: true)
     }
 
-    /// The last page with writing on it. Ruled keeps a blank page after the
-    /// writing, so the very last page is rarely where you left off.
     func goToLastPage() {
-        let ink = canvasView.drawing.bounds
+        let ink = activeDrawing.bounds
         let last = model.pageCount - 1
-        let page = ink.isNull || ink.isEmpty ? last : min(last, PageLayout.pageIndex(atY: ink.maxY))
-        scrollToPage(page, animated: true)
+        if model.hasPDF {
+            scrollToPage(last, animated: true)
+        } else {
+            let page = ink.isNull || ink.isEmpty ? last : min(last, PageLayout.pageIndex(atY: ink.maxY))
+            scrollToPage(page, animated: true)
+        }
     }
 
-    /// Adds a blank page after page `index` and pushes later pages down. A
-    /// stroke belongs to the page that holds its middle, as in `deletePage`.
     func insertPage(after index: Int) {
         guard model.pageCount < PageLayout.maxPages else { return }
-        let old = canvasView.drawing
+        let old = activeDrawing
         let shift = CGAffineTransform(translationX: 0, y: PageLayout.pageStride)
         let strokes = old.strokes.map { stroke -> PKStroke in
             guard PageLayout.pageIndex(atY: stroke.renderBounds.midY) > index else { return stroke }
@@ -354,19 +598,39 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             s.transform = s.transform.concatenating(shift)
             return s
         }
+
+        var newMap = model.pdfPageMap
+        if var map = newMap {
+            while map.count < model.pageCount { map.append(nil) }
+            map.insert(nil, at: min(index + 1, map.count))
+            newMap = map
+        }
+
+        let oldStickies = stickyOverlay.notes
+        let newStickies = oldStickies.map { note -> StickyNote in
+            var copy = note
+            if copy.pageIndex > index { copy.pageIndex += 1 }
+            return copy
+        }
+
         selection.clear()
-        commit(PKDrawing(strokes: strokes), previous: old, pageCount: model.pageCount + 1, actionName: "Insert Page")
+        commit(PKDrawing(strokes: strokes),
+               previous: old,
+               pageCount: model.pageCount + 1,
+               pdfPageMap: newMap,
+               previousPDFPageMap: model.pdfPageMap,
+               stickies: newStickies,
+               previousStickies: oldStickies,
+               actionName: "Insert Page")
         scrollToPage(index + 1, animated: true)
     }
 
-    /// Removes the page in the middle of the screen and pulls later pages up.
     func deleteCurrentPage() {
         deletePage(model.currentPage - 1)
     }
 
-    /// Removes page `index` with its ink and pulls later pages up.
     func deletePage(_ index: Int) {
-        let old = canvasView.drawing
+        let old = activeDrawing
         let shift = CGAffineTransform(translationX: 0, y: -PageLayout.pageStride)
         var kept: [PKStroke] = []
         for stroke in old.strokes {
@@ -376,9 +640,40 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             if page > index { s.transform = s.transform.concatenating(shift) }
             kept.append(s)
         }
+
+        var newMap = model.pdfPageMap
+        if var map = newMap, index >= 0, index < map.count {
+            map.remove(at: index)
+            if map.isEmpty { map = [nil] }
+            newMap = map
+        }
+
+        let oldStickies = stickyOverlay.notes
+        let newStickies = oldStickies.compactMap { note -> StickyNote? in
+            if note.pageIndex == index { return nil }
+            var copy = note
+            if copy.pageIndex > index { copy.pageIndex -= 1 }
+            return copy
+        }
+
+        // Shift bookmarks
+        let shiftedBookmarks = Set(model.bookmarkedPages.compactMap { p -> Int? in
+            if p == index { return nil }
+            return p > index ? p - 1 : p
+        })
+        model.bookmarkedPages = shiftedBookmarks
+        model.store.setBookmarkedPages(shiftedBookmarks, for: model.noteID)
+
         let pages = max(1, model.pageCount - 1)
         selection.clear()
-        commit(PKDrawing(strokes: kept), previous: old, pageCount: pages, actionName: "Delete Page")
+        commit(PKDrawing(strokes: kept),
+               previous: old,
+               pageCount: pages,
+               pdfPageMap: newMap,
+               previousPDFPageMap: model.pdfPageMap,
+               stickies: newStickies,
+               previousStickies: oldStickies,
+               actionName: "Delete Page")
     }
 
     // MARK: Undo state
@@ -415,7 +710,11 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         saveWork = nil
         guard hasUnsavedChanges, !selection.isDragging else { return }
         hasUnsavedChanges = false
-        model.store.saveDrawing(canvasView.drawing, pageCount: model.pageCount, for: model.noteID)
+        model.store.saveDrawing(activeDrawing,
+                                pageCount: model.pageCount,
+                                for: model.noteID,
+                                stickies: stickyOverlay.notes,
+                                pdfPageMap: model.pdfPageMap)
     }
 
     // MARK: Scrolling & zooming
@@ -428,9 +727,6 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         updateContentSize()
         refreshPaper()
     }
-
-    // The position is saved whenever scrolling or zooming settles, not only on
-    // close: reinstalling the app from Xcode kills it without any warning.
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
         if !decelerate { savePosition() }
@@ -448,8 +744,6 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         savePosition()
     }
 
-    /// Remembers the top of the viewport in drawing coordinates, so the note
-    /// reopens here whatever the zoom or rotation was.
     private func savePosition() {
         guard positionRestored else { return }
         NoteViewState.save(canvasView.contentOffset.y / max(canvasView.zoomScale, 0.01), for: model.noteID)
@@ -460,10 +754,16 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     func share(_ format: ExportFormat) {
         guard model.exportProgress == nil else { return }
         selection.clear()
+        stickyOverlay.dismissKeyboard()
         flushSave()
-        let drawing = canvasView.drawing
+        let drawing = format == .pdfClean ? PKDrawing() : activeDrawing
+        let stickies = format == .pdfClean ? [] : stickyOverlay.notes
         let title = model.title
         let style = model.paperStyle
+        let paperColor = model.paperColor
+        let pdfURL = model.pdfURL
+        let pdfPageMap = model.pdfPageMap
+        let pageCount = model.pageCount
         model.exportProgress = 0
         let model = self.model
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -473,8 +773,26 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             let urls: [URL]
             do {
                 switch format {
-                case .pdf: urls = [try NoteExporter.makePDF(drawing: drawing, title: title, style: style, progress: progress)]
-                case .png: urls = try NoteExporter.makePNGs(drawing: drawing, title: title, style: style, progress: progress)
+                case .pdf, .pdfClean:
+                    urls = [try NoteExporter.makePDF(drawing: drawing,
+                                                     title: title,
+                                                     style: style,
+                                                     paperColor: paperColor,
+                                                     pdfURL: pdfURL,
+                                                     pdfPageMap: pdfPageMap,
+                                                     stickies: stickies,
+                                                     pageCount: model.hasPDF ? pageCount : nil,
+                                                     progress: progress)]
+                case .png:
+                    urls = try NoteExporter.makePNGs(drawing: drawing,
+                                                     title: title,
+                                                     style: style,
+                                                     paperColor: paperColor,
+                                                     pdfURL: pdfURL,
+                                                     pdfPageMap: pdfPageMap,
+                                                     stickies: stickies,
+                                                     pageCount: model.hasPDF ? pageCount : nil,
+                                                     progress: progress)
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -518,21 +836,100 @@ extension CanvasViewController: LiveNoteSource {
     var liveNoteID: UUID { model.noteID }
 
     func liveSnapshot() -> LiveSnapshot? {
-        // Mid-drag, the moving strokes are out of the drawing (shown as a picture).
         guard !selection.isDragging else { return nil }
-        return LiveSnapshot(noteID: model.noteID, title: model.title, style: model.paperStyle,
-                            drawing: canvasView.drawing, pageCount: model.pageCount,
+        return LiveSnapshot(noteID: model.noteID,
+                            title: model.title,
+                            style: model.paperStyle,
+                            paperColor: model.paperColor,
+                            drawing: activeDrawing,
+                            pageCount: model.pageCount,
                             currentPage: max(1, min(model.currentPage, model.pageCount)),
-                            editedAt: lastEdit)
+                            editedAt: lastEdit,
+                            pdfURL: model.pdfURL,
+                            pdfPageMap: model.pdfPageMap)
+    }
+}
+
+// MARK: - Passive Hold Observer (for Hold-to-Snap Shapes)
+
+/// Observes how long the Pencil stays stationary at the end of a stroke without
+/// ever blocking PencilKit's drawing, scrolling, or zooming gestures.
+private final class ShapeHoldObserver: NSObject, UIGestureRecognizerDelegate {
+    static let snapThreshold: CFTimeInterval = 0.36
+    private let recognizer = PassiveTouchObserver()
+
+    var allowsFinger = false {
+        didSet {
+            let types: [UITouch.TouchType] = allowsFinger ? [.pencil, .direct] : [.pencil]
+            recognizer.allowedTouchTypes = types.map { NSNumber(value: $0.rawValue) }
+        }
+    }
+
+    func install(on canvas: PKCanvasView) {
+        recognizer.delegate = self
+        recognizer.cancelsTouchesInView = false
+        recognizer.delaysTouchesBegan = false
+        recognizer.delaysTouchesEnded = false
+        canvas.addGestureRecognizer(recognizer)
+        allowsFinger = false
+    }
+
+    func consumeLastHoldDuration() -> CFTimeInterval {
+        recognizer.consumeHoldDuration()
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        true
+    }
+}
+
+private final class PassiveTouchObserver: UIGestureRecognizer {
+    private var lastMovePoint: CGPoint?
+    private var stillSince: CFTimeInterval = 0
+    private var completedHoldDuration: CFTimeInterval = 0
+
+    func consumeHoldDuration() -> CFTimeInterval {
+        let d = completedHoldDuration
+        completedHoldDuration = 0
+        return d
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let touch = touches.first, let view else { return }
+        lastMovePoint = touch.location(in: view)
+        stillSince = CACurrentMediaTime()
+        completedHoldDuration = 0
+        state = .possible
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let touch = touches.first, let view else { return }
+        let pt = touch.location(in: view)
+        if let last = lastMovePoint, hypot(pt.x - last.x, pt.y - last.y) > 5.0 {
+            lastMovePoint = pt
+            stillSince = CACurrentMediaTime()
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        completedHoldDuration = max(0, CACurrentMediaTime() - stillSince)
+        state = .failed
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        completedHoldDuration = 0
+        state = .failed
+    }
+
+    override func reset() {
+        lastMovePoint = nil
+        stillSince = 0
     }
 }
 
 // MARK: - Catching a coasting scroll
 
-/// A canvas that stops a coasting scroll the moment the Pencil (or a finger)
-/// lands, so the touch writes instead of being lost to the scroll. PencilKit
-/// won't start a stroke while the canvas is still moving, so the scroll is
-/// stopped during hit-testing, before any gesture recognizer sees the touch.
 private final class CatchingCanvasView: PKCanvasView {
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         if event?.type == .touches, isDecelerating {
@@ -541,8 +938,6 @@ private final class CatchingCanvasView: PKCanvasView {
         return super.hitTest(point, with: event)
     }
 
-    /// Halts the scroll where it is. If it was bouncing past the top or the
-    /// end of the note, it settles at the edge instead of staying overscrolled.
     private func stopCoasting() {
         let inset = adjustedContentInset
         let minX = -inset.left, minY = -inset.top

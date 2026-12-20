@@ -25,17 +25,48 @@ struct NoteEditorView: View {
                 CanvasRepresentable(model: model)
                     .ignoresSafeArea(edges: .bottom)
 
-                if showPageBadge {
-                    Text("\(model.currentPage) / \(model.pageCount)")
-                        .font(.system(size: 13, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Capsule().fill(Color.black.opacity(0.55)))
-                        .padding(.bottom, 18)
-                        .transition(.opacity)
-                        .allowsHitTesting(false)
+                VStack(spacing: 10) {
+                    if let toast = model.statusToast {
+                        Text(toast)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(Capsule().fill(Color.black.opacity(0.75)))
+                            .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                            .allowsHitTesting(false)
+                    }
+
+                    if model.annotationsHidden {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                model.annotationsHidden = false
+                            }
+                        } label: {
+                            Label("Writing hidden · Show", systemImage: "eye.slash.fill")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(Capsule().fill(Color.orange))
+                                .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    } else if showPageBadge {
+                        Text("\(model.currentPage) / \(model.pageCount)")
+                            .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(Color.black.opacity(0.55)))
+                            .transition(.opacity)
+                            .allowsHitTesting(false)
+                    }
                 }
+                .padding(.bottom, 18)
+                .animation(.easeInOut(duration: 0.18), value: model.statusToast)
+                .animation(.easeInOut(duration: 0.18), value: model.annotationsHidden)
 
                 if let progress = model.exportProgress {
                     ExportProgressView(progress: progress)
