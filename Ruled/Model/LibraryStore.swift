@@ -1,4 +1,5 @@
 import Foundation
+import os
 import PencilKit
 import UIKit
 
@@ -97,13 +98,76 @@ final class LibraryStore: ObservableObject {
         ioQueue.sync {}
     }
 
+    // MARK: Background protection
+
+    private struct PendingWork {
+        var count = 0
+        var task: UIBackgroundTaskIdentifier = .invalid
+    }
+    private let pendingWork = OSAllocatedUnfairLock(initialState: PendingWork())
+
+    /// Runs `work` on the io queue. While any queued work remains the app
+    /// holds a background task, so being sent to the background (and then
+    /// suspended) can't drop the last edit before it reaches disk.
+    private func enqueue(_ work: @escaping () -> Void) {
+        beginWork()
+        ioQueue.async { [self] in
+            work()
+            endWork()
+        }
+    }
+
+    /// Counts one piece of pending disk work, starting a background task if
+    /// none is held. Pair every call with `endWork()`.
+    private func beginWork() {
+        let needsTask = pendingWork.withLock { state -> Bool in
+            state.count += 1
+            return state.task == .invalid
+        }
+        guard needsTask else { return }
+        let task = UIApplication.shared.beginBackgroundTask(withName: "Ruled saving notes") { [weak self] in
+            self?.backgroundTimeExpired()
+        }
+        guard task != .invalid else { return }
+        let kept = pendingWork.withLock { state -> Bool in
+            guard state.task == .invalid, state.count > 0 else { return false }
+            state.task = task
+            return true
+        }
+        if !kept { UIApplication.shared.endBackgroundTask(task) }
+    }
+
+    /// Marks one piece of disk work done; ends the background task when none is left.
+    private func endWork() {
+        let finished = pendingWork.withLock { state -> UIBackgroundTaskIdentifier in
+            state.count = max(0, state.count - 1)
+            guard state.count == 0 else { return .invalid }
+            let task = state.task
+            state.task = .invalid
+            return task
+        }
+        if finished != .invalid { UIApplication.shared.endBackgroundTask(finished) }
+    }
+
+    /// The system is about to suspend the app: end the task (it must be
+    /// ended, or the app is killed). Work still queued resumes on return.
+    private func backgroundTimeExpired() {
+        let task = pendingWork.withLock { state -> UIBackgroundTaskIdentifier in
+            let task = state.task
+            state.task = .invalid
+            return task
+        }
+        if task != .invalid { UIApplication.shared.endBackgroundTask(task) }
+        NSLog("Ruled: background time ran out with saves still queued")
+    }
+
     private func persist() {
         guard !libraryLoadFailed else {
             NSLog("Ruled: not saving library.json: it couldn't be read at launch")
             return
         }
         let snapshot = index
-        ioQueue.async { [indexURL] in
+        enqueue { [indexURL] in
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             guard let data = try? encoder.encode(snapshot) else { return }
@@ -314,7 +378,7 @@ final class LibraryStore: ObservableObject {
         if original.hasPDF {
             pairs.append((pdfURL(for: id), pdfURL(for: copy.id)))
         }
-        ioQueue.async { [weak self] in
+        enqueue { [weak self] in
             for (from, to) in pairs where FileManager.default.fileExists(atPath: from.path) {
                 try? FileManager.default.copyItem(at: from, to: to)
             }
@@ -358,7 +422,7 @@ final class LibraryStore: ObservableObject {
         let sourceURLs = ids.map { self.drawingURL(for: $0) }
 
         // The io queue is serial, so any save still on its way lands first.
-        ioQueue.async { [weak self] in
+        enqueue { [weak self] in
             var merged = PKDrawing()
             var pages = 0
             for url in sourceURLs {
@@ -431,7 +495,7 @@ final class LibraryStore: ObservableObject {
         let fallbackTitle = sourceURL.deletingPathExtension().lastPathComponent
         let chosenTitle = cleaned(title ?? fallbackTitle, fallback: "Imported PDF")
 
-        ioQueue.async { [weak self] in
+        enqueue { [weak self] in
             let scoped = sourceURL.startAccessingSecurityScopedResource()
             defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
 
@@ -484,7 +548,7 @@ final class LibraryStore: ObservableObject {
 
     func saveStickies(_ stickies: [StickyNote], for id: UUID) {
         let url = stickiesURL(for: id)
-        ioQueue.async {
+        enqueue {
             if stickies.isEmpty {
                 try? FileManager.default.removeItem(at: url)
                 return
@@ -506,7 +570,7 @@ final class LibraryStore: ObservableObject {
 
     func saveTextBoxes(_ items: [PageTextBox], for id: UUID) {
         let url = textBoxesURL(for: id)
-        ioQueue.async {
+        enqueue {
             if items.isEmpty {
                 try? FileManager.default.removeItem(at: url)
                 return
@@ -529,7 +593,7 @@ final class LibraryStore: ObservableObject {
     func savePageImages(_ items: [PageImage], for id: UUID) {
         let folder = imagesFolderURL(for: id)
         let indexURL = imagesIndexURL(for: id)
-        ioQueue.async {
+        enqueue {
             if items.isEmpty {
                 try? FileManager.default.removeItem(at: indexURL)
                 return
@@ -577,7 +641,7 @@ final class LibraryStore: ObservableObject {
         guard index.notes.contains(where: { $0.id == id }) else { return }
         let folder = imagesFolderURL(for: id)
         guard let fileURL = safeChildURL(in: folder, fileName: fileName) else { return }
-        ioQueue.async {
+        enqueue {
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             if let png = Self.normalizedPNGData(from: image) {
                 try? png.write(to: fileURL, options: .atomic)
@@ -590,7 +654,7 @@ final class LibraryStore: ObservableObject {
         let folder = imagesFolderURL(for: id)
         guard let src = safeChildURL(in: folder, fileName: sourceName),
               let dst = safeChildURL(in: folder, fileName: destName) else { return }
-        ioQueue.async {
+        enqueue {
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             try? FileManager.default.removeItem(at: dst)
             try? FileManager.default.copyItem(at: src, to: dst)
@@ -599,7 +663,7 @@ final class LibraryStore: ObservableObject {
 
     func deletePageImageFile(_ fileName: String, for id: UUID) {
         guard let fileURL = safeChildURL(in: imagesFolderURL(for: id), fileName: fileName) else { return }
-        ioQueue.async {
+        enqueue {
             try? FileManager.default.removeItem(at: fileURL)
         }
     }
@@ -614,7 +678,7 @@ final class LibraryStore: ObservableObject {
 
     func saveTapes(_ items: [TapeStrip], for id: UUID) {
         let url = tapesURL(for: id)
-        ioQueue.async {
+        enqueue {
             if items.isEmpty {
                 try? FileManager.default.removeItem(at: url)
                 return
@@ -641,7 +705,7 @@ final class LibraryStore: ObservableObject {
     func saveAudioRecordings(_ items: [AudioRecording], for id: UUID) {
         let folder = audioFolderURL(for: id)
         let indexURL = audioIndexURL(for: id)
-        ioQueue.async {
+        enqueue {
             if items.isEmpty {
                 try? FileManager.default.removeItem(at: indexURL)
                 return
@@ -656,7 +720,7 @@ final class LibraryStore: ObservableObject {
 
     func deleteAudioFile(_ fileName: String, for id: UUID) {
         guard let fileURL = safeChildURL(in: audioFolderURL(for: id), fileName: fileName) else { return }
-        ioQueue.async {
+        enqueue {
             try? FileManager.default.removeItem(at: fileURL)
         }
     }
@@ -686,11 +750,10 @@ final class LibraryStore: ObservableObject {
         index.notes[i].pageCount = min(PageLayout.maxPages, max(1, pageCount))
         if let pdfPageMap { index.notes[i].pdfPageMap = pdfPageMap }
         touchFolder(index.notes[i].folderID)
-        persist()
         let drawingURL = drawingURL(for: id)
         let thumbURL = thumbnailURL(for: id)
         let stickyURL = stickiesURL(for: id)
-        ioQueue.async { [weak self] in
+        enqueue {
             try? drawing.dataRepresentation().write(to: drawingURL, options: .atomic)
             if let stickies {
                 if stickies.isEmpty {
@@ -703,6 +766,11 @@ final class LibraryStore: ObservableObject {
                     }
                 }
             }
+        }
+        // The ink lands before library.json records the page count and PDF
+        // page map that go with it.
+        persist()
+        enqueue { [weak self] in
             if let png = Self.renderThumbnail(for: drawing, style: style, paperColor: paperColor,
                                               pdfURL: pdfFileURL, pdfPageIndex: firstPDFPage,
                                               stickies: firstPageStickies).pngData() {
@@ -768,6 +836,8 @@ final class LibraryStore: ObservableObject {
     func addImportedNote(title: String, drawing: PKDrawing, pageCount: Int, style: PaperStyle,
                          created: Date?, modified: Date?, sourceID: String?, in folderID: UUID?) {
         let id = UUID()
+        beginWork()
+        defer { endWork() }
         try? drawing.dataRepresentation().write(to: drawingURL(for: id), options: .atomic)
         if let png = Self.renderThumbnail(for: drawing, style: style).pngData() {
             try? png.write(to: thumbnailURL(for: id), options: .atomic)
@@ -807,7 +877,7 @@ final class LibraryStore: ObservableObject {
         let urls = ids.flatMap { [drawingURL(for: $0), pdfURL(for: $0), stickiesURL(for: $0),
                                   textBoxesURL(for: $0), imagesFolderURL(for: $0),
                                   tapesURL(for: $0), audioFolderURL(for: $0), thumbnailURL(for: $0)] }
-        ioQueue.async {
+        enqueue {
             for url in urls { try? FileManager.default.removeItem(at: url) }
         }
     }
