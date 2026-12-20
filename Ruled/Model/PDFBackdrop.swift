@@ -19,32 +19,42 @@ struct PDFOutlineEntry: Identifiable, Hashable {
 /// (0°, 90°, 180°, 270°) so lecture slides, US Letter, and A4 PDFs all align
 /// crisply under PencilKit ink.
 ///
+/// Bitmaps are rendered by `PageRenderQueue` on its lanes; this class only
+/// owns the documents. Each lane gets its own `CGPDFDocument` so two pages can
+/// render at once without sharing one (CGPDFDocument isn't safe to draw from
+/// two threads).
+///
 /// Memory: a `CGPDFDocument` keeps every image stream it has decoded until it
 /// is released, so a scanned or photo PDF grew by ~2 MB per page visited and
-/// never shrank while the note was open. The document is therefore reopened
-/// every few renders (opening costs 1–4 ms), and dropped together with the
-/// bitmap cache on a memory warning or when the app goes to the background.
+/// never shrank while the note was open. Documents are therefore reopened
+/// every few renders (opening costs 1–4 ms), and dropped on a memory warning
+/// or when the app goes to the background.
 final class PDFBackdrop {
     let url: URL
     let pageCount: Int
 
-    /// Reopen the document after this many page renders…
+    /// Reopen a document after this many page renders…
     static let reopenEvery = 12
-    /// …or when the next page is this far from the last one rendered.
+    /// …or when the next page is this far from the last one it rendered.
     static let reopenJump = 24
+    /// Pixels per point of the quick preview shown while the sharp bitmap renders.
+    static let previewScale: CGFloat = 0.5
+    /// Longest a single full render may be expected to take; heavier pages
+    /// render at a lower scale (a 5000 pt poster page took 2.9 s at 2×).
+    static let renderTimeBudget: Double = 1.0
 
-    /// Guarded by `documentLock`; nil until the next render needs it.
-    private var document: CGPDFDocument?
-    private var rendersSinceOpen = 0
-    private var lastRenderedPage = -1
-    private let documentLock = NSLock()
+    /// One document per render lane, each used by one thread at a time.
+    private final class DocumentHandle {
+        let lock = NSLock()
+        var document: CGPDFDocument?
+        var rendersSinceOpen = 0
+        var lastPage = -1
+    }
 
-    /// Cached rendered bitmaps keyed by "\(pdfPageIndex)@\(scaleBucket)",
-    /// limited by bytes (see `PageBitmapCache`).
-    let cache = PageBitmapCache<UIImage>()
-    private let inFlightLock = NSLock()
-    private let renderQueue = DispatchQueue(label: "ruled.pdf.render", qos: .userInitiated)
-    private var inFlight = Set<String>()
+    private let handles = PageRenderQueue.Lane.allCases.map { _ in DocumentHandle() }
+    /// Measured render cost per page, in milliseconds per megapixel.
+    private var costs: [Int: Double] = [:]
+    private let costLock = NSLock()
 
     init?(url: URL) {
         self.url = url
@@ -54,12 +64,12 @@ final class PDFBackdrop {
               doc.numberOfPages > 0 else {
             return nil
         }
-        self.document = doc
         self.pageCount = doc.numberOfPages
+        handles[0].document = doc
         let center = NotificationCenter.default
-        center.addObserver(self, selector: #selector(didReceiveMemoryWarning),
+        center.addObserver(self, selector: #selector(closeDocuments),
                            name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
-        center.addObserver(self, selector: #selector(didEnterBackground),
+        center.addObserver(self, selector: #selector(closeDocuments),
                            name: UIApplication.didEnterBackgroundNotification, object: nil)
     }
 
@@ -67,97 +77,70 @@ final class PDFBackdrop {
         NotificationCenter.default.removeObserver(self)
     }
 
-    /// Returns a cached bitmap for `pdfPageIndex` at approximately `scale`,
-    /// or triggers an async render and returns nil until ready (caller can
-    /// fall back to direct vector draw or a lower-res cached image).
-    func cachedImage(for pdfPageIndex: Int, scale: CGFloat, onReady: @escaping () -> Void) -> UIImage? {
+    /// Renders `region` (page-local `PageLayout` points, default the whole
+    /// page) of a PDF page at `scale` pixels per point, on the calling thread.
+    /// Call it from `lane`'s thread only.
+    func renderBitmap(pdfPageIndex: Int, scale: CGFloat,
+                      region: CGRect = CGRect(origin: .zero, size: PageLayout.pageSize),
+                      lane: PageRenderQueue.Lane) -> CGImage? {
         guard pdfPageIndex >= 0, pdfPageIndex < pageCount else { return nil }
-        // Quantize scale into clean buckets so tiny pinch deltas reuse the cache.
-        let bucket: CGFloat
-        if scale <= 1.15 { bucket = 1.0 }
-        else if scale <= 1.75 { bucket = 1.5 }
-        else if scale <= 2.5 { bucket = 2.0 }
-        else { bucket = 3.0 }
-
-        let key = "\(pdfPageIndex)@\(bucket)"
-        if let exact = cache.object(forKey: key) {
-            return exact
+        let handle = handles[lane.rawValue]
+        handle.lock.lock()
+        defer { handle.lock.unlock() }
+        if handle.rendersSinceOpen >= Self.reopenEvery
+            || (handle.lastPage >= 0 && abs(pdfPageIndex - handle.lastPage) > Self.reopenJump) {
+            handle.document = nil
         }
+        if handle.document == nil {
+            handle.document = CGPDFDocument(url as CFURL)
+            handle.rendersSinceOpen = 0
+        }
+        handle.rendersSinceOpen += 1
+        handle.lastPage = pdfPageIndex
+        guard let page = handle.document?.page(at: pdfPageIndex + 1) else { return nil }
+        let start = CACurrentMediaTime()
+        let image = PageBitmap.render(region: region, scale: scale) { ctx in
+            Self.draw(page, in: ctx, target: CGRect(origin: .zero, size: PageLayout.pageSize))
+        }
+        // Remember what slow pages cost, to keep their next renders in budget.
+        // (Fast renders are dominated by fixed costs such as image decoding,
+        // which a per-pixel figure would overstate.)
+        let seconds = CACurrentMediaTime() - start
+        let megapixels = Double(region.width * region.height * scale * scale) / 1_000_000
+        if seconds > 0.15, megapixels > 0 {
+            costLock.lock()
+            costs[pdfPageIndex] = seconds * 1000 / megapixels
+            costLock.unlock()
+        }
+        return image
+    }
 
-        // Kick off async render for the desired bucket if not already running.
-        inFlightLock.lock()
-        let shouldStart = inFlight.insert(key).inserted
-        inFlightLock.unlock()
-        if shouldStart {
-            renderQueue.async { [weak self] in
-                guard let self else { return }
-                let image = self.renderImage(for: pdfPageIndex, scale: bucket)
-                if let image {
-                    let cost = Int(image.size.width * image.scale * image.size.height * image.scale * 4)
-                    self.cache.setObject(image, forKey: key, cost: cost)
-                }
-                self.inFlightLock.lock()
-                self.inFlight.remove(key)
-                self.inFlightLock.unlock()
-                DispatchQueue.main.async(execute: onReady)
+    /// Highest scale (pixels per point) at which rendering `area` square
+    /// points of this page should fit in `renderTimeBudget`, from what earlier
+    /// renders of the page cost; `desired` unless the page has been slow.
+    func affordableScale(for pdfPageIndex: Int, desired: CGFloat,
+                         area: CGFloat = PageLayout.pageSize.width * PageLayout.pageSize.height) -> CGFloat {
+        costLock.lock()
+        let cost = costs[pdfPageIndex]
+        costLock.unlock()
+        guard let cost, cost > 0 else { return desired }
+        let maxMegapixels = Self.renderTimeBudget * 1000 / cost
+        let maxScale = (maxMegapixels * 1_000_000 / Double(area)).squareRoot()
+        return min(desired, CGFloat(maxScale))
+    }
+
+    /// Releases the documents (and with them every image they decoded); the
+    /// next render reopens them.
+    @objc func closeDocuments() {
+        // Off the main thread: a lane in the middle of a render keeps its
+        // document until that render finishes.
+        let handles = handles
+        DispatchQueue.global(qos: .utility).async {
+            for handle in handles {
+                handle.lock.lock()
+                handle.document = nil
+                handle.lock.unlock()
             }
-        }
-
-        // While the desired bucket renders, return any other cached resolution for instant display.
-        for fallback in [1.5, 2.0, 1.0, 3.0] where fallback != bucket {
-            if let hit = cache.peek("\(pdfPageIndex)@\(fallback)") {
-                return hit
-            }
-        }
-        return nil
-    }
-
-    func drawPage(_ pdfPageIndex: Int, in ctx: CGContext, target: CGRect = CGRect(origin: .zero, size: PageLayout.pageSize)) {
-        documentLock.lock()
-        defer { documentLock.unlock() }
-        if rendersSinceOpen >= Self.reopenEvery
-            || (lastRenderedPage >= 0 && abs(pdfPageIndex - lastRenderedPage) > Self.reopenJump) {
-            document = nil
-        }
-        if document == nil {
-            document = CGPDFDocument(url as CFURL)
-            rendersSinceOpen = 0
-        }
-        rendersSinceOpen += 1
-        lastRenderedPage = pdfPageIndex
-        guard let page = document?.page(at: pdfPageIndex + 1) else { return }
-        Self.draw(page, in: ctx, target: target)
-    }
-
-    /// Releases the document (and with it every image it decoded); the next render reopens it.
-    func closeDocument() {
-        documentLock.lock()
-        document = nil
-        documentLock.unlock()
-    }
-
-    @objc private func didReceiveMemoryWarning() {
-        cache.purgeAndShrink()
-        renderQueue.async { [weak self] in self?.closeDocument() }
-    }
-
-    @objc private func didEnterBackground() {
-        // Keep about the pages on screen so coming back doesn't flash white.
-        cache.trim(toCost: PageBitmapCache<UIImage>.megabytes(32))
-        renderQueue.async { [weak self] in self?.closeDocument() }
-    }
-
-    private func renderImage(for pdfPageIndex: Int, scale: CGFloat) -> UIImage? {
-        let size = PageLayout.pageSize
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = scale
-        format.opaque = true
-        format.preferredRange = .standard
-        return UIGraphicsImageRenderer(size: size, format: format).image { rendererCtx in
-            let cg = rendererCtx.cgContext
-            cg.setFillColor(UIColor.white.cgColor)
-            cg.fill(CGRect(origin: .zero, size: size))
-            drawPage(pdfPageIndex, in: cg, target: CGRect(origin: .zero, size: size))
         }
     }
 
