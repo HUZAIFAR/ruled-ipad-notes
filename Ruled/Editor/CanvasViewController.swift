@@ -507,16 +507,18 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private func handleNaturalGesture(_ candidate: PKStroke, strokes: [PKStroke], holdDuration: CFTimeInterval) -> Bool {
         let existing = strokes.dropLast()
 
-        // 1. Hold-to-Snap Shape (highest priority when the user deliberately held still)
-        // A gesture whose stroke can't be taken off the undo stack is left as ink.
-        if model.shapeSnapping && holdDuration >= ShapeHoldObserver.snapThreshold,
-           let snapped = PenGestures.recognizeShape(from: candidate, zoomScale: zoomScale) {
-            guard let base = popUndoStep(of: candidate, strokeCount: strokes.count) else { return false }
-            lightHaptic.impactOccurred()
-            model.showToast("Shape snapped")
-            commit(PKDrawing(strokes: base.strokes + [snapped]), previous: base, actionName: "Snap Shape")
-            return true
+        // 1. Hold-to-Snap Shape (highest priority when the user deliberately held still).
+        // The hand-drawn stroke stays for a moment (and is saved as usual)
+        // until the snap replaces it.
+        if model.shapeSnapping && holdDuration >= ShapeHoldObserver.snapThreshold {
+            if let snapped = PenGestures.recognizeShape(from: candidate, zoomScale: zoomScale) {
+                lightHaptic.impactOccurred()
+                snap(candidate, to: snapped, strokeCount: strokes.count)
+            }
+            return false
         }
+
+        // A gesture whose stroke can't be taken off the undo stack is left as ink.
 
         // 2. Scribble to Erase (pen only — highlighting back and forth must never erase ink!)
         if model.tool == .pen,
@@ -561,6 +563,33 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         }
 
         return false
+    }
+
+    /// Replaces the stroke just drawn with its snapped shape as an undo step of
+    /// its own, above PencilKit's step for the stroke: Undo first brings back
+    /// the hand-drawn stroke, and then removes it. The step is registered once
+    /// the run-loop pass that ended the stroke has closed its undo group, as
+    /// registering inside it would merge both steps into one.
+    private func snap(_ candidate: PKStroke, to shape: PKStroke, strokeCount: Int, attempt: Int = 0) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self] in
+            guard let self else { return }
+            if self.noteUndoManager.groupingLevel > 0, attempt < 5 {
+                self.snap(candidate, to: shape, strokeCount: strokeCount, attempt: attempt + 1)
+                return
+            }
+            // Only if nothing happened meanwhile: the stroke is still the last
+            // one, and no new stroke, undo or hiding is under way.
+            let drawingState = self.canvasView.drawingGestureRecognizer.state
+            guard self.hiddenDrawing == nil, !self.selection.isDragging,
+                  !self.noteUndoManager.isUndoing, !self.noteUndoManager.isRedoing,
+                  drawingState != .began, drawingState != .changed else { return }
+            let current = self.canvasView.drawing
+            var strokes = current.strokes
+            guard strokes.count == strokeCount, let last = strokes.last, Self.isSameStroke(last, candidate) else { return }
+            strokes[strokes.count - 1] = shape
+            self.commit(PKDrawing(strokes: strokes), previous: current, actionName: "Snap Shape")
+            self.model.showToast("Shape snapped")
+        }
     }
 
     /// A stroke the user has just finished, rather than one PencilKit's undo
@@ -1615,7 +1644,10 @@ extension CanvasViewController: LiveNoteSource {
 /// Observes how long the Pencil stays stationary at the end of a stroke without
 /// ever blocking PencilKit's drawing, scrolling, or zooming gestures.
 private final class ShapeHoldObserver: NSObject, UIGestureRecognizerDelegate {
-    static let snapThreshold: CFTimeInterval = 0.36
+    /// How long the Pencil must rest, within `stillRadius`, before lifting.
+    static let snapThreshold: CFTimeInterval = 0.6
+    /// Screen points the Pencil may wander while resting.
+    static let stillRadius: CGFloat = 2
     private let recognizer = PassiveTouchObserver()
 
     /// Called when a touch that may start a stroke lands.
@@ -1676,7 +1708,7 @@ private final class PassiveTouchObserver: UIGestureRecognizer {
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
         guard let tracked = trackedTouch, touches.contains(tracked), let view else { return }
         let pt = tracked.location(in: view)
-        if let last = lastMovePoint, hypot(pt.x - last.x, pt.y - last.y) > 5.0 {
+        if let last = lastMovePoint, hypot(pt.x - last.x, pt.y - last.y) > ShapeHoldObserver.stillRadius {
             lastMovePoint = pt
             stillSince = CACurrentMediaTime()
         }
