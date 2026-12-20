@@ -32,6 +32,8 @@ final class PageRenderQueue {
     var onImageReady: ((String) -> Void)?
     /// Renders finished so far (for measuring).
     private(set) var finishedRenders = 0
+    /// When the last memory warning arrived (render nothing ahead for a while after one).
+    private(set) var lastMemoryWarning: CFTimeInterval = -.infinity
 
     private var wanted: [Job] = []
     private var running: [Lane: String] = [:]
@@ -87,6 +89,7 @@ final class PageRenderQueue {
     }
 
     @objc private func didReceiveMemoryWarning() {
+        lastMemoryWarning = CACurrentMediaTime()
         cache.purgeAndShrink()
     }
 

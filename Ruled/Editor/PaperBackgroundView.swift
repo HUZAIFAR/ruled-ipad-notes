@@ -165,11 +165,18 @@ final class PaperBackgroundView: UIView {
             let changed: Bool
             switch content(ofPage: page) {
             case .pdf(let pdfPageIndex):
+                var entry = bestEntry(for: pdfPageIndex, scale: bucket)
+                if entry == nil, let key = slot.imageKey, key.hasPrefix("\(pdfPageIndex)@"), let current = slot.image {
+                    // The cache was emptied (memory warning, background) but the
+                    // page still shows this bitmap: put it back, don't render again.
+                    renderQueue.cache.setObject(current, forKey: key, cost: current.bytesPerRow * current.height)
+                    entry = (current, key)
+                }
                 // White until the page has rendered (PDF pages are white under transparent areas).
-                changed = slot.show(bestImage(for: pdfPageIndex, scale: bucket), background: UIColor.white.cgColor)
+                changed = slot.show(entry?.image, key: entry?.key, background: UIColor.white.cgColor)
             case .paper:
                 if paper == nil { paper = .some(paperImage(scale: bucket)) }
-                changed = slot.show(paper ?? nil, background: paperColor.uiColor.cgColor)
+                changed = slot.show(paper ?? nil, key: nil, background: paperColor.uiColor.cgColor)
             }
             if changed { contentChanges += 1 }
 
@@ -196,7 +203,9 @@ final class PaperBackgroundView: UIView {
         private let page = CALayer()
         /// Sharp bitmap of part of the page, over `page` (zoomed in only).
         private let detail = CALayer()
-        private var image: CGImage?
+        private(set) var image: CGImage?
+        /// Cache key of `image` (PDF pages only).
+        private(set) var imageKey: String?
         private var background: CGColor?
         private(set) var detailSpec: DetailSpec?
 
@@ -235,11 +244,12 @@ final class PaperBackgroundView: UIView {
         /// Shows `image` (or just `background` while there is none); returns
         /// whether the bitmap changed.
         @discardableResult
-        func show(_ image: CGImage?, background: CGColor) -> Bool {
+        func show(_ image: CGImage?, key: String?, background: CGColor) -> Bool {
             if self.background == nil || self.background != background {
                 self.background = background
                 page.backgroundColor = background
             }
+            imageKey = key
             guard image !== self.image else { return false }
             self.image = image
             page.contents = image
@@ -270,6 +280,7 @@ final class PaperBackgroundView: UIView {
         func clear() {
             setHidden(true)
             image = nil
+            imageKey = nil
             page.contents = nil
             clearDetail()
         }
@@ -366,13 +377,20 @@ final class PaperBackgroundView: UIView {
     /// The cached bitmap of a PDF page at `scale`, or failing that the
     /// closest sharper one, or failing that the closest blurrier one.
     func bestImage(for pdfPageIndex: Int, scale: CGFloat) -> CGImage? {
+        bestEntry(for: pdfPageIndex, scale: scale)?.image
+    }
+
+    private func bestEntry(for pdfPageIndex: Int, scale: CGFloat) -> (image: CGImage, key: String)? {
         let cache = renderQueue.cache
-        if let exact = cache.object(forKey: Self.key(pdfPageIndex, scale)) { return exact }
+        let exactKey = Self.key(pdfPageIndex, scale)
+        if let exact = cache.object(forKey: exactKey) { return (exact, exactKey) }
         for candidate in Self.scaleLadder.reversed() where candidate > scale {
-            if let image = cache.peek(Self.key(pdfPageIndex, candidate)) { return image }
+            let key = Self.key(pdfPageIndex, candidate)
+            if let image = cache.peek(key) { return (image, key) }
         }
         for candidate in Self.scaleLadder where candidate < scale {
-            if let image = cache.peek(Self.key(pdfPageIndex, candidate)) { return image }
+            let key = Self.key(pdfPageIndex, candidate)
+            if let image = cache.peek(key) { return (image, key) }
         }
         return nil
     }
@@ -397,7 +415,7 @@ final class PaperBackgroundView: UIView {
     }
 
     /// The last paper bitmap shown, kept while a sharper one renders.
-    private var lastPaper: (style: PaperStyle, color: PaperColor, image: CGImage)?
+    private var lastPaper: (key: String, style: PaperStyle, color: PaperColor, image: CGImage)?
 
     /// The paper bitmap for the current style, colour and zoom, shared by
     /// every paper page. Plain paper needs none (the layer's colour is the
@@ -408,8 +426,13 @@ final class PaperBackgroundView: UIView {
         guard style != .blank else { return nil }
         let key = paperKey(scale: scale)
         if let image = renderQueue.cache.object(forKey: key) {
-            lastPaper = (style, paperColor, image)
+            lastPaper = (key, style, paperColor, image)
             return image
+        }
+        if let last = lastPaper, last.key == key {
+            // Emptied from the cache (memory warning, background) while still on screen.
+            renderQueue.cache.setObject(last.image, forKey: key, cost: last.image.bytesPerRow * last.image.height)
+            return last.image
         }
         if let last = lastPaper, last.style == style, last.color == paperColor {
             return last.image
@@ -418,7 +441,7 @@ final class PaperBackgroundView: UIView {
             return nil
         }
         renderQueue.cache.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
-        lastPaper = (style, paperColor, image)
+        lastPaper = (key, style, paperColor, image)
         return image
     }
 
@@ -579,7 +602,8 @@ final class PaperBackgroundView: UIView {
         }
         detailWanted = wantedDetail
 
-        if backdrop != nil {
+        // Nothing ahead of need for a while after a memory warning.
+        if backdrop != nil, now - renderQueue.lastMemoryWarning > 10 {
             if now - visibleChanged >= Self.prefetchDelay {
                 for page in [visible.upperBound + 1, visible.lowerBound - 1] where page >= 0 && page < pageCount {
                     if case .pdf(let pdfPageIndex) = content(ofPage: page), let job = sharpJob(pdfPageIndex) {
