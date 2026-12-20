@@ -23,9 +23,15 @@ enum HandwritingRecognition {
     static func turnOff() {
         guard !done else { return }
         done = true
-        guard let cls = NSClassFromString("PKAttachmentView") else { return }
+        guard let cls = NSClassFromString("PKAttachmentView") else {
+            #if DEBUG
+            NSLog("Ruled: PKAttachmentView doesn't exist; handwriting recognition left on")
+            #endif
+            return
+        }
         let nothing: @convention(block) (AnyObject) -> Void = { _ in }
         let imp = imp_implementationWithBlock(nothing)
+        var replaced = 0
         for name in starters {
             let selector = NSSelectorFromString(name)
             guard let method = class_getInstanceMethod(cls, selector),
@@ -33,6 +39,10 @@ enum HandwritingRecognition {
                   types.pointee == UInt8(ascii: "v") // returns nothing, so doing nothing is safe
             else { continue }
             method_setImplementation(method, imp)
+            replaced += 1
         }
+        #if DEBUG
+        NSLog("Ruled: handwriting recognition starters replaced: \(replaced) of \(starters.count)")
+        #endif
     }
 }

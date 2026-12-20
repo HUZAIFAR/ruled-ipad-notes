@@ -12,15 +12,27 @@ import UIKit
 /// scrolling and zooming are handled by other views. If a later iOS renames
 /// the view, nothing is changed and PencilKit behaves as before.
 enum FingerSelection {
+    /// Safe to call repeatedly: PencilKit may add the view only once the
+    /// canvas is on screen, so the editor calls this again when it appears.
     static func turnOff(in canvas: PKCanvasView) {
-        guard let cls = NSClassFromString("PKSelectionGestureView") else { return }
+        guard let cls = NSClassFromString("PKSelectionGestureView") else {
+            #if DEBUG
+            NSLog("Ruled: PKSelectionGestureView doesn't exist; PencilKit's finger selection stays on")
+            #endif
+            return
+        }
+        var found = 0
         func visit(_ view: UIView) {
             if view.isKind(of: cls) {
                 view.isUserInteractionEnabled = false
+                found += 1
             } else {
                 view.subviews.forEach(visit)
             }
         }
         visit(canvas)
+        #if DEBUG
+        if found == 0 { NSLog("Ruled: no PKSelectionGestureView in the canvas (yet); finger selection not turned off") }
+        #endif
     }
 }

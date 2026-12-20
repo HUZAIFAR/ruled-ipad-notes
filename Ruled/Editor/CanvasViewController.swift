@@ -228,6 +228,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        // Again: PencilKit may only have added its selection view by now.
+        FingerSelection.turnOff(in: canvasView)
         LiveShareService.shared.attach(self)
     }
 
