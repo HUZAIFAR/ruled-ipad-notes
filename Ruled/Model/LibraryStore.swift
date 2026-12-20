@@ -1773,8 +1773,16 @@ final class LibraryStore: ObservableObject {
         let urls = ids.flatMap { [drawingURL(for: $0), pdfURL(for: $0), stickiesURL(for: $0),
                                   textBoxesURL(for: $0), imagesFolderURL(for: $0),
                                   tapesURL(for: $0), audioFolderURL(for: $0), thumbnailURL(for: $0)] }
-        enqueue {
-            for url in urls { try? FileManager.default.removeItem(at: url) }
+        // A duplicate or merge already under way may still be copying these
+        // notes' files on the work queue: remove them only after it (the
+        // queue is serial), and then through the io queue, so saves queued
+        // before the delete land first and never recreate a file afterwards.
+        beginWork()
+        workQueue.async { [self] in
+            enqueue {
+                for url in urls { try? FileManager.default.removeItem(at: url) }
+            }
+            endWork()
         }
     }
 
