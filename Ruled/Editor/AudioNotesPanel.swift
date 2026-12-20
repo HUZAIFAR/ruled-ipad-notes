@@ -14,6 +14,11 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     @Published private(set) var playbackTime: TimeInterval = 0
     @Published private(set) var playbackDuration: TimeInterval = 0
     @Published var errorMessage: String?
+    /// Recordings whose file can't be played (e.g. the app was killed before the
+    /// recorder could finish the file). Kept in memory only; files are never deleted.
+    @Published private(set) var unplayableIDs: Set<UUID> = []
+    /// The index entry of the recording in progress (written when recording starts).
+    @Published private(set) var activeRecordingID: UUID?
 
     private var recorder: AVAudioRecorder?
     private var activeFileName: String?
@@ -26,6 +31,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         self.store = store
         super.init()
         recordings = store.loadAudioRecordings(for: noteID)
+        recoverUnfinishedRecordings()
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(handleInterruption(_:)),
                        name: AVAudioSession.interruptionNotification, object: nil)
@@ -78,20 +84,93 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         stopTimer()
         if isRecording, let recorder, let fileName = activeFileName {
             let duration = max(recorder.currentTime, recordingElapsed)
+            recorder.delegate = nil
             recorder.stop()
-            let item = AudioRecording(title: nextRecordingTitle(), fileName: fileName, created: Date(), duration: duration)
-            recordings.insert(item, at: 0)
-            store.saveAudioRecordings(recordings, for: noteID)
+            finishIndexEntry(fileName: fileName, duration: duration)
         } else {
+            recorder?.delegate = nil
             recorder?.stop()
         }
         player?.stop()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
-    private func nextRecordingTitle() -> String {
+    // MARK: Index entries
+
+    private static let audioExtensions: Set<String> = ["m4a", "aac", "caf", "wav", "mp4"]
+
+    /// Recordings reach audio.json when they START (duration 0) so a crash or
+    /// jetsam kill mid-lecture can't orphan the file. On load, adopt audio files
+    /// that aren't indexed at all and measure entries that never got a duration.
+    private func recoverUnfinishedRecordings() {
+        let folder = store.audioFolderURL(for: noteID)
+        let indexed = Set(recordings.map(\.fileName))
+        let keys: [URLResourceKey] = [.creationDateKey, .fileSizeKey]
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys,
+                                                                  options: [.skipsHiddenFiles])) ?? []
+        var adopted: [AudioRecording] = []
+        for url in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let name = url.lastPathComponent
+            guard Self.audioExtensions.contains(url.pathExtension.lowercased()),
+                  !indexed.contains(name), SafeFileName.isValid(name) else { continue }
+            let values = try? url.resourceValues(forKeys: Set(keys))
+            guard (values?.fileSize ?? 0) > 0 else { continue }
+            let title = nextRecordingTitle(extra: adopted.count) + " (recovered)"
+            adopted.append(AudioRecording(title: title, fileName: name,
+                                          created: values?.creationDate ?? Date(), duration: 0))
+        }
+        if !adopted.isEmpty {
+            recordings.append(contentsOf: adopted)
+            recordings.sort { $0.created > $1.created }
+            store.saveAudioRecordings(recordings, for: noteID)
+        }
+        for rec in recordings where !(rec.duration.isFinite && rec.duration > 0) {
+            measure(rec)
+        }
+    }
+
+    /// Reads the real duration off the main thread; marks files that can't play.
+    private func measure(_ rec: AudioRecording) {
+        guard let url = SafeFileName.url(in: store.audioFolderURL(for: noteID), rec.fileName) else {
+            unplayableIDs.insert(rec.id)
+            return
+        }
+        let id = rec.id
+        Task { [weak self] in
+            let asset = AVURLAsset(url: url)
+            let playable = (try? await asset.load(.isPlayable)) ?? false
+            let seconds = playable ? ((try? await asset.load(.duration))?.seconds ?? 0) : 0
+            await MainActor.run {
+                guard let self, id != self.activeRecordingID else { return }
+                if playable, seconds.isFinite, seconds > 0 {
+                    self.unplayableIDs.remove(id)
+                    if let i = self.recordings.firstIndex(where: { $0.id == id }) {
+                        self.recordings[i].duration = seconds
+                        self.store.saveAudioRecordings(self.recordings, for: self.noteID)
+                    }
+                } else {
+                    self.unplayableIDs.insert(id)
+                }
+            }
+        }
+    }
+
+    /// Fills in the duration of the in-progress index entry (or adds one if the
+    /// entry is somehow gone) and saves the index.
+    private func finishIndexEntry(fileName: String, duration: TimeInterval) {
+        if let i = recordings.firstIndex(where: { $0.fileName == fileName }) {
+            recordings[i].duration = duration
+        } else {
+            recordings.insert(AudioRecording(title: nextRecordingTitle(), fileName: fileName,
+                                             created: Date(), duration: duration), at: 0)
+        }
+        activeRecordingID = nil
+        store.saveAudioRecordings(recordings, for: noteID)
+    }
+
+    private func nextRecordingTitle(extra: Int = 0) -> String {
         let existing = Set(recordings.map(\.title))
-        var n = recordings.count + 1
+        var n = recordings.count + 1 + extra
         while existing.contains("Recording \(n)") { n += 1 }
         return "Recording \(n)"
     }
@@ -165,6 +244,10 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
             }
             recorder = rec
             activeFileName = fileName
+            let entry = AudioRecording(title: nextRecordingTitle(), fileName: fileName, created: Date(), duration: 0)
+            recordings.insert(entry, at: 0)
+            activeRecordingID = entry.id
+            store.saveAudioRecordings(recordings, for: noteID)
             isRecording = true
             isPaused = false
             recordingElapsed = 0
@@ -187,9 +270,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         stopTimer()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
 
-        let item = AudioRecording(title: nextRecordingTitle(), fileName: fileName, created: Date(), duration: duration)
-        recordings.insert(item, at: 0)
-        store.saveAudioRecordings(recordings, for: noteID)
+        finishIndexEntry(fileName: fileName, duration: duration)
         recordingElapsed = 0
     }
 
@@ -244,7 +325,9 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     }
 
     func delete(_ recording: AudioRecording) {
+        guard recording.id != activeRecordingID else { return }
         if playingID == recording.id { stopPlayback() }
+        unplayableIDs.remove(recording.id)
         recordings.removeAll { $0.id == recording.id }
         store.deleteAudioFile(recording.fileName, for: noteID)
         store.saveAudioRecordings(recordings, for: noteID)
@@ -398,6 +481,8 @@ struct AudioNotesPanel: View {
                     VStack(spacing: 8) {
                         ForEach(audio.recordings) { rec in
                             let playing = audio.playingID == rec.id
+                            let inProgress = audio.activeRecordingID == rec.id
+                            let unplayable = audio.unplayableIDs.contains(rec.id)
                             VStack(spacing: 6) {
                                 HStack(spacing: 10) {
                                     Button { audio.togglePlayback(rec) } label: {
@@ -406,14 +491,23 @@ struct AudioNotesPanel: View {
                                             .foregroundStyle(Color.accentColor)
                                     }
                                     .buttonStyle(.plain)
+                                    .disabled(inProgress || unplayable)
 
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(rec.title)
                                             .font(.subheadline.weight(.medium))
                                             .lineLimit(1)
-                                        Text("\(rec.formattedDuration) · \(rec.created.formatted(.dateTime.month(.abbreviated).day().hour().minute()))")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
+                                        Group {
+                                            if inProgress {
+                                                Text("Recording now…")
+                                            } else if unplayable {
+                                                Text("This recording was interrupted and can’t be played")
+                                            } else {
+                                                Text("\(rec.formattedDuration) · \(rec.created.formatted(.dateTime.month(.abbreviated).day().hour().minute()))")
+                                            }
+                                        }
+                                        .font(.caption)
+                                        .foregroundStyle(unplayable ? Color.orange : Color.secondary)
                                     }
                                     Spacer()
                                     Button(role: .destructive) { audio.delete(rec) } label: {
@@ -422,6 +516,7 @@ struct AudioNotesPanel: View {
                                             .foregroundStyle(.secondary)
                                     }
                                     .buttonStyle(.plain)
+                                    .disabled(inProgress)
                                 }
 
                                 if playing && audio.playbackDuration > 0 {
