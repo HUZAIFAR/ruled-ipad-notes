@@ -804,7 +804,7 @@ def recent_codex_sessions(limit=25, days=30):
         try:
             rows = _read_sqlite_rows(
                 CODEX_DB,
-                "SELECT id, title, cwd, updated_at, COALESCE(archived, 0) FROM threads "
+                "SELECT id, cwd, updated_at, COALESCE(archived, 0) FROM threads "
                 "ORDER BY updated_at DESC LIMIT ?",
                 (SESSION_ROWS,),
             )
@@ -816,7 +816,7 @@ def recent_codex_sessions(limit=25, days=30):
             _noise.log("Couldn't read Codex sessions: %s" % error)
             rows = []
         complete = len(rows) < SESSION_ROWS
-        for conv_id, raw_title, cwd, updated_at, archived in rows:
+        for conv_id, cwd, updated_at, archived in rows:
             sid = canonical_uuid(conv_id)
             if sid is None:
                 continue
@@ -829,9 +829,9 @@ def recent_codex_sessions(limit=25, days=30):
                 excluded.add(sid)
                 continue
             project = _basename_any_os(cwd)
-            title_line = raw_title.strip().splitlines()[0] if isinstance(raw_title, str) and raw_title.strip() else ""
-            best_title = titles.get(sid) or title_line
-            records[sid] = (ts, best_title, project)
+            # Only the name Codex gave the thread: `threads.title` is the first message,
+            # which is private and never shown.
+            records[sid] = (ts, titles.get(sid, ""), project)
 
     for sid, name in titles.items() if complete else ():
         if sid in records or sid in excluded:
@@ -848,7 +848,8 @@ def recent_codex_sessions(limit=25, days=30):
         sessions.append({
             "id": sid,
             "provider": "codex",
-            "title": (clean_title(title) if title else project or "Untitled session")[:80],
+            "title": (clean_title(title) if title
+                      else _untitled(datetime.datetime.fromtimestamp(ts).astimezone()))[:80],
             "project": project[:60],
             "lastActive": last_iso,
         })
