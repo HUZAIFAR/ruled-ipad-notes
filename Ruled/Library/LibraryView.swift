@@ -334,6 +334,11 @@ struct FolderView: View {
             }
         }
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search folders and notes")
+        // While a merge or PDF import runs, nothing under the progress card
+        // (cards, search, back, VoiceOver) can start another change.
+        .disabled(busy)
+        .accessibilityHidden(busy)
+        .navigationBarBackButtonHidden(busy)
         .onReceive(LiveShareService.shared.$noteSessions) { sessions in
             if sessions != sharedSessions { sharedSessions = sessions }
         }
@@ -571,7 +576,13 @@ struct FolderView: View {
     }
 
     private func performMerge() {
-        guard mergeSelection.count >= 2, !mergeInProgress else { return }
+        // A selected note may have been deleted since it was picked.
+        mergeSelection.removeAll { store.note($0) == nil }
+        guard !mergeInProgress else { return }
+        guard mergeSelection.count >= 2 else {
+            mergeError = "Pick at least two notes to merge."
+            return
+        }
         mergeInProgress = true
         store.mergeNotes(mergeSelection, title: mergeName, in: folderID) { result in
             mergeInProgress = false
