@@ -27,12 +27,75 @@ protocol LiveNoteSource: AnyObject {
     func liveSnapshot() -> LiveSnapshot?
 }
 
-/// A Claude Code session on the Mac, as the Mac lists it.
+/// Which coding agent owns a Live-to-Mac session.
+enum AgentProvider: String, Codable, CaseIterable, Identifiable, Hashable {
+    case claude
+    case antigravity
+    case codex
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .claude: return "Claude Code"
+        case .antigravity: return "Antigravity"
+        case .codex: return "Codex"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .claude: return "Claude"
+        case .antigravity: return "Antigravity"
+        case .codex: return "Codex"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .claude: return "sparkles"
+        case .antigravity: return "atom"
+        case .codex: return "terminal"
+        }
+    }
+
+    var accentColor: Color {
+        switch self {
+        case .claude: return Color(red: 0.85, green: 0.42, blue: 0.24)
+        case .antigravity: return Color(red: 0.22, green: 0.48, blue: 0.94)
+        case .codex: return Color(red: 0.14, green: 0.62, blue: 0.46)
+        }
+    }
+}
+
+/// An eligible agent session on the Mac (Claude Code, Gemini Antigravity, or Codex).
 struct ClaudeSession: Codable, Identifiable, Equatable, Hashable {
     let id: String
+    var provider: AgentProvider = .claude
     var title: String
     var project: String
     var lastActive: Date?
+
+    enum CodingKeys: String, CodingKey {
+        case id, provider, title, project, lastActive
+    }
+
+    init(id: String, provider: AgentProvider = .claude, title: String, project: String, lastActive: Date? = nil) {
+        self.id = id
+        self.provider = provider
+        self.title = title
+        self.project = project
+        self.lastActive = lastActive
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        provider = (try? c.decodeIfPresent(AgentProvider.self, forKey: .provider)) ?? .claude
+        title = try c.decode(String.self, forKey: .title)
+        project = try c.decodeIfPresent(String.self, forKey: .project) ?? ""
+        lastActive = try c.decodeIfPresent(Date.self, forKey: .lastActive)
+    }
 }
 
 extension ClaudeSession {
@@ -40,6 +103,7 @@ extension ClaudeSession {
         guard let id = fields["id"] as? String, UUID(uuidString: id) != nil,
               let title = fields["title"] as? String else { return nil }
         self.id = id
+        self.provider = (fields["provider"] as? String).flatMap(AgentProvider.init(rawValue:)) ?? .claude
         self.title = title
         project = fields["project"] as? String ?? ""
         lastActive = (fields["lastActive"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) }
@@ -103,8 +167,12 @@ final class LiveShareService: ObservableObject {
         case failed(String)
     }
 
-    /// The Claude Code sessions on the Mac, most recently active first.
+    /// All eligible Mac sessions (Claude Code, Antigravity, Codex), most recent first per provider.
     @Published private(set) var claudeSessions: [ClaudeSession] = []
+
+    func sessions(for provider: AgentProvider) -> [ClaudeSession] {
+        claudeSessions.filter { $0.provider == provider }
+    }
     @Published private(set) var sessionList: SessionList = .idle
     /// The Claude session the open note is shared with, or nil when it stays on this iPad.
     @Published private(set) var currentSession: ClaudeSession?
@@ -420,6 +488,7 @@ final class LiveShareService: ObservableObject {
                 "type": "hello", "protocol": Self.protocolVersion, "token": token,
                 "noteId": snapshot.noteID.uuidString, "title": snapshot.title,
                 "sessionId": job.session.id, "sessionTitle": job.session.title,
+                "sessionProvider": job.session.provider.rawValue,
             ], timeout: 10)
             switch hello.type {
             case "ready":
@@ -500,6 +569,7 @@ final class LiveShareService: ObservableObject {
         let reply = try await connection.request([
             "type": "commit", "title": snapshot.title,
             "sessionId": job.session.id, "sessionTitle": job.session.title,
+            "sessionProvider": job.session.provider.rawValue,
             "pageCount": snapshot.pageCount, "currentPage": snapshot.currentPage,
             "paperStyle": snapshot.style.rawValue, "state": job.state.rawValue,
             "editedAt": Self.timestamp.string(from: snapshot.editedAt),

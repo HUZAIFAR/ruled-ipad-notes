@@ -221,7 +221,8 @@ struct FolderView: View {
                         NoteCard(note: note, version: store.thumbnailVersions[note.id] ?? 0,
                                  thumbnailURL: store.thumbnailURL(for: note.id),
                                  location: searching ? store.locationName(of: note.folderID) : nil,
-                                 sharedWith: sharedSessions[note.id.uuidString]?.title)
+                                 sharedWith: sharedSessions[note.id.uuidString]?.title,
+                                 sharedProvider: sharedSessions[note.id.uuidString]?.provider)
                         .overlay(alignment: .topTrailing) {
                             if merging { MergeBadge(position: mergeSelection.firstIndex(of: note.id).map { $0 + 1 }) }
                         }

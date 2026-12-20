@@ -67,8 +67,9 @@ struct NoteCard: View {
     let thumbnailURL: URL
     /// Search results show where the note lives instead of its date.
     var location: String?
-    /// Title of the Claude session this note is shared with live, if any.
+    /// Session this note is shared with live, if any.
     var sharedWith: String?
+    var sharedProvider: AgentProvider? = nil
     @State private var image: UIImage?
 
     var body: some View {
@@ -108,7 +109,7 @@ struct NoteCard: View {
             }
             .overlay(alignment: .bottomLeading) {
                 if let sharedWith {
-                    Label(sharedWith, systemImage: "dot.radiowaves.left.and.right")
+                    Label(sharedWith, systemImage: sharedProvider?.symbol ?? "dot.radiowaves.left.and.right")
                         .font(.caption2.weight(.medium))
                         .lineLimit(1)
                         .padding(.horizontal, 7)

@@ -38,31 +38,34 @@ struct LiveButton: View {
     }
 
     private var accessibilityStatus: String {
-        guard let session = live.currentSession?.title else { return "Offline" }
+        guard let session = live.currentSession else { return "Offline" }
+        let name = "\(session.title) (\(session.provider.label))"
         switch live.indicator {
-        case .off, .upToDate: return "Shared with \(session), up to date"
-        case .sending: return "Shared with \(session), sending"
-        case .problem: return live.lastError ?? "Shared with \(session), needs attention"
+        case .off, .upToDate: return "Shared with \(name), up to date"
+        case .sending: return "Shared with \(name), sending"
+        case .problem: return live.lastError ?? "Shared with \(name), needs attention"
         }
     }
 }
 
-/// Pick which Claude session sees this note (or keep it offline), connect a
-/// Mac, and see whether pages are getting there.
+/// Pick which agent (Claude Code, Gemini Antigravity, or Codex) and session
+/// sees this note, connect a Mac, and see whether pages are getting there.
 struct LivePanel: View {
     @ObservedObject private var live = LiveShareService.shared
     @Environment(\.openURL) private var openURL
+    @AppStorage("live.selectedProvider") private var storedProvider: String = AgentProvider.claude.rawValue
+    @State private var selectedProvider: AgentProvider = .claude
     @State private var showAll = false
     @State private var code = ""
     @FocusState private var codeFocused: Bool
     private static let shortList = 6
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 3) {
                 Text("Live to Mac")
                     .font(.headline)
-                Text("Share this note with a Claude Code session on your Mac as you write, or keep it offline.")
+                Text("Share this note with a Claude Code, Antigravity, or Codex session on your Mac as you write.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -71,8 +74,15 @@ struct LivePanel: View {
             content
         }
         .padding(20)
-        .frame(width: 380)
-        .onAppear { live.panelDidAppear() }
+        .frame(width: 400)
+        .onAppear {
+            if let current = live.currentSession {
+                selectedProvider = current.provider
+            } else if let saved = AgentProvider(rawValue: storedProvider) {
+                selectedProvider = saved
+            }
+            live.panelDidAppear()
+        }
         .onDisappear { live.panelDidDisappear() }
     }
 
@@ -95,10 +105,11 @@ struct LivePanel: View {
         } else if let pairing = live.pairing {
             pairingView(pairing)
         } else if let paired = live.paired {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 12) {
                 if live.pairedMacMissing, !live.otherMacs.isEmpty {
                     otherMacs(missing: paired.name)
                 }
+                providerPicker
                 sessionPicker
                 status
                 macFooter(paired)
@@ -108,12 +119,56 @@ struct LivePanel: View {
         }
     }
 
+    // MARK: Provider Switcher
+
+    private var providerPicker: some View {
+        HStack(spacing: 6) {
+            ForEach(AgentProvider.allCases) { provider in
+                let active = selectedProvider == provider
+                let count = live.sessions(for: provider).count
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        selectedProvider = provider
+                        storedProvider = provider.rawValue
+                        showAll = false
+                    }
+                } label: {
+                    VStack(spacing: 3) {
+                        HStack(spacing: 4) {
+                            Image(systemName: provider.symbol)
+                                .font(.system(size: 12, weight: .semibold))
+                            Text(provider.shortLabel)
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        if case .loaded = live.sessionList {
+                            Text(count == 1 ? "1 session" : "\(count)")
+                                .font(.system(size: 10.5).monospacedDigit())
+                                .opacity(active ? 0.9 : 0.6)
+                        }
+                    }
+                    .foregroundStyle(active ? Color.white : Color.primary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10)
+                            .fill(active ? provider.accentColor : Color(uiColor: .secondarySystemBackground))
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(provider.label)
+                .accessibilityAddTraits(active ? .isSelected : [])
+            }
+        }
+    }
+
     // MARK: Sessions
 
-    /// The current session first if it's an older one the Mac didn't list.
     private var sessions: [ClaudeSession] {
-        var list = live.claudeSessions
-        if let current = live.currentSession, !list.contains(where: { $0.id == current.id }) {
+        var list = live.sessions(for: selectedProvider)
+        if let current = live.currentSession,
+           current.provider == selectedProvider,
+           !list.contains(where: { $0.id == current.id }) {
             list.insert(current, at: 0)
         }
         return list
@@ -121,7 +176,7 @@ struct LivePanel: View {
 
     private var sessionPicker: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Share this note with")
+            Text("\(selectedProvider.label) sessions")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .textCase(.uppercase)
@@ -135,7 +190,7 @@ struct LivePanel: View {
                     ScrollView {
                         VStack(spacing: 0) { sessionRows(shown) }
                     }
-                    .frame(height: 300)
+                    .frame(height: 280)
                 } else {
                     sessionRows(shown)
                 }
@@ -162,7 +217,7 @@ struct LivePanel: View {
             Divider().padding(.leading, 14)
             HStack(spacing: 10) {
                 ProgressView()
-                Text("Loading your Claude sessions…")
+                Text("Loading sessions from your Mac…")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -184,7 +239,7 @@ struct LivePanel: View {
         case .loaded:
             if total == 0 {
                 Divider().padding(.leading, 14)
-                Text("No Claude Code sessions from the last 30 days on this Mac. Start one, then open this again.")
+                Text("No recent \(selectedProvider.label) sessions from the last 30 days on this Mac. Start one, then reopen this panel.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -246,7 +301,7 @@ struct LivePanel: View {
                 }
             }
             .padding(.horizontal, 14)
-            .frame(minHeight: 48)
+            .frame(minHeight: 46)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -256,7 +311,7 @@ struct LivePanel: View {
     @ViewBuilder
     private var status: some View {
         if let session = live.currentSession {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 5) {
                 Group {
                     if let error = live.lastError, live.sessionList != .failed(error) {
                         Label(error, systemImage: "exclamationmark.circle")
@@ -279,7 +334,7 @@ struct LivePanel: View {
                 }
                 .font(.footnote)
                 .fixedSize(horizontal: false, vertical: true)
-                Text("In “\(session.title)” in Claude, ask “check my work”.")
+                Text("In “\(session.title)” in \(session.provider.label), ask “check my work”.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

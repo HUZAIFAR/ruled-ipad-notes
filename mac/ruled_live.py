@@ -44,6 +44,7 @@ import shutil
 import signal
 import socket
 import socketserver
+import sqlite3
 import ssl
 import stat
 import struct
@@ -53,6 +54,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+import urllib.parse
 import uuid
 
 SERVICE_TYPE = "_ruledlive._tcp"
@@ -77,7 +79,8 @@ CODE_TRIES = 5                  # wrong codes before connecting locks until the 
 LOG_LIMIT = 5 * 1024 * 1024
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-PAPER_STYLES = ("lined", "blank", "grid")
+PAPER_STYLES = ("lined", "blank", "grid", "dotted", "cornell")
+PROVIDERS = ("claude", "antigravity", "codex")
 IPAD_STATES = ("writing", "away", "closed", "stopped")
 HEX = re.compile(r"^[0-9a-f]{1,64}$")
 TOKEN = re.compile(r"^[0-9a-f]{64}$")
@@ -358,6 +361,7 @@ def recent_claude_sessions(limit=25, days=30):
         project = os.path.basename(cwd.rstrip("/")) if cwd else ""
         sessions.append({
             "id": session_id,
+            "provider": "claude",
             "title": (clean_title(title) if title else project or "Untitled session")[:80],
             "project": project[:60],
             "lastActive": datetime.datetime.fromtimestamp(mtime).astimezone().isoformat(timespec="seconds"),
@@ -365,6 +369,195 @@ def recent_claude_sessions(limit=25, days=30):
         if len(sessions) >= limit:
             break
     return sessions
+
+
+ANTIGRAVITY_DB = os.path.expanduser("~/.gemini/antigravity/conversation_summaries.db")
+CODEX_INDEX = os.path.expanduser("~/.codex/session_index.jsonl")
+CODEX_DB = os.path.expanduser("~/.codex/state_5.sqlite")
+
+
+def _parse_iso_timestamp(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    # Handle SQLite space-separated timestamps and fractional seconds > 6 digits.
+    text = text.replace(" ", "T", 1) if " " in text[:12] and "T" not in text else text
+    text = re.sub(r"(\.\d{6})\d+", r"\1", text)
+    try:
+        dt = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt
+
+
+def _project_from_uri(uri):
+    if not isinstance(uri, str) or not uri:
+        return ""
+    parsed = urllib.parse.urlparse(uri)
+    path = urllib.parse.unquote(parsed.path if parsed.scheme == "file" else uri).rstrip("/")
+    if not path or path.startswith(TEMP_FOLDERS):
+        return ""
+    return os.path.basename(path)
+
+
+def recent_antigravity_sessions(limit=25, days=30):
+    """The user's top-level Gemini Antigravity conversations, most recently active first."""
+    if not os.path.exists(ANTIGRAVITY_DB):
+        return []
+    cutoff = time.time() - days * 86400
+    sessions = []
+    conn = None
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % urllib.parse.quote(ANTIGRAVITY_DB), uri=True, timeout=2.0)
+        cur = conn.execute(
+            """
+            SELECT conversation_id, title, preview, last_modified_time, workspace_uris
+            FROM conversation_summaries
+            WHERE killed = 0
+              AND (parent_conversation_id IS NULL OR parent_conversation_id = '')
+            ORDER BY last_modified_time DESC
+            LIMIT ?
+            """,
+            (limit * 3,),
+        )
+        for conv_id, title, preview, last_mod, workspace_uris in cur.fetchall():
+            session_id = canonical_uuid(conv_id)
+            if session_id is None:
+                continue
+            dt = _parse_iso_timestamp(last_mod)
+            if dt is not None and dt.timestamp() < cutoff:
+                continue
+            project = ""
+            if isinstance(workspace_uris, str) and workspace_uris.strip():
+                try:
+                    uris = json.loads(workspace_uris)
+                    if isinstance(uris, list) and uris:
+                        project = _project_from_uri(uris[0])
+                except (ValueError, RecursionError):
+                    pass
+            display = clean_title(title or preview or "")
+            if display == "Untitled" and project:
+                display = project
+            sessions.append({
+                "id": session_id,
+                "provider": "antigravity",
+                "title": display[:80],
+                "project": project[:60],
+                "lastActive": (dt.astimezone().isoformat(timespec="seconds") if dt else now_iso()),
+            })
+            if len(sessions) >= limit:
+                break
+    except (sqlite3.Error, OSError):
+        return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+    return sessions
+
+
+def recent_codex_sessions(limit=25, days=30):
+    """The user's Codex sessions, most recently active first."""
+    cutoff = time.time() - days * 86400
+    titles = {}
+    fallback_times = {}
+    try:
+        with open(CODEX_INDEX, "r", encoding="utf-8", errors="ignore") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(item, dict):
+                    continue
+                sid = canonical_uuid(item.get("id"))
+                if sid is None:
+                    continue
+                if isinstance(item.get("thread_name"), str) and item["thread_name"].strip():
+                    titles[sid] = item["thread_name"].strip()
+                dt = _parse_iso_timestamp(item.get("updated_at"))
+                if dt is not None:
+                    fallback_times[sid] = dt
+    except OSError:
+        pass
+
+    records = {}
+    if os.path.exists(CODEX_DB):
+        conn = None
+        try:
+            conn = sqlite3.connect("file:%s?mode=ro" % urllib.parse.quote(CODEX_DB), uri=True, timeout=2.0)
+            cur = conn.execute(
+                """
+                SELECT id, title, cwd, updated_at
+                FROM threads
+                WHERE archived = 0
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (limit * 3,),
+            )
+            for conv_id, raw_title, cwd, updated_at in cur.fetchall():
+                sid = canonical_uuid(conv_id)
+                if sid is None:
+                    continue
+                if isinstance(cwd, str) and cwd.startswith(TEMP_FOLDERS):
+                    continue
+                ts = float(updated_at) if isinstance(updated_at, (int, float)) else 0.0
+                if ts > 1e12:
+                    ts /= 1000.0
+                if ts and ts < cutoff:
+                    continue
+                project = os.path.basename(cwd.rstrip("/")) if isinstance(cwd, str) and cwd else ""
+                best_title = titles.get(sid) or (raw_title.splitlines()[0] if isinstance(raw_title, str) and raw_title.strip() else "")
+                records[sid] = (ts, best_title, project)
+        except (sqlite3.Error, OSError):
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+
+    # Include any indexed threads missing from the SQLite table.
+    for sid, name in titles.items():
+        if sid in records:
+            continue
+        dt = fallback_times.get(sid)
+        if dt is not None and dt.timestamp() < cutoff:
+            continue
+        records[sid] = (dt.timestamp() if dt else 0.0, name, "")
+
+    ranked = sorted(records.items(), key=lambda kv: kv[1][0], reverse=True)
+    sessions = []
+    for sid, (ts, title, project) in ranked[:limit]:
+        last_iso = datetime.datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds") if ts else now_iso()
+        sessions.append({
+            "id": sid,
+            "provider": "codex",
+            "title": (clean_title(title) if title else project or "Untitled session")[:80],
+            "project": project[:60],
+            "lastActive": last_iso,
+        })
+    return sessions
+
+
+def recent_all_sessions(limit=25, days=30):
+    """Returns recent eligible sessions across Claude Code, Antigravity, and Codex."""
+    return (
+        recent_claude_sessions(limit=limit, days=days)
+        + recent_antigravity_sessions(limit=limit, days=days)
+        + recent_codex_sessions(limit=limit, days=days)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -401,6 +594,7 @@ class Library:
             "pages": {key: value for key, value in pages.items() if key.isdigit() and isinstance(value, dict)}
             if isinstance(pages, dict) else {},
             "sessionId": canonical_uuid(data.get("sessionId")),
+            "sessionProvider": data.get("sessionProvider") if data.get("sessionProvider") in PROVIDERS else "claude",
             "folder": safe_folder_name(data.get("folder")),
         }
 
@@ -485,6 +679,7 @@ class Library:
                     os.unlink(os.path.join(self.sessions, old))
             link_name = self._session_link(session_id, note["sessionTitle"])
             state["sessionId"] = session_id
+            state["sessionProvider"] = note.get("sessionProvider", "claude")
 
             # Pages the note no longer has.
             for key in [key for key in state["pages"] if int(key) > count]:
@@ -514,8 +709,8 @@ class Library:
 
             document = {
                 "title": note["title"],
-                "session": {"id": session_id, "title": note["sessionTitle"],
-                            "folder": "sessions/" + link_name},
+                "session": {"id": session_id, "provider": note.get("sessionProvider", "claude"),
+                            "title": note["sessionTitle"], "folder": "sessions/" + link_name},
                 "currentPage": current,
                 "currentPageFile": "current-page.png" if os.path.exists(current_copy) else None,
                 "pageCount": count,
@@ -610,6 +805,7 @@ class Library:
             if not isinstance(session, dict) or not canonical_uuid(session.get("id")):
                 continue
             sessions[session["id"]] = {
+                "provider": session.get("provider", "claude"),
                 "title": session.get("title"),
                 "folder": "sessions/" + os.path.basename(link),
                 "note": note.get("title"),
@@ -981,13 +1177,15 @@ class Receiver:
         conn.title = clean_title(header.get("title"))
         conn.session_id = session_id
         conn.session_title = clean_title(header.get("sessionTitle"))
+        provider = header.get("sessionProvider")
+        conn.session_provider = provider if provider in PROVIDERS else "claude"
         pages = self.library.stored_pages(note_id, conn.title)
         return {"type": "ready", "pages": pages, "receiverName": self.name}, True
 
     @staticmethod
     def list_sessions():
-        """The Claude Code sessions on this Mac, for the iPad to pick from."""
-        return {"type": "sessions", "sessions": recent_claude_sessions()}, False
+        """Claude Code, Gemini Antigravity, and Codex sessions on this Mac."""
+        return {"type": "sessions", "sessions": recent_all_sessions()}, False
 
     def page(self, conn, header, payload):
         if conn.note_id is None:
@@ -1022,6 +1220,8 @@ class Receiver:
             conn.session_id = session_id
         if "sessionTitle" in header:
             conn.session_title = clean_title(header.get("sessionTitle"))
+        if "sessionProvider" in header and header["sessionProvider"] in PROVIDERS:
+            conn.session_provider = header["sessionProvider"]
         style = header.get("paperStyle")
         state = header.get("state")
         edited = header.get("editedAt")
@@ -1034,6 +1234,7 @@ class Receiver:
             "editedAt": edited if isinstance(edited, str) and TIMESTAMP.match(edited) else None,
             "device": conn.device.get("name", "iPad"),
             "sessionId": conn.session_id,
+            "sessionProvider": getattr(conn, "session_provider", "claude"),
             "sessionTitle": conn.session_title,
         }
         missing = self.library.commit(conn.note_id, note)
