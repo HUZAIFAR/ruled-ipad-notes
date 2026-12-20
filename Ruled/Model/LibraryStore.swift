@@ -57,12 +57,29 @@ final class LibraryStore: ObservableObject {
         do {
             let data = try Data(contentsOf: indexURL)
             index = try JSONDecoder().decode(LibraryIndex.self, from: data)
+            if index.unreadableEntryCount > 0 {
+                // The entries are kept verbatim and written back on save; a copy
+                // of the file as it was is kept too.
+                let backup = backUpLibraryFile()
+                NSLog("Ruled: \(index.unreadableEntryCount) library entries could not be read; kept them as they are and saved a copy to \(backup ?? "nowhere")")
+            }
         } catch {
             // Never write over a library we couldn't read: keep a uniquely named copy beside it.
-            let stamp = "\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6))"
-            let backup = rootURL.appendingPathComponent("library-unreadable-\(stamp).json")
-            try? FileManager.default.copyItem(at: indexURL, to: backup)
-            NSLog("Ruled: library.json could not be read (\(error)); saved a copy to \(backup.lastPathComponent)")
+            let backup = backUpLibraryFile()
+            NSLog("Ruled: library.json could not be read (\(error)); saved a copy to \(backup ?? "nowhere")")
+        }
+    }
+
+    /// Copies library.json to a uniquely named file beside it; returns its name.
+    private func backUpLibraryFile() -> String? {
+        let stamp = "\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6))"
+        let backup = rootURL.appendingPathComponent("library-unreadable-\(stamp).json")
+        do {
+            try FileManager.default.copyItem(at: indexURL, to: backup)
+            return backup.lastPathComponent
+        } catch {
+            NSLog("Ruled: couldn't copy library.json aside (\(error))")
+            return nil
         }
     }
 
@@ -446,7 +463,7 @@ final class LibraryStore: ObservableObject {
 
     func loadStickies(for id: UUID) -> [StickyNote] {
         guard let data = try? Data(contentsOf: stickiesURL(for: id)),
-              let notes = try? JSONDecoder().decode([StickyNote].self, from: data) else {
+              let notes = try? JSONDecoder().decode(LossyArray<StickyNote>.self, from: data).elements else {
             return []
         }
         return notes
@@ -468,7 +485,7 @@ final class LibraryStore: ObservableObject {
 
     func loadTextBoxes(for id: UUID) -> [PageTextBox] {
         guard let data = try? Data(contentsOf: textBoxesURL(for: id)),
-              let items = try? JSONDecoder().decode([PageTextBox].self, from: data) else {
+              let items = try? JSONDecoder().decode(LossyArray<PageTextBox>.self, from: data).elements else {
             return []
         }
         return items
@@ -490,7 +507,7 @@ final class LibraryStore: ObservableObject {
 
     func loadPageImages(for id: UUID) -> [PageImage] {
         guard let data = try? Data(contentsOf: imagesIndexURL(for: id)),
-              let items = try? JSONDecoder().decode([PageImage].self, from: data) else {
+              let items = try? JSONDecoder().decode(LossyArray<PageImage>.self, from: data).elements else {
             return []
         }
         return items
@@ -576,7 +593,7 @@ final class LibraryStore: ObservableObject {
 
     func loadTapes(for id: UUID) -> [TapeStrip] {
         guard let data = try? Data(contentsOf: tapesURL(for: id)),
-              let items = try? JSONDecoder().decode([TapeStrip].self, from: data) else {
+              let items = try? JSONDecoder().decode(LossyArray<TapeStrip>.self, from: data).elements else {
             return []
         }
         return items
@@ -602,7 +619,7 @@ final class LibraryStore: ObservableObject {
 
     func loadAudioRecordings(for id: UUID) -> [AudioRecording] {
         guard let data = try? Data(contentsOf: audioIndexURL(for: id)),
-              let items = try? JSONDecoder().decode([AudioRecording].self, from: data) else {
+              let items = try? JSONDecoder().decode(LossyArray<AudioRecording>.self, from: data).elements else {
             return []
         }
         return items

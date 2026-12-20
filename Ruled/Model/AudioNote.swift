@@ -17,3 +17,17 @@ struct AudioRecording: Codable, Identifiable, Equatable {
         return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
     }
 }
+
+extension AudioRecording {
+    /// Missing or damaged fields fall back to defaults; only the recording's
+    /// file name is required.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        fileName = try c.decode(String.self, forKey: .fileName)
+        id = c.lenient(UUID.self, forKey: .id) ?? UUID()
+        title = c.lenient(String.self, forKey: .title) ?? "Recording"
+        created = c.lenient(Date.self, forKey: .created) ?? Date()
+        let seconds = c.lenient(TimeInterval.self, forKey: .duration) ?? 0
+        duration = seconds.isFinite ? max(0, seconds) : 0
+    }
+}

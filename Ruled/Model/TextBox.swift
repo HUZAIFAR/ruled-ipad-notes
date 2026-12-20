@@ -102,17 +102,17 @@ struct PageTextBox: Codable, Identifiable, Equatable {
 extension PageTextBox {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
-        pageIndex = try c.decodeIfPresent(Int.self, forKey: .pageIndex) ?? 0
-        x = try c.decodeIfPresent(CGFloat.self, forKey: .x) ?? 48
-        y = try c.decodeIfPresent(CGFloat.self, forKey: .y) ?? 48
-        width = try c.decodeIfPresent(CGFloat.self, forKey: .width) ?? Self.defaultSize.width
-        height = try c.decodeIfPresent(CGFloat.self, forKey: .height) ?? Self.defaultSize.height
-        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
-        fontSize = try c.decodeIfPresent(CGFloat.self, forKey: .fontSize) ?? 18
-        isBold = try c.decodeIfPresent(Bool.self, forKey: .isBold) ?? false
-        isItalic = try c.decodeIfPresent(Bool.self, forKey: .isItalic) ?? false
-        color = (try? c.decodeIfPresent(TextBoxColor.self, forKey: .color)) ?? .black
-        background = (try? c.decodeIfPresent(TextBoxBackground.self, forKey: .background)) ?? .clear
+        id = c.lenient(UUID.self, forKey: .id) ?? UUID()
+        pageIndex = c.lenient(Int.self, forKey: .pageIndex) ?? 0
+        x = c.finite(.x) ?? 48
+        y = c.finite(.y) ?? 48
+        width = c.finite(.width) ?? Self.defaultSize.width
+        height = c.finite(.height) ?? Self.defaultSize.height
+        text = c.lenient(String.self, forKey: .text) ?? ""
+        fontSize = c.finite(.fontSize) ?? 18
+        isBold = c.lenient(Bool.self, forKey: .isBold) ?? false
+        isItalic = c.lenient(Bool.self, forKey: .isItalic) ?? false
+        color = c.lenient(TextBoxColor.self, forKey: .color) ?? .black
+        background = c.lenient(TextBoxBackground.self, forKey: .background) ?? .clear
     }
 }

@@ -35,3 +35,18 @@ struct PageImage: Codable, Identifiable, Equatable {
         UIGraphicsPopContext()
     }
 }
+
+extension PageImage {
+    /// Missing or damaged fields fall back to defaults; only the image's file
+    /// name is required, since without it there is nothing to show.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        fileName = try c.decode(String.self, forKey: .fileName)
+        id = c.lenient(UUID.self, forKey: .id) ?? UUID()
+        pageIndex = c.lenient(Int.self, forKey: .pageIndex) ?? 0
+        x = c.finite(.x) ?? 48
+        y = c.finite(.y) ?? 48
+        width = c.finite(.width) ?? 240
+        height = c.finite(.height) ?? 240
+    }
+}

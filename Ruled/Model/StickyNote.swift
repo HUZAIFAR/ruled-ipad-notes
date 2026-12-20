@@ -172,16 +172,16 @@ struct StickyNote: Codable, Identifiable, Equatable {
 extension StickyNote {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
-        pageIndex = try c.decodeIfPresent(Int.self, forKey: .pageIndex) ?? 0
-        x = try c.decodeIfPresent(CGFloat.self, forKey: .x) ?? 40
-        y = try c.decodeIfPresent(CGFloat.self, forKey: .y) ?? 40
-        width = try c.decodeIfPresent(CGFloat.self, forKey: .width) ?? Self.defaultSize.width
-        height = try c.decodeIfPresent(CGFloat.self, forKey: .height) ?? Self.defaultSize.height
-        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
-        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
-        color = (try? c.decodeIfPresent(StickyColor.self, forKey: .color)) ?? .yellow
-        isCollapsed = try c.decodeIfPresent(Bool.self, forKey: .isCollapsed) ?? false
-        modified = try c.decodeIfPresent(Date.self, forKey: .modified) ?? Date()
+        id = c.lenient(UUID.self, forKey: .id) ?? UUID()
+        pageIndex = c.lenient(Int.self, forKey: .pageIndex) ?? 0
+        x = c.finite(.x) ?? 40
+        y = c.finite(.y) ?? 40
+        width = c.finite(.width) ?? Self.defaultSize.width
+        height = c.finite(.height) ?? Self.defaultSize.height
+        title = c.lenient(String.self, forKey: .title) ?? ""
+        text = c.lenient(String.self, forKey: .text) ?? ""
+        color = c.lenient(StickyColor.self, forKey: .color) ?? .yellow
+        isCollapsed = c.lenient(Bool.self, forKey: .isCollapsed) ?? false
+        modified = c.lenient(Date.self, forKey: .modified) ?? Date()
     }
 }

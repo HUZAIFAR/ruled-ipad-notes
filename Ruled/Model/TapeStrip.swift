@@ -65,3 +65,20 @@ struct TapeStrip: Codable, Identifiable, Equatable {
         ctx.restoreGState()
     }
 }
+
+extension TapeStrip {
+    /// Missing or damaged fields fall back to defaults (an unknown colour
+    /// becomes amber); only the two end points are required.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        x1 = try c.decode(CGFloat.self, forKey: .x1)
+        y1 = try c.decode(CGFloat.self, forKey: .y1)
+        x2 = try c.decode(CGFloat.self, forKey: .x2)
+        y2 = try c.decode(CGFloat.self, forKey: .y2)
+        id = c.lenient(UUID.self, forKey: .id) ?? UUID()
+        pageIndex = c.lenient(Int.self, forKey: .pageIndex) ?? 0
+        thickness = c.finite(.thickness) ?? 28
+        color = c.lenient(TapeColor.self, forKey: .color) ?? .amber
+        isRevealed = c.lenient(Bool.self, forKey: .isRevealed) ?? false
+    }
+}

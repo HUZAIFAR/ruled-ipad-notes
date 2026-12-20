@@ -104,10 +104,12 @@ extension Folder {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
-        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Folder"
-        parentID = try c.decodeIfPresent(UUID.self, forKey: .parentID)
-        created = try c.decodeIfPresent(Date.self, forKey: .created) ?? Date()
-        modified = try c.decodeIfPresent(Date.self, forKey: .modified) ?? Date()
+        // A damaged field falls back instead of losing the folder: a bad
+        // parent id files it at the top level, where it can still be found.
+        name = c.lenient(String.self, forKey: .name) ?? "Folder"
+        parentID = c.lenient(UUID.self, forKey: .parentID)
+        created = c.lenient(Date.self, forKey: .created) ?? Date()
+        modified = c.lenient(Date.self, forKey: .modified) ?? Date()
     }
 }
 
@@ -115,24 +117,24 @@ extension NoteMeta {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
-        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Untitled"
-        folderID = try c.decodeIfPresent(UUID.self, forKey: .folderID)
-        created = try c.decodeIfPresent(Date.self, forKey: .created) ?? Date()
-        modified = try c.decodeIfPresent(Date.self, forKey: .modified) ?? Date()
-        pageCount = min(PageLayout.maxPages, max(1, try c.decodeIfPresent(Int.self, forKey: .pageCount) ?? 1))
+        title = c.lenient(String.self, forKey: .title) ?? "Untitled"
+        folderID = c.lenient(UUID.self, forKey: .folderID)
+        created = c.lenient(Date.self, forKey: .created) ?? Date()
+        modified = c.lenient(Date.self, forKey: .modified) ?? Date()
+        pageCount = min(PageLayout.maxPages, max(1, c.lenient(Int.self, forKey: .pageCount) ?? 1))
         // An unknown style written by a newer version falls back to lined.
-        paperStyle = (try? c.decodeIfPresent(PaperStyle.self, forKey: .paperStyle)) ?? .lined
-        paperColor = (try? c.decodeIfPresent(PaperColor.self, forKey: .paperColor)) ?? .white
-        sourceID = try? c.decodeIfPresent(String.self, forKey: .sourceID)
-        hasPDF = (try? c.decodeIfPresent(Bool.self, forKey: .hasPDF)) ?? false
-        if let rawMap = try? c.decodeIfPresent([Int?].self, forKey: .pdfPageMap) {
+        paperStyle = c.lenient(PaperStyle.self, forKey: .paperStyle) ?? .lined
+        paperColor = c.lenient(PaperColor.self, forKey: .paperColor) ?? .white
+        sourceID = c.lenient(String.self, forKey: .sourceID)
+        hasPDF = c.lenient(Bool.self, forKey: .hasPDF) ?? false
+        if let rawMap = c.lenient([Int?].self, forKey: .pdfPageMap) {
             pdfPageMap = Array(rawMap.prefix(PageLayout.maxPages)).map { entry in
                 entry.flatMap { $0 >= 0 ? $0 : nil }
             }
         } else {
             pdfPageMap = nil
         }
-        let rawBookmarks = (try? c.decodeIfPresent(Set<Int>.self, forKey: .bookmarkedPages)) ?? []
+        let rawBookmarks = c.lenient(Set<Int>.self, forKey: .bookmarkedPages) ?? []
         bookmarkedPages = rawBookmarks.filter { $0 >= 0 && $0 < pageCount }
     }
 }
@@ -142,13 +144,129 @@ extension NoteMeta {
 struct LibraryIndex: Codable {
     var folders: [Folder] = []
     var notes: [NoteMeta] = []
+    /// Entries this version couldn't read, kept exactly as they were and
+    /// written back on every save, so a damaged entry is never dropped.
+    var unreadableFolders: [JSONValue] = []
+    var unreadableNotes: [JSONValue] = []
+
+    /// How many folder and note entries couldn't be read.
+    var unreadableEntryCount: Int { unreadableFolders.count + unreadableNotes.count }
+
+    private enum CodingKeys: String, CodingKey {
+        case folders, notes
+    }
 }
 
 extension LibraryIndex {
+    /// Reads entry by entry, so one malformed folder or note never hides the rest.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        folders = try c.decodeIfPresent([Folder].self, forKey: .folders) ?? []
-        notes = try c.decodeIfPresent([NoteMeta].self, forKey: .notes) ?? []
+        let folderList = try c.decodeIfPresent(LossyArray<Folder>.self, forKey: .folders) ?? LossyArray()
+        let noteList = try c.decodeIfPresent(LossyArray<NoteMeta>.self, forKey: .notes) ?? LossyArray()
+        folders = folderList.elements
+        unreadableFolders = folderList.unreadable
+        notes = noteList.elements
+        unreadableNotes = noteList.unreadable
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        var folderList = c.nestedUnkeyedContainer(forKey: .folders)
+        for folder in folders { try folderList.encode(folder) }
+        for raw in unreadableFolders { try folderList.encode(raw) }
+        var noteList = c.nestedUnkeyedContainer(forKey: .notes)
+        for note in notes { try noteList.encode(note) }
+        for raw in unreadableNotes { try noteList.encode(raw) }
+    }
+}
+
+// MARK: - Tolerant decoding
+
+extension KeyedDecodingContainer {
+    /// The value for `key`, or nil when it is missing, null or of the wrong
+    /// type, so one damaged field never fails the whole record.
+    func lenient<T: Decodable>(_ type: T.Type, forKey key: Key) -> T? {
+        try? decodeIfPresent(type, forKey: key)
+    }
+
+    /// A finite number for `key`, or nil.
+    func finite(_ key: Key) -> CGFloat? {
+        guard let value = lenient(CGFloat.self, forKey: key), value.isFinite else { return nil }
+        return value
+    }
+}
+
+/// A JSON array read element by element: an element that can't be decoded
+/// is skipped (and kept as raw JSON in `unreadable`) instead of failing the
+/// whole array.
+struct LossyArray<Element: Decodable>: Decodable {
+    var elements: [Element] = []
+    /// The raw JSON of each element that couldn't be decoded (nulls aside).
+    var unreadable: [JSONValue] = []
+    /// Elements that couldn't be decoded, nulls included.
+    var dropped = 0
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        var c = try decoder.unkeyedContainer()
+        while !c.isAtEnd {
+            let before = c.currentIndex
+            if let element = try? c.decode(Element.self) {
+                elements.append(element)
+                continue
+            }
+            dropped += 1
+            // A failed decode leaves the container where it was: step over
+            // the element by reading it as raw JSON (or as null).
+            if c.currentIndex == before {
+                if (try? c.decodeNil()) == true {
+                    // nothing worth keeping
+                } else if let raw = try? c.decode(JSONValue.self) {
+                    unreadable.append(raw)
+                }
+            }
+            if c.currentIndex == before { break } // can't move on; stop rather than spin
+        }
+    }
+}
+
+/// Any JSON value, so entries this version can't read can be kept verbatim.
+enum JSONValue: Codable, Equatable {
+    case null
+    case bool(Bool)
+    case number(Double)
+    case string(String)
+    case array([JSONValue])
+    case object([String: JSONValue])
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() {
+            self = .null
+        } else if let value = try? c.decode(Bool.self) {
+            self = .bool(value)
+        } else if let value = try? c.decode(Double.self) {
+            self = .number(value)
+        } else if let value = try? c.decode(String.self) {
+            self = .string(value)
+        } else if let value = try? c.decode([JSONValue].self) {
+            self = .array(value)
+        } else {
+            self = .object(try c.decode([String: JSONValue].self))
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .null: try c.encodeNil()
+        case .bool(let value): try c.encode(value)
+        case .number(let value): try c.encode(value.isFinite ? value : 0)
+        case .string(let value): try c.encode(value)
+        case .array(let value): try c.encode(value)
+        case .object(let value): try c.encode(value)
+        }
     }
 }
 
