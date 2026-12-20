@@ -1,6 +1,14 @@
 import AVFoundation
 import SwiftUI
 
+/// Fast-changing recording/playback times. Only the views that display them
+/// observe this, so the editor and toolbar (which observe the controller)
+/// don't re-render several times a second while audio is running.
+final class AudioNotesClock: ObservableObject {
+    @Published fileprivate(set) var recordingElapsed: TimeInterval = 0
+    @Published fileprivate(set) var playbackTime: TimeInterval = 0
+}
+
 /// Records and plays back lecture/voice notes attached to a note while writing.
 final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDelegate, AVAudioRecorderDelegate {
     let noteID: UUID
@@ -9,9 +17,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     @Published private(set) var recordings: [AudioRecording] = []
     @Published private(set) var isRecording = false
     @Published private(set) var isPaused = false
-    @Published private(set) var recordingElapsed: TimeInterval = 0
     @Published private(set) var playingID: UUID?
-    @Published private(set) var playbackTime: TimeInterval = 0
     @Published private(set) var playbackDuration: TimeInterval = 0
     @Published var errorMessage: String?
     /// Recordings whose file can't be played (e.g. the app was killed before the
@@ -19,6 +25,18 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     @Published private(set) var unplayableIDs: Set<UUID> = []
     /// The index entry of the recording in progress (written when recording starts).
     @Published private(set) var activeRecordingID: UUID?
+    let clock = AudioNotesClock()
+    private var recordingElapsed: TimeInterval {
+        get { clock.recordingElapsed }
+        set { clock.recordingElapsed = newValue }
+    }
+    private var playbackTime: TimeInterval {
+        get { clock.playbackTime }
+        set { clock.playbackTime = newValue }
+    }
+
+    /// Whether the editor shows the audio status pill.
+    var showsStatusPill: Bool { isRecording }
 
     private var recorder: AVAudioRecorder?
     private var activeFileName: String?
@@ -409,16 +427,22 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         }
     }
 
+    /// Runs in the common run-loop mode so times keep updating while the
+    /// canvas is scrolling. Recording time is published once per second (it's
+    /// shown in whole seconds); playback time every tick for the slider.
     private func startTimer() {
         stopTimer()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
             guard let self else { return }
             if self.isRecording, !self.isPaused, let rec = self.recorder {
-                self.recordingElapsed = rec.currentTime
+                let now = rec.currentTime
+                if Int(now) != Int(self.recordingElapsed) { self.recordingElapsed = now }
             } else if let p = self.player, p.isPlaying {
                 self.playbackTime = p.currentTime
             }
         }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
 
     private func stopTimer() {
@@ -464,6 +488,61 @@ struct AudioNotesButton: View {
     }
 }
 
+/// Shows how long the current recording has been running.
+private struct RecordingElapsedText: View {
+    @ObservedObject var clock: AudioNotesClock
+
+    var body: some View {
+        Text(AudioNotesClock.format(clock.recordingElapsed))
+    }
+}
+
+private struct PlaybackSlider: View {
+    let audio: AudioNotesController
+    @ObservedObject var clock: AudioNotesClock
+    let duration: TimeInterval
+
+    var body: some View {
+        Slider(value: Binding(get: { min(clock.playbackTime, duration) }, set: { audio.seek(to: $0) }),
+               in: 0...duration)
+    }
+}
+
+extension AudioNotesClock {
+    static func format(_ t: TimeInterval) -> String {
+        let total = t.isFinite ? max(0, Int(t)) : 0
+        let h = total / 3600, m = (total % 3600) / 60, s = total % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
+    }
+}
+
+/// The capsule over the canvas while recording ("Recording audio 12:34").
+/// Tapping it opens the audio panel.
+struct AudioStatusPill: View {
+    @ObservedObject var audio: AudioNotesController
+    let onTap: () -> Void
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 6) {
+                Circle().fill(Color.white).frame(width: 8, height: 8)
+                Text("Recording audio")
+                    .font(.system(size: 13.5, weight: .semibold))
+                RecordingElapsedText(clock: audio.clock)
+                    .font(.system(size: 13.5, weight: .semibold).monospacedDigit())
+                Text("· Tap to view")
+                    .font(.system(size: 13.5, weight: .semibold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(Capsule().fill(Color.red))
+            .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 struct AudioNotesPanel: View {
     @ObservedObject var audio: AudioNotesController
 
@@ -474,7 +553,7 @@ struct AudioNotesPanel: View {
                     .font(.headline)
                 Spacer()
                 if audio.isRecording {
-                    Text(formatTime(audio.recordingElapsed))
+                    RecordingElapsedText(clock: audio.clock)
                         .font(.subheadline.weight(.semibold).monospacedDigit())
                         .foregroundStyle(.red)
                 }
@@ -560,10 +639,7 @@ struct AudioNotesPanel: View {
                                 }
 
                                 if playing && audio.playbackDuration > 0 {
-                                    Slider(
-                                        value: Binding(get: { audio.playbackTime }, set: { audio.seek(to: $0) }),
-                                        in: 0...audio.playbackDuration
-                                    )
+                                    PlaybackSlider(audio: audio, clock: audio.clock, duration: audio.playbackDuration)
                                 }
                             }
                             .padding(10)
@@ -576,10 +652,5 @@ struct AudioNotesPanel: View {
         }
         .padding(18)
         .frame(minWidth: 280, idealWidth: 340, maxWidth: 380)
-    }
-
-    private func formatTime(_ t: TimeInterval) -> String {
-        let total = max(0, Int(t))
-        return String(format: "%d:%02d", total / 60, total % 60)
     }
 }

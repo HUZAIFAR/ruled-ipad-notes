@@ -42,21 +42,9 @@ struct NoteEditorView: View {
                             .allowsHitTesting(false)
                     }
 
-                    if audio.isRecording {
-                        Button { showAudio = true } label: {
-                            HStack(spacing: 6) {
-                                Circle().fill(Color.white).frame(width: 8, height: 8)
-                                Text("Recording audio · Tap to view")
-                                    .font(.system(size: 13.5, weight: .semibold))
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(Capsule().fill(Color.red))
-                            .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
-                        }
-                        .buttonStyle(.plain)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    if audio.showsStatusPill {
+                        AudioStatusPill(audio: audio) { showAudio = true }
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
                     if model.annotationsHidden || model.inkHidden {
@@ -129,7 +117,7 @@ struct NoteEditorView: View {
                 .animation(.easeInOut(duration: 0.18), value: model.inkHidden)
                 .animation(.easeInOut(duration: 0.18), value: model.tool)
                 .animation(.easeInOut(duration: 0.18), value: model.arrangingImages)
-                .animation(.easeInOut(duration: 0.18), value: audio.isRecording)
+                .animation(.easeInOut(duration: 0.18), value: audio.showsStatusPill)
 
                 if let progress = model.exportProgress {
                     ExportProgressView(progress: progress)
