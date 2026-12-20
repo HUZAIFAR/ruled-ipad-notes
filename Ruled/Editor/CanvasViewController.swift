@@ -36,9 +36,10 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private var lastEdit = Date()
     private var overlayVersion = 0
 
-    /// Previous stroke snapshot used to detect single-stroke natural pen gestures
-    /// (Scribble to Erase, Circle to Lasso, Hold to Snap Shape).
-    private var previousDrawing = PKDrawing()
+    /// How many strokes the canvas held after the last change, while a pen
+    /// gesture is enabled (nil otherwise): a change that adds exactly one is a
+    /// stroke just drawn, the only stroke a gesture may act on.
+    private var knownStrokeCount: Int?
     /// Holds the real drawing safely while `model.annotationsHidden` is true.
     private var hiddenDrawing: PKDrawing?
     private var wasAnnotationsHidden = false
@@ -94,11 +95,13 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     /// Shows `drawing` on the canvas without an undo step, a save or pen
     /// gesture checks: for ink lifted while it is moved, and put back after.
     func setDrawingQuietly(_ drawing: PKDrawing) {
+        let wasInternal = isApplyingInternalChange
         isApplyingInternalChange = true
         noteUndoManager.disableUndoRegistration()
         canvasView.drawing = drawing
         noteUndoManager.enableUndoRegistration()
-        isApplyingInternalChange = false
+        isApplyingInternalChange = wasInternal
+        refreshKnownStrokeCount(force: true)
     }
 
     var currentStickies: [StickyNote] {
@@ -125,7 +128,6 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         canvasView.showsHorizontalScrollIndicator = false
         canvasView.bouncesZoom = true
         canvasView.drawing = model.initialDrawing
-        previousDrawing = model.initialDrawing
         canvasView.delegate = self
         lastEdit = model.store.note(model.noteID)?.modified ?? Date()
 
@@ -328,6 +330,9 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             model.$rulerActive.map { _ in () }.eraseToAnyPublisher(),
             model.$arrangingImages.map { _ in () }.eraseToAnyPublisher(),
             model.$tapeColor.map { _ in () }.eraseToAnyPublisher(),
+            model.$scribbleToErase.map { _ in () }.eraseToAnyPublisher(),
+            model.$circleToLasso.map { _ in () }.eraseToAnyPublisher(),
+            model.$shapeSnapping.map { _ in () }.eraseToAnyPublisher(),
         ]
         Publishers.MergeMany(changes)
             .receive(on: DispatchQueue.main)
@@ -360,6 +365,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             break
         }
         setTouchMode(tool, finger: model.fingerDrawing)
+        refreshKnownStrokeCount()
     }
 
     private func applyAnnotationsVisibility() {
@@ -384,16 +390,15 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             textOverlay.dismissEditing()
             hiddenDrawing = canvasView.drawing
             canvasView.drawing = PKDrawing()
-            previousDrawing = PKDrawing()
         } else {
             let restored = hiddenDrawing ?? PKDrawing()
             hiddenDrawing = nil
             canvasView.drawing = restored
-            previousDrawing = restored
             refreshInkTiles()
         }
         noteUndoManager.enableUndoRegistration()
         isApplyingInternalChange = false
+        refreshKnownStrokeCount(force: true)
     }
 
     private static func clamp(_ value: CGFloat, to range: ClosedRange<CGFloat>) -> CGFloat {
@@ -441,42 +446,68 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
         guard !isLoading, !isApplyingInternalChange else { return }
         selection.clear() // stroke indices may have changed
+        let holdDuration = holdObserver.consumeLastHoldDuration()
 
-        // Handle natural pen gestures when a single new ink stroke completes.
-        if !model.annotationsHidden,
-           !model.inkHidden,
-           (model.tool == .pen || model.tool == .highlighter),
-           tryHandleNaturalGesture(on: canvasView.drawing) {
-            return
+        // Pen gestures look at the one stroke just drawn. The stroke list is
+        // read once, and only while a gesture is on: on a long note it is
+        // tens of thousands of strokes.
+        var newStrokeBounds: CGRect?
+        if gesturesEnabled {
+            let strokes = canvasView.drawing.strokes
+            let addedOne = knownStrokeCount.map { strokes.count == $0 + 1 } ?? false
+            knownStrokeCount = strokes.count
+            if addedOne, let candidate = strokes.last {
+                newStrokeBounds = candidate.renderBounds
+                if handleNaturalGesture(candidate, strokes: strokes, holdDuration: holdDuration) {
+                    return
+                }
+            }
+        } else {
+            knownStrokeCount = nil
         }
 
-        previousDrawing = canvasView.drawing
-        growPagesIfNeeded()
+        growPagesIfNeeded(newInk: newStrokeBounds)
         markUnsaved(.ink)
         lastEdit = Date()
         LiveShareService.shared.noteDidChange()
-        DispatchQueue.main.async { [weak self] in self?.updateUndoState() }
     }
 
-    /// Returns true if the newly drawn stroke was consumed by Shape Snap,
-    /// Scribble-to-Erase, or Circle-to-Lasso.
-    private func tryHandleNaturalGesture(on newDrawing: PKDrawing) -> Bool {
-        let oldStrokes = previousDrawing.strokes
-        let newStrokes = newDrawing.strokes
-        guard newStrokes.count == oldStrokes.count + 1, let candidate = newStrokes.last else {
-            return false
+    /// Whether a pen gesture could act on the next stroke.
+    private var gesturesEnabled: Bool {
+        guard hiddenDrawing == nil, !selection.isDragging else { return false }
+        switch model.tool {
+        case .pen: return model.shapeSnapping || model.scribbleToErase || model.circleToLasso
+        case .highlighter: return model.shapeSnapping
+        default: return false
         }
-        let baseDrawing = PKDrawing(strokes: oldStrokes)
-        let holdDuration = holdObserver.consumeLastHoldDuration()
+    }
+
+    /// Keeps `knownStrokeCount` while gestures are on. `force` recounts after
+    /// the drawing was replaced; otherwise only a missing count is filled in.
+    private func refreshKnownStrokeCount(force: Bool = false) {
+        guard gesturesEnabled else {
+            knownStrokeCount = nil
+            return
+        }
+        if force || knownStrokeCount == nil {
+            knownStrokeCount = canvasView.drawing.strokes.count
+        }
+    }
+
+    /// Returns true if the stroke just drawn was consumed by Shape Snap,
+    /// Scribble to Erase, or Circle to Lasso. `strokes` is the drawing with
+    /// `candidate` as its last stroke.
+    private func handleNaturalGesture(_ candidate: PKStroke, strokes: [PKStroke], holdDuration: CFTimeInterval) -> Bool {
+        let existing = strokes.dropLast()
 
         // 1. Hold-to-Snap Shape (highest priority when the user deliberately held still)
         if model.shapeSnapping && holdDuration >= ShapeHoldObserver.snapThreshold {
             if let snapped = PenGestures.recognizeShape(from: candidate, zoomScale: zoomScale) {
-                undoPencilKitLastStrokeIfPossible(expectedCount: newStrokes.count)
-                let replaced = PKDrawing(strokes: oldStrokes + [snapped])
+                undoPencilKitLastStrokeIfPossible(expectedCount: strokes.count)
                 lightHaptic.impactOccurred()
                 model.showToast("Shape snapped")
-                commitDrawingOnly(replaced, previous: baseDrawing, actionName: "Snap Shape")
+                commitDrawingOnly(PKDrawing(strokes: existing + [snapped]),
+                                  previous: PKDrawing(strokes: existing), actionName: "Snap Shape")
                 return true
             }
         }
@@ -484,37 +515,33 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         // 2. Scribble to Erase (pen only — highlighting back and forth must never erase ink!)
         if model.tool == .pen,
            model.scribbleToErase,
-           let hits = PenGestures.detectScribble(stroke: candidate, in: oldStrokes, zoomScale: zoomScale) {
-            undoPencilKitLastStrokeIfPossible(expectedCount: newStrokes.count)
+           let hits = PenGestures.detectScribble(stroke: candidate, in: Array(existing), zoomScale: zoomScale) {
+            undoPencilKitLastStrokeIfPossible(expectedCount: strokes.count)
             let hitSet = Set(hits)
-            let kept = oldStrokes.enumerated().filter { !hitSet.contains($0.offset) }.map(\.element)
+            let kept = existing.enumerated().filter { !hitSet.contains($0.offset) }.map(\.element)
             let flashRect = candidate.renderBounds.insetBy(dx: -8, dy: -8)
             showErasePuff(at: flashRect)
             lightHaptic.impactOccurred()
             model.showToast("Erased \(hits.count == 1 ? "stroke" : "\(hits.count) strokes")")
-            commitDrawingOnly(PKDrawing(strokes: kept), previous: baseDrawing, actionName: "Scribble Erase")
+            commitDrawingOnly(PKDrawing(strokes: kept), previous: PKDrawing(strokes: existing), actionName: "Scribble Erase")
             return true
         }
 
         // 3. Circle to Lasso (pen only)
         if model.tool == .pen,
            model.circleToLasso,
-           let match = PenGestures.detectLassoLoop(stroke: candidate, in: oldStrokes, zoomScale: zoomScale) {
+           let match = PenGestures.detectLassoLoop(stroke: candidate, in: Array(existing), zoomScale: zoomScale) {
             lightHaptic.impactOccurred()
-            let savedRing = newDrawing
-            undoPencilKitLastStrokeIfPossible(expectedCount: newStrokes.count)
-            isApplyingInternalChange = true
-            noteUndoManager.disableUndoRegistration()
-            canvasView.drawing = baseDrawing
-            noteUndoManager.enableUndoRegistration()
-            previousDrawing = baseDrawing
-            isApplyingInternalChange = false
+            undoPencilKitLastStrokeIfPossible(expectedCount: strokes.count)
+            setDrawingQuietly(PKDrawing(strokes: existing))
 
             preservingCircleSelection = true
             model.tool = .box
             selection.selectFromCircleGesture(indices: match.enclosedIndices) { [weak self] in
                 guard let self else { return }
-                self.commitDrawingOnly(savedRing, previous: baseDrawing, actionName: "Keep Circle")
+                // Put the ring back as ink on top of whatever is there now.
+                let current = self.canvasView.drawing
+                self.commit(PKDrawing(strokes: current.strokes + [candidate]), previous: current, actionName: "Keep Circle")
             }
             model.showToast("Selected \(match.enclosedIndices.count == 1 ? "1 stroke" : "\(match.enclosedIndices.count) strokes")")
             return true
@@ -540,7 +567,6 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         isApplyingInternalChange = true
         commit(newDrawing, previous: previous, actionName: actionName)
         isApplyingInternalChange = false
-        previousDrawing = newDrawing
     }
 
     private func showErasePuff(at rect: CGRect) {
@@ -561,8 +587,11 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         }, completion: { _ in puff.removeFromSuperview() })
     }
 
-    private func growPagesIfNeeded() {
-        let needed = PageLayout.pagesNeeded(for: activeDrawing.bounds)
+    /// Adds pages so every stroke has one, plus a blank page after the last
+    /// ink. `newInk` is the bounds of a stroke just added to ink that already
+    /// fits; without it the whole drawing is measured.
+    private func growPagesIfNeeded(newInk: CGRect? = nil) {
+        let needed = PageLayout.pagesNeeded(for: newInk ?? activeDrawing.bounds)
         guard needed > model.pageCount else { return }
         model.pageCount = needed
         markUnsaved(.ink) // the page count is saved with the ink
@@ -703,6 +732,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             model.store.setBookmarkedPages(bookmarks, for: model.noteID)
         }
         if let drawing = edit.drawing {
+            let wasInternal = isApplyingInternalChange
             isApplyingInternalChange = true
             noteUndoManager.disableUndoRegistration()
             if model.annotationsHidden || model.inkHidden {
@@ -711,8 +741,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                 canvasView.drawing = drawing
             }
             noteUndoManager.enableUndoRegistration()
-            previousDrawing = drawing
-            isApplyingInternalChange = false
+            isApplyingInternalChange = wasInternal
+            refreshKnownStrokeCount(force: true)
             markUnsaved(.ink)
         }
         if edit.drawing != nil || edit.pages != nil {
