@@ -169,8 +169,9 @@ struct FolderView: View {
     /// Searches the whole library, whichever folder this is.
     @State private var query = ""
     @State private var showNewNote = false
-    /// Set by the New Note popup; the note opens once the popup has closed.
-    @State private var noteToOpen: UUID?
+    /// What the New Note popup asked for; done once the popup has closed.
+    private enum AfterSheet { case open(UUID), importPDF }
+    @State private var afterSheet: AfterSheet?
 
     @State private var newFolderPrompt = false
     @State private var newFolderName = ""
@@ -415,18 +416,20 @@ struct FolderView: View {
             MoveSheet(item: item)
         }
         .sheet(isPresented: $showNewNote, onDismiss: {
-            if let id = noteToOpen {
-                noteToOpen = nil
-                openNote = OpenNote(id: id)
+            guard let action = afterSheet else { return }
+            afterSheet = nil
+            switch action {
+            case .open(let id): openNote = OpenNote(id: id)
+            case .importPDF: beginImport(.pdf)
             }
         }) {
             NewNoteSheet(
                 onCreate: { style, color, title in
                     let created = store.createNote(title: title, in: folderID, style: style)
                     store.setPaperColor(color, for: created.id)
-                    noteToOpen = created.id
+                    afterSheet = .open(created.id)
                 },
-                onImportPDF: { beginImport(.pdf) }
+                onImportPDF: { afterSheet = .importPDF }
             )
         }
     }

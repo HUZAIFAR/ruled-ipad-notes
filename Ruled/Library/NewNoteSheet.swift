@@ -27,10 +27,8 @@ struct NewNoteSheet: View {
 
                     if let onImportPDF {
                         Button {
+                            onImportPDF()
                             dismiss()
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                                onImportPDF()
-                            }
                         } label: {
                             HStack(spacing: 12) {
                                 Image(systemName: "doc.badge.plus")
