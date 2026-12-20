@@ -1600,19 +1600,90 @@ final class LibraryStore: ObservableObject {
     }
 }
 
-/// Small in-memory cache for library thumbnails.
+/// Bounded in-memory cache for library thumbnails. Use `load(for:url:)`
+/// from the library grid: it decodes PNGs off the main thread.
 final class ThumbnailCache {
     static let shared = ThumbnailCache()
     private let cache = NSCache<NSString, UIImage>()
+    private let decodeQueue = DispatchQueue(label: "ruled.thumbnails.decode", qos: .userInitiated,
+                                            attributes: .concurrent)
+    /// Bumped by `invalidate`, so a decode that started before a thumbnail
+    /// was rewritten never puts the old picture back in the cache.
+    private let generations = OSAllocatedUnfairLock(initialState: [UUID: Int]())
+    private var memoryWarning: NSObjectProtocol?
 
+    init() {
+        cache.countLimit = 150
+        cache.totalCostLimit = 48 * 1024 * 1024 // ~100 decoded 560×792 thumbnails
+        memoryWarning = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil
+        ) { [weak self] _ in
+            self?.cache.removeAllObjects()
+        }
+    }
+
+    /// The cached thumbnail, if any, without touching the disk.
+    func cachedImage(for id: UUID) -> UIImage? {
+        cache.object(forKey: id.uuidString as NSString)
+    }
+
+    /// The cached thumbnail, or reads it from disk on the calling thread.
+    /// Prefer `load(for:url:)` on the main thread.
     func image(for id: UUID, url: URL) -> UIImage? {
-        if let hit = cache.object(forKey: id.uuidString as NSString) { return hit }
-        guard let image = UIImage(contentsOfFile: url.path) else { return nil }
-        cache.setObject(image, forKey: id.uuidString as NSString)
+        if let hit = cachedImage(for: id) { return hit }
+        let generation = currentGeneration(of: id)
+        guard let image = Self.decode(url) else { return nil }
+        store(image, for: id, generation: generation)
         return image
     }
 
+    /// The cached thumbnail at once, or decodes the PNG off the main thread
+    /// (fully, so drawing it doesn't decode on main either).
+    func load(for id: UUID, url: URL) async -> UIImage? {
+        if let hit = cachedImage(for: id) { return hit }
+        return await withCheckedContinuation { continuation in
+            load(for: id, url: url, queue: nil) { continuation.resume(returning: $0) }
+        }
+    }
+
+    /// Callback form of `load(for:url:)`; `completion` runs on `queue`
+    /// (main by default; nil means the decoding queue).
+    func load(for id: UUID, url: URL, queue: DispatchQueue? = .main,
+              completion: @escaping (UIImage?) -> Void) {
+        if let hit = cachedImage(for: id) {
+            if let queue { queue.async { completion(hit) } } else { completion(hit) }
+            return
+        }
+        let generation = currentGeneration(of: id)
+        decodeQueue.async { [self] in
+            let image = Self.decode(url)
+            if let image { store(image, for: id, generation: generation) }
+            if let queue { queue.async { completion(image) } } else { completion(image) }
+        }
+    }
+
     func invalidate(_ id: UUID) {
-        cache.removeObject(forKey: id.uuidString as NSString)
+        generations.withLock { generations in
+            generations[id, default: 0] += 1
+            cache.removeObject(forKey: id.uuidString as NSString)
+        }
+    }
+
+    private func currentGeneration(of id: UUID) -> Int {
+        generations.withLock { $0[id] ?? 0 }
+    }
+
+    private func store(_ image: UIImage, for id: UUID, generation: Int) {
+        let pixels = image.size.width * image.scale * image.size.height * image.scale
+        let cost = Int(pixels.isFinite ? pixels * 4 : 0)
+        generations.withLock { generations in
+            guard (generations[id] ?? 0) == generation else { return } // rewritten meanwhile
+            cache.setObject(image, forKey: id.uuidString as NSString, cost: cost)
+        }
+    }
+
+    private static func decode(_ url: URL) -> UIImage? {
+        guard let image = UIImage(contentsOfFile: url.path) else { return nil }
+        return image.preparingForDisplay() ?? image
     }
 }
