@@ -55,6 +55,7 @@
 				4E0A00000000000000000007 /* Sources */,
 				4E0A00000000000000000003 /* Frameworks */,
 				4E0A00000000000000000008 /* Resources */,
+				4E0A00000000000000000010 /* Strip simulator-only Bonjour type */,
 			);
 			buildRules = (
 			);
@@ -113,6 +114,31 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		4E0A00000000000000000010 /* Strip simulator-only Bonjour type */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)",
+			);
+			name = "Strip simulator-only Bonjour type";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)",
+				"$(DERIVED_FILE_DIR)/strip-dev-bonjour.stamp",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "# The simulator build browses _ruledlive-dev._tcp for test receivers\n# (LiveShareService.serviceType); device builds never do. Keep it out of\n# Release device builds, the ones that ship. Debug and simulator builds\n# keep both types.\ntouch \"${DERIVED_FILE_DIR}/strip-dev-bonjour.stamp\"\nif [ \"${CONFIGURATION}\" != \"Release\" ] || [ \"${PLATFORM_NAME}\" != \"iphoneos\" ]; then\n  exit 0\nfi\nplist=\"${TARGET_BUILD_DIR}/${INFOPLIST_PATH}\"\nformat=$(head -c 6 \"${plist}\")\ni=0\nwhile value=$(/usr/libexec/PlistBuddy -c \"Print :NSBonjourServices:${i}\" \"${plist}\" 2>/dev/null); do\n  if [ \"${value}\" = \"_ruledlive-dev._tcp\" ]; then\n    /usr/libexec/PlistBuddy -c \"Delete :NSBonjourServices:${i}\" \"${plist}\"\n  else\n    i=$((i + 1))\n  fi\ndone\n# PlistBuddy writes XML; keep the binary format Xcode produced.\nif [ \"${format}\" = \"bplist\" ]; then\n  /usr/bin/plutil -convert binary1 \"${plist}\"\nfi\n";
+			showEnvVarsInLog = 0;
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		4E0A00000000000000000007 /* Sources */ = {
