@@ -103,14 +103,16 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
         imagesEditOverlay.frame = view.bounds
         imagesEditOverlay.setItems(model.initialImages)
-        imagesEditOverlay.onChange = { [weak self] items in
+        imagesEditOverlay.onChange = { [weak self] items, ended in
             guard let self else { return }
             self.imagesDisplay.setItems(items)
             self.model.imageCount = items.count
-            self.overlayVersion &+= 1
-            self.model.store.savePageImages(items, for: self.model.noteID)
-            self.scheduleSave()
-            LiveShareService.shared.noteDidChange()
+            if ended {
+                self.overlayVersion &+= 1
+                self.model.store.savePageImages(items, for: self.model.noteID)
+                self.scheduleSave()
+                LiveShareService.shared.noteDidChange()
+            }
         }
         imagesEditOverlay.onDelete = { [weak self] removed in
             guard let self else { return }
@@ -121,12 +123,14 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         // Typed text boxes sit above ink and below sticky notes.
         textOverlay.frame = view.bounds
         textOverlay.setBoxes(model.initialTextBoxes)
-        textOverlay.onChange = { [weak self] items in
+        textOverlay.onChange = { [weak self] items, ended in
             guard let self else { return }
-            self.overlayVersion &+= 1
-            self.model.store.saveTextBoxes(items, for: self.model.noteID)
-            self.scheduleSave()
-            LiveShareService.shared.noteDidChange()
+            if ended {
+                self.overlayVersion &+= 1
+                self.model.store.saveTextBoxes(items, for: self.model.noteID)
+                self.scheduleSave()
+                LiveShareService.shared.noteDidChange()
+            }
         }
         view.addSubview(textOverlay)
 
@@ -157,6 +161,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         selection.install(on: canvasView)
         space.install(on: canvasView)
         space.onFinish = { [weak self] in self?.model.backToInk() }
+        textOverlay.install(on: canvasView)
         tapeOverlay.install(on: canvasView)
         laser.install(on: canvasView)
         holdObserver.install(on: canvasView)
@@ -189,6 +194,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         super.viewWillDisappear(animated)
         stickyOverlay.dismissKeyboard()
         textOverlay.dismissEditing()
+        laser.isEnabled = false
         flushSave()
         LiveShareService.shared.detach(self)
     }
@@ -1043,6 +1049,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         selection.clear()
         stickyOverlay.dismissKeyboard()
         textOverlay.dismissEditing()
+        laser.isEnabled = false
         flushSave()
         let drawing = format == .pdfClean ? PKDrawing() : activeDrawing
         let stickies = format == .pdfClean ? [] : stickyOverlay.notes

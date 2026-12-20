@@ -76,7 +76,7 @@ final class PageImagesEditOverlay: UIView {
         }
     }
 
-    var onChange: (([PageImage]) -> Void)?
+    var onChange: (([PageImage], _ ended: Bool) -> Void)?
     var onDelete: ((PageImage) -> Void)?
 
     init(host: CanvasViewController) {
@@ -89,6 +89,18 @@ final class PageImagesEditOverlay: UIView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    // Passthrough: only intercept touches directly on an image handle.
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard isEditing, !isHidden, alpha > 0.01 else { return nil }
+        for subview in subviews.reversed() where !subview.isHidden && subview.alpha > 0.01 {
+            let local = convert(point, to: subview)
+            if let hit = subview.hitTest(local, with: event) {
+                return hit
+            }
+        }
+        return nil
+    }
+
     func setItems(_ newItems: [PageImage]) {
         items = newItems
         let keep = Set(newItems.map(\.id))
@@ -98,8 +110,8 @@ final class PageImagesEditOverlay: UIView {
         }
         for item in newItems where handleViews[item.id] == nil {
             let v = ImageHandleView(id: item.id)
-            v.onMove = { [weak self] id, delta in self?.move(id, deltaScreen: delta) }
-            v.onResize = { [weak self] id, delta in self?.resize(id, deltaScreen: delta) }
+            v.onMove = { [weak self] id, delta, ended in self?.move(id, deltaScreen: delta, ended: ended) }
+            v.onResize = { [weak self] id, delta, ended in self?.resize(id, deltaScreen: delta, ended: ended) }
             v.onDelete = { [weak self] id in self?.delete(id) }
             addSubview(v)
             handleViews[item.id] = v
@@ -124,44 +136,49 @@ final class PageImagesEditOverlay: UIView {
         }
     }
 
-    private func move(_ id: UUID, deltaScreen: CGPoint) {
+    private func move(_ id: UUID, deltaScreen: CGPoint, ended: Bool) {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
         let z = max(host.zoomScale, 0.01)
         items[i].x += deltaScreen.x / z
         items[i].y += deltaScreen.y / z
         items[i].clampToPage()
         layoutHandles()
-        onChange?(items)
+        onChange?(items, ended)
     }
 
-    private func resize(_ id: UUID, deltaScreen: CGPoint) {
+    private func resize(_ id: UUID, deltaScreen: CGPoint, ended: Bool) {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
         let z = max(host.zoomScale, 0.01)
-        let aspect = max(items[i].width / max(items[i].height, 1), 0.1)
-        let newWidth = min(max(items[i].width + deltaScreen.x / z, PageImage.minSide), PageImage.maxWidth)
-        let newHeight = newWidth / aspect
-        if newHeight <= PageImage.maxHeight && newHeight >= PageImage.minSide {
-            items[i].width = newWidth
-            items[i].height = newHeight
-        }
+        let w = max(items[i].width, 1), h = max(items[i].height, 1)
+        let diagSq = w * w + h * h
+        let proj = ((deltaScreen.x / z) * w + (deltaScreen.y / z) * h) / max(diagSq, 1)
+        var scale = max(0.05, 1.0 + proj)
+        let minScale = max(PageImage.minSide / w, PageImage.minSide / h)
+        let maxScale = min(PageImage.maxWidth / w, PageImage.maxHeight / h)
+        scale = min(max(scale, minScale), max(minScale, maxScale))
+        items[i].width = w * scale
+        items[i].height = h * scale
         items[i].clampToPage()
         layoutHandles()
-        onChange?(items)
+        onChange?(items, ended)
     }
 
     private func delete(_ id: UUID) {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
         let removed = items.remove(at: i)
         handleViews.removeValue(forKey: id)?.removeFromSuperview()
+        if items.isEmpty {
+            host.model.arrangingImages = false
+        }
         onDelete?(removed)
-        onChange?(items)
+        onChange?(items, true)
     }
 }
 
 private final class ImageHandleView: UIView {
     let imageID: UUID
-    var onMove: ((UUID, CGPoint) -> Void)?
-    var onResize: ((UUID, CGPoint) -> Void)?
+    var onMove: ((UUID, CGPoint, _ ended: Bool) -> Void)?
+    var onResize: ((UUID, CGPoint, _ ended: Bool) -> Void)?
     var onDelete: ((UUID) -> Void)?
 
     private let border = CAShapeLayer()
@@ -227,13 +244,13 @@ private final class ImageHandleView: UIView {
         guard let container = superview else { return }
         let d = g.translation(in: container)
         g.setTranslation(.zero, in: container)
-        onMove?(imageID, d)
+        onMove?(imageID, d, g.state == .ended || g.state == .cancelled)
     }
 
     @objc private func handleResize(_ g: UIPanGestureRecognizer) {
         guard let container = superview else { return }
         let d = g.translation(in: container)
         g.setTranslation(.zero, in: container)
-        onResize?(imageID, d)
+        onResize?(imageID, d, g.state == .ended || g.state == .cancelled)
     }
 }

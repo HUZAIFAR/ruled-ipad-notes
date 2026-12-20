@@ -17,7 +17,8 @@ final class TextBoxesOverlay: UIView {
         }
     }
 
-    var onChange: (([PageTextBox]) -> Void)?
+    var onChange: (([PageTextBox], _ ended: Bool) -> Void)?
+    private var dismissTap: UITapGestureRecognizer?
 
     init(host: CanvasViewController) {
         self.host = host
@@ -28,16 +29,45 @@ final class TextBoxesOverlay: UIView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    func install(on canvas: PKCanvasView) {
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleOutsideTap(_:)))
+        tap.cancelsTouchesInView = false
+        tap.delaysTouchesBegan = false
+        canvas.addGestureRecognizer(tap)
+        dismissTap = tap
+    }
+
+    @objc private func handleOutsideTap(_ g: UITapGestureRecognizer) {
+        guard activeID != nil, g.state == .ended else { return }
+        let pt = g.location(in: self)
+        for subview in subviews where !subview.isHidden && subview.alpha > 0.01 {
+            if subview.frame.insetBy(dx: -16, dy: -36).contains(pt) { return }
+        }
+        dismissEditing()
+    }
+
+    // Pure passthrough: NEVER mutate state inside hitTest (hover/accessibility queries trigger it).
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard !isHidden, alpha > 0.01 else { return nil }
         for subview in subviews.reversed() where !subview.isHidden && subview.alpha > 0.01 {
             let local = convert(point, to: subview)
+            // Inactive text boxes only intercept touches when NOT actively writing/erasing/taping with Pencil.
+            if let tv = subview as? TextBoxView, tv.boxID != activeID {
+                let tool = host.model.tool
+                let inInkOrOverlayTool = tool == .pen || tool == .highlighter || tool == .eraser || tool == .tape || tool == .laser
+                if inInkOrOverlayTool && event?.allTouches?.contains(where: { $0.type == .pencil }) == true {
+                    continue
+                }
+                if inInkOrOverlayTool && !host.model.fingerDrawing && event?.type == .touches {
+                    // Allow finger taps to edit inactive text boxes; let Pencil pass through to draw.
+                    if let hit = subview.hitTest(local, with: event) { return hit }
+                    continue
+                }
+                if inInkOrOverlayTool { continue }
+            }
             if let hit = subview.hitTest(local, with: event) {
                 return hit
             }
-        }
-        if activeID != nil {
-            dismissEditing()
         }
         return nil
     }
@@ -64,7 +94,7 @@ final class TextBoxesOverlay: UIView {
             view.setEditingChrome(true)
             view.focusText()
         }
-        onChange?(boxes)
+        onChange?(boxes, true)
         return box
     }
 
@@ -76,7 +106,7 @@ final class TextBoxesOverlay: UIView {
         boxes.removeAll { $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.background == .clear }
         if boxes.count != before {
             syncViews()
-            onChange?(boxes)
+            onChange?(boxes, true)
         }
         for v in views.values { v.setEditingChrome(false) }
     }
@@ -112,8 +142,8 @@ final class TextBoxesOverlay: UIView {
                 let v = TextBoxView(box: box)
                 v.onActivate = { [weak self] id in self?.activate(id) }
                 v.onUpdate = { [weak self] updated in self?.update(updated) }
-                v.onMove = { [weak self] id, delta in self?.move(id, deltaScreen: delta) }
-                v.onResize = { [weak self] id, delta in self?.resize(id, deltaScreen: delta) }
+                v.onMove = { [weak self] id, delta, ended in self?.move(id, deltaScreen: delta, ended: ended) }
+                v.onResize = { [weak self] id, delta, ended in self?.resize(id, deltaScreen: delta, ended: ended) }
                 v.onDelete = { [weak self] id in self?.delete(id) }
                 addSubview(v)
                 views[box.id] = v
@@ -133,27 +163,27 @@ final class TextBoxesOverlay: UIView {
         copy.clampToPage()
         boxes[i] = copy
         views[copy.id]?.configure(with: copy, active: activeID == copy.id)
-        onChange?(boxes)
+        onChange?(boxes, true)
     }
 
-    private func move(_ id: UUID, deltaScreen: CGPoint) {
+    private func move(_ id: UUID, deltaScreen: CGPoint, ended: Bool) {
         guard let i = boxes.firstIndex(where: { $0.id == id }) else { return }
         let z = max(host.zoomScale, 0.01)
         boxes[i].x += deltaScreen.x / z
         boxes[i].y += deltaScreen.y / z
         boxes[i].clampToPage()
         layoutBoxes()
-        onChange?(boxes)
+        onChange?(boxes, ended)
     }
 
-    private func resize(_ id: UUID, deltaScreen: CGPoint) {
+    private func resize(_ id: UUID, deltaScreen: CGPoint, ended: Bool) {
         guard let i = boxes.firstIndex(where: { $0.id == id }) else { return }
         let z = max(host.zoomScale, 0.01)
         boxes[i].width += deltaScreen.x / z
         boxes[i].height += deltaScreen.y / z
         boxes[i].clampToPage()
         layoutBoxes()
-        onChange?(boxes)
+        onChange?(boxes, ended)
     }
 
     private func delete(_ id: UUID) {
@@ -161,18 +191,19 @@ final class TextBoxesOverlay: UIView {
         boxes.removeAll { $0.id == id }
         views.removeValue(forKey: id)?.removeFromSuperview()
         if activeID == id { activeID = nil }
-        onChange?(boxes)
+        onChange?(boxes, true)
     }
 }
 
 private final class TextBoxView: UIView, UITextViewDelegate {
     private var box: PageTextBox
+    var boxID: UUID { box.id }
     private var chromeVisible = false
 
     var onActivate: ((UUID) -> Void)?
     var onUpdate: ((PageTextBox) -> Void)?
-    var onMove: ((UUID, CGPoint) -> Void)?
-    var onResize: ((UUID, CGPoint) -> Void)?
+    var onMove: ((UUID, CGPoint, _ ended: Bool) -> Void)?
+    var onResize: ((UUID, CGPoint, _ ended: Bool) -> Void)?
     var onDelete: ((UUID) -> Void)?
 
     private let borderLayer = CAShapeLayer()
@@ -356,10 +387,15 @@ private final class TextBoxView: UIView, UITextViewDelegate {
         borderLayer.path = UIBezierPath(roundedRect: bounds, cornerRadius: 6).cgPath
         CATransaction.commit()
 
-        let barW: CGFloat = 204
-        let barH: CGFloat = 28
-        toolbar.frame = CGRect(x: max(0, (size.width - barW) / 2), y: -barH - 6, width: barW, height: barH)
-        stack.frame = toolbar.bounds.insetBy(dx: 6, dy: 1)
+        let barW: CGFloat = 216
+        let barH: CGFloat = 30
+        let barY: CGFloat = topLeft.y < 44 ? size.height + 6 : -barH - 6
+        let rawBarX = (size.width - barW) / 2
+        let minBarX = (8 - topLeft.x) / max(zoom, 0.01)
+        let maxBarX = ((superview?.bounds.width ?? 744) - 8 - topLeft.x) / max(zoom, 0.01) - barW
+        let barX = maxBarX >= minBarX ? min(max(rawBarX, minBarX), maxBarX) : rawBarX
+        toolbar.frame = CGRect(x: barX, y: barY, width: barW, height: barH)
+        stack.frame = toolbar.bounds.insetBy(dx: 6, dy: 2)
 
         dragHandle.frame = CGRect(x: -10, y: -10, width: 20, height: 20)
         resizeHandle.frame = CGRect(x: size.width - 20, y: size.height - 20, width: 22, height: 22)
@@ -379,14 +415,14 @@ private final class TextBoxView: UIView, UITextViewDelegate {
         guard let container = superview else { return }
         let delta = g.translation(in: container)
         g.setTranslation(.zero, in: container)
-        onMove?(box.id, delta)
+        onMove?(box.id, delta, g.state == .ended || g.state == .cancelled)
     }
 
     @objc private func handleResize(_ g: UIPanGestureRecognizer) {
         guard let container = superview else { return }
         let delta = g.translation(in: container)
         g.setTranslation(.zero, in: container)
-        onResize?(box.id, delta)
+        onResize?(box.id, delta, g.state == .ended || g.state == .cancelled)
     }
 
     func textViewDidBeginEditing(_ textView: UITextView) {

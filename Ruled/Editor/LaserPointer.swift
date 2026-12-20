@@ -121,6 +121,11 @@ private final class LaserTrailView: UIView {
         setNeedsDisplay()
     }
 
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil { stopDisplayLink() }
+    }
+
     private func startDisplayLink() {
         guard displayLink == nil else { return }
         let link = CADisplayLink(target: self, selector: #selector(tick))

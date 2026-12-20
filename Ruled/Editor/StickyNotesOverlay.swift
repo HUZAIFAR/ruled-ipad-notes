@@ -101,6 +101,7 @@ final class StickyNotesOverlay: UIView {
     }
 
     func dismissKeyboard() {
+        activeNoteID = nil
         endEditing(true)
     }
 
@@ -221,6 +222,7 @@ final class StickyNotesOverlay: UIView {
 
     private func delete(_ id: UUID) {
         guard let i = notes.firstIndex(where: { $0.id == id }) else { return }
+        if activeNoteID == id { activeNoteID = nil }
         dismissKeyboard()
         notes.remove(at: i)
         if let v = views.removeValue(forKey: id) {
@@ -407,10 +409,15 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
         return CGSize(width: note.width, height: note.height)
     }
 
+    private var lastAppliedSize: CGSize = .zero
+
     func applyZoom(_ zoom: CGFloat, topLeft: CGPoint, size: CGSize) {
-        transform = .identity
-        bounds = CGRect(origin: .zero, size: size)
-        layoutInternal(size: size)
+        if lastAppliedSize != size {
+            lastAppliedSize = size
+            transform = .identity
+            bounds = CGRect(origin: .zero, size: size)
+            layoutInternal(size: size)
+        }
         transform = CGAffineTransform(scaleX: zoom, y: zoom)
         center = CGPoint(x: topLeft.x + size.width * zoom / 2,
                          y: topLeft.y + size.height * zoom / 2)
