@@ -728,14 +728,6 @@ struct EditorToolbar: View {
     }
 }
 
-private extension View {
-    func shown(_ visible: Bool) -> some View {
-        opacity(visible ? 1 : 0)
-            .allowsHitTesting(visible)
-            .accessibilityHidden(!visible)
-    }
-}
-
 /// The Live button with its popover state held by the toolbar, so the popover
 /// survives a change of toolbar layout.
 private struct ToolbarLiveButton: View {
