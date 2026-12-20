@@ -1,30 +1,45 @@
+import QuartzCore
 import UIKit
 
 /// Sits behind the (transparent) canvas, outside PencilKit's own view tree, and
-/// covers the visible viewport. It redraws the pages that are on screen for the
-/// current scroll offset and zoom, so lines stay crisp at any zoom and memory
-/// stays at one screen's worth no matter how many pages the note has.
+/// covers the visible viewport.
 ///
-/// For PDF-backed notes, pages mapped to a PDF page render asynchronously via
-/// `PDFBackdrop`'s bitmap cache so scrolling stays smooth while staying sharp
-/// as you pinch to zoom.
+/// Each visible page is a few Core Animation layers showing a cached bitmap —
+/// a rendered PDF page, or the paper pattern drawn once by `PaperRenderer` and
+/// shared by every paper page — moved to follow the canvas's scroll offset and
+/// zoom. Nothing is drawn per frame: scrolling costs the main thread a few
+/// layer-frame changes and the GPU composites the pages. (Redrawing the whole
+/// screen on the CPU every scroll frame took 30–40 ms a frame on PDFs.)
+///
+/// Bitmaps render off the main thread through `PageRenderQueue`, the pages
+/// nearest the middle of the screen first.
 final class PaperBackgroundView: UIView {
-    var zoomScale: CGFloat = 1
+    private(set) var zoomScale: CGFloat = 1
     /// The canvas's content offset (its bounds origin), in zoomed points.
-    var contentOrigin: CGPoint = .zero
-    var pageCount: Int = 1
-    var style: PaperStyle = .lined
-    var paperColor: PaperColor = .white
-    var pdfBackdrop: PDFBackdrop?
-    var pdfPageMap: [Int?]?
+    private(set) var contentOrigin: CGPoint = .zero
+    private(set) var pageCount: Int = 1
+    private(set) var style: PaperStyle = .lined
+    private(set) var paperColor: PaperColor = .white
+    private(set) var pdfBackdrop: PDFBackdrop?
+    private(set) var pdfPageMap: [Int?]?
 
-    /// Renders PDF pages off the main thread, visible pages first.
+    /// Renders page bitmaps off the main thread, visible pages first.
     let renderQueue = PageRenderQueue()
+    /// How many times a page layer was given a different bitmap (for measuring).
+    private(set) var contentChanges = 0
+
+    /// Layers of the pages on screen, by note page index, and spare ones.
+    private var slots: [Int: PageSlot] = [:]
+    private var spareSlots: [PageSlot] = []
+
     /// When each visible page (note page index) came on screen.
     private var visibleSince: [Int: CFTimeInterval] = [:]
     /// When the set of visible pages last changed.
     private var visibleChanged: CFTimeInterval = 0
     private var replanAt: CFTimeInterval = .infinity
+    /// What the last render plan was made for; planning again is only needed
+    /// when this changes, a bitmap arrives, or a settle delay passes.
+    private var planSignature: [AnyHashable] = []
 
     /// A page must stay on screen this long before its sharp bitmap is
     /// rendered, so pages flying past during a fling or a scroll-bar drag
@@ -40,13 +55,16 @@ final class PaperBackgroundView: UIView {
         isOpaque = true
         backgroundColor = PaperRenderer.deskColor
         isUserInteractionEnabled = false
-        contentMode = .redraw
-        renderQueue.onImageReady = { [weak self] _ in self?.setNeedsDisplay() }
+        renderQueue.onImageReady = { [weak self] _ in
+            guard let self else { return }
+            self.planSignature = []
+            self.layoutPages()
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    /// Matches the canvas's scroll position and zoom, then redraws.
+    /// Matches the canvas's scroll position and zoom.
     func update(contentOrigin: CGPoint, zoomScale: CGFloat, pageCount: Int,
                 style: PaperStyle, paperColor: PaperColor = .white,
                 pdfBackdrop: PDFBackdrop? = nil, pdfPageMap: [Int?]? = nil) {
@@ -57,11 +75,142 @@ final class PaperBackgroundView: UIView {
         self.paperColor = paperColor
         self.pdfBackdrop = pdfBackdrop
         self.pdfPageMap = pdfPageMap
-        planRenders()
-        setNeedsDisplay()
+        layoutPages()
     }
 
-    // MARK: Render planning
+    // MARK: Page layers
+
+    /// What a page shows.
+    private enum PageContent: Equatable {
+        /// A PDF page (0-based index in the PDF).
+        case pdf(Int)
+        /// The note's paper.
+        case paper
+    }
+
+    private func content(ofPage page: Int) -> PageContent {
+        if let map = pdfPageMap, page >= 0, page < map.count, let pdfPageIndex = map[page], pdfBackdrop != nil {
+            return .pdf(pdfPageIndex)
+        }
+        return .paper
+    }
+
+    /// Positions a layer set over each visible page and gives it the best
+    /// bitmap there is. Cheap enough for every scroll frame: frames change,
+    /// bitmaps only when a page comes on screen or a sharper one is ready.
+    private func layoutPages() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        let visible = visiblePages()
+        for (page, slot) in slots where visible?.contains(page) != true {
+            slot.clear()
+            spareSlots.append(slot)
+            slots[page] = nil
+        }
+        guard let visible else {
+            planRenders(visible: nil)
+            return
+        }
+
+        let z = zoomScale
+        let bucket = pageBucket()
+        var paper: CGImage??
+        for page in visible {
+            let slot: PageSlot
+            if let existing = slots[page] {
+                slot = existing
+            } else {
+                slot = spareSlots.popLast() ?? PageSlot(in: layer)
+                slots[page] = slot
+            }
+            let rect = PageLayout.pageRect(page)
+            slot.place(CGRect(x: rect.minX * z - contentOrigin.x,
+                              y: rect.minY * z - contentOrigin.y,
+                              width: rect.width * z,
+                              height: rect.height * z))
+            let changed: Bool
+            switch content(ofPage: page) {
+            case .pdf(let pdfPageIndex):
+                // White until the page has rendered (PDF pages are white under transparent areas).
+                changed = slot.show(bestImage(for: pdfPageIndex, scale: bucket), background: UIColor.white.cgColor)
+            case .paper:
+                if paper == nil { paper = .some(paperImage(scale: bucket)) }
+                changed = slot.show(paper ?? nil, background: paperColor.uiColor.cgColor)
+            }
+            if changed { contentChanges += 1 }
+        }
+        planRenders(visible: visible)
+    }
+
+    /// Layers for one page: two translucent edges peeking out below and to
+    /// the sides (the page's soft lift off the desk) and the page itself.
+    private final class PageSlot {
+        private let far = CALayer()
+        private let near = CALayer()
+        private let page = CALayer()
+        private var image: CGImage?
+        private var background: CGColor?
+
+        private static let noActions: [String: CAAction] = [
+            "position": NSNull(), "bounds": NSNull(), "frame": NSNull(), "contents": NSNull(),
+            "hidden": NSNull(), "backgroundColor": NSNull(), "sublayers": NSNull(),
+        ]
+
+        init(in parent: CALayer) {
+            // Same look as the old full-rect fills behind the page, drawn as
+            // borders: only the part outside the opaque page ever showed.
+            far.borderColor = UIColor(white: 0, alpha: 0.04).cgColor
+            far.borderWidth = 3.5
+            near.borderColor = PaperRenderer.edgeColor.cgColor
+            near.borderWidth = 1.5
+            page.contentsGravity = .resize
+            for layer in [far, near, page] {
+                layer.actions = Self.noActions
+                parent.addSublayer(layer)
+            }
+        }
+
+        func place(_ onScreen: CGRect) {
+            setHidden(false)
+            if page.frame != onScreen {
+                page.frame = onScreen
+                near.frame = onScreen.insetBy(dx: -0.75, dy: -0.75).offsetBy(dx: 0, dy: 0.75)
+                far.frame = onScreen.insetBy(dx: -1.5, dy: -1.5).offsetBy(dx: 0, dy: 2)
+            }
+        }
+
+        /// Shows `image` (or just `background` while there is none); returns
+        /// whether the bitmap changed.
+        @discardableResult
+        func show(_ image: CGImage?, background: CGColor) -> Bool {
+            if self.background == nil || self.background != background {
+                self.background = background
+                page.backgroundColor = background
+            }
+            guard image !== self.image else { return false }
+            self.image = image
+            page.contents = image
+            return true
+        }
+
+        /// Hides the layers and lets go of the bitmap, so cache purges free it.
+        func clear() {
+            setHidden(true)
+            image = nil
+            page.contents = nil
+        }
+
+        private func setHidden(_ hidden: Bool) {
+            guard page.isHidden != hidden else { return }
+            far.isHidden = hidden
+            near.isHidden = hidden
+            page.isHidden = hidden
+        }
+    }
+
+    // MARK: Bitmaps
 
     /// Note pages that intersect the viewport.
     private func visiblePages() -> ClosedRange<Int>? {
@@ -103,12 +252,69 @@ final class PaperBackgroundView: UIView {
         return nil
     }
 
-    /// Tells the render queue what the screen needs now: a quick preview of
-    /// each visible page that has nothing to show, then sharp bitmaps of the
-    /// visible pages nearest the middle of the screen first, then (once
-    /// scrolling pauses) the pages just above and below.
-    private func planRenders() {
-        guard let backdrop = pdfBackdrop, let map = pdfPageMap, let visible = visiblePages() else {
+    /// Lines get thicker when zoomed far out so they don't vanish (same rule
+    /// as always), in steps of a tenth so pinching doesn't re-render endlessly.
+    private func paperLineWidth() -> CGFloat {
+        (max(0.6 / max(zoomScale, 0.01), 1) * 10).rounded() / 10
+    }
+
+    private func paperKey(scale: CGFloat) -> String {
+        "paper:\(style.rawValue):\(paperColor.rawValue):\(scale):\(paperLineWidth())"
+    }
+
+    /// The last paper bitmap shown, kept while a sharper one renders.
+    private var lastPaper: (style: PaperStyle, color: PaperColor, image: CGImage)?
+
+    /// The paper bitmap for the current style, colour and zoom, shared by
+    /// every paper page. Plain paper needs none (the layer's colour is the
+    /// paper). The first one renders right away so a note never opens blank;
+    /// later ones (after zooming) render off the main thread meanwhile
+    /// showing the previous one.
+    private func paperImage(scale: CGFloat) -> CGImage? {
+        guard style != .blank else { return nil }
+        let key = paperKey(scale: scale)
+        if let image = renderQueue.cache.object(forKey: key) {
+            lastPaper = (style, paperColor, image)
+            return image
+        }
+        if let last = lastPaper, last.style == style, last.color == paperColor {
+            return last.image
+        }
+        guard let image = Self.renderPaper(style: style, color: paperColor, scale: scale, lineWidth: paperLineWidth()) else {
+            return nil
+        }
+        renderQueue.cache.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
+        lastPaper = (style, paperColor, image)
+        return image
+    }
+
+    private static func renderPaper(style: PaperStyle, color: PaperColor, scale: CGFloat, lineWidth: CGFloat) -> CGImage? {
+        PageBitmap.render(region: CGRect(origin: .zero, size: PageLayout.pageSize), scale: scale,
+                          background: color.uiColor) { ctx in
+            PaperRenderer.drawPaper(in: ctx, style: style, color: color, lineWidth: lineWidth)
+        }
+    }
+
+    // MARK: Render planning
+
+    /// Tells the render queue what the screen needs now: the paper bitmap for
+    /// this zoom, a quick preview of each visible PDF page that has nothing
+    /// to show, then sharp bitmaps of the visible pages nearest the middle of
+    /// the screen first, then (once scrolling pauses) the pages just above
+    /// and below.
+    private func planRenders(visible: ClosedRange<Int>?) {
+        let bucket = pageBucket()
+        let contents = visible.map { range in range.map { content(ofPage: $0) } } ?? []
+        let signature: [AnyHashable] = [visible?.lowerBound ?? -1, visible?.upperBound ?? -1, bucket,
+                                        style, paperColor, paperLineWidth(), pdfBackdrop.map(ObjectIdentifier.init),
+                                        contents.map { content -> Int in
+                                            if case .pdf(let index) = content { return index }
+                                            return -1
+                                        }]
+        guard signature != planSignature else { return }
+        planSignature = signature
+
+        guard let visible else {
             visibleSince = [:]
             renderQueue.setWanted([])
             return
@@ -121,49 +327,64 @@ final class PaperBackgroundView: UIView {
         }
         visibleSince = since
 
-        let bucket = pageBucket()
-        let centerY = (contentOrigin.y + bounds.height / 2) / zoomScale
-        let ordered = visible.sorted {
-            abs(PageLayout.pageRect($0).midY - centerY) < abs(PageLayout.pageRect($1).midY - centerY)
-        }
+        var paperJobs: [PageRenderQueue.Job] = []
         var previews: [PageRenderQueue.Job] = []
         var sharp: [PageRenderQueue.Job] = []
         var prefetch: [PageRenderQueue.Job] = []
         var nextCheck = CFTimeInterval.infinity
 
-        func sharpJob(_ pdfPageIndex: Int) -> PageRenderQueue.Job? {
-            let affordable = backdrop.affordableScale(for: pdfPageIndex, desired: bucket)
-            let scale = Self.scaleLadder.first { $0 <= affordable } ?? PDFBackdrop.previewScale
-            let key = Self.key(pdfPageIndex, scale)
-            guard !renderQueue.cache.contains(key) else { return nil }
-            return PageRenderQueue.Job(key: key, lane: .full) { [weak backdrop] in
-                backdrop?.renderBitmap(pdfPageIndex: pdfPageIndex, scale: scale, lane: .full)
+        if style != .blank, contents.contains(.paper) {
+            let key = paperKey(scale: bucket)
+            if !renderQueue.cache.contains(key) {
+                let (style, color, lineWidth) = (style, paperColor, paperLineWidth())
+                paperJobs.append(PageRenderQueue.Job(key: key, lane: .preview) {
+                    Self.renderPaper(style: style, color: color, scale: bucket, lineWidth: lineWidth)
+                })
             }
         }
 
-        for page in ordered {
-            guard page < map.count, let pdfPageIndex = map[page], let job = sharpJob(pdfPageIndex) else { continue }
-            if bestImage(for: pdfPageIndex, scale: bucket) == nil {
-                let scale = PDFBackdrop.previewScale
-                previews.append(PageRenderQueue.Job(key: Self.key(pdfPageIndex, scale), lane: .preview) { [weak backdrop] in
-                    backdrop?.renderBitmap(pdfPageIndex: pdfPageIndex, scale: scale, lane: .preview)
-                })
+        if let backdrop = pdfBackdrop {
+            func sharpJob(_ pdfPageIndex: Int) -> PageRenderQueue.Job? {
+                guard pdfPageIndex >= 0, pdfPageIndex < backdrop.pageCount else { return nil }
+                let affordable = backdrop.affordableScale(for: pdfPageIndex, desired: bucket)
+                let scale = Self.scaleLadder.first { $0 <= affordable } ?? PDFBackdrop.previewScale
+                let key = Self.key(pdfPageIndex, scale)
+                guard !renderQueue.cache.contains(key) else { return nil }
+                return PageRenderQueue.Job(key: key, lane: .full) { [weak backdrop] in
+                    backdrop?.renderBitmap(pdfPageIndex: pdfPageIndex, scale: scale, lane: .full)
+                }
             }
-            let shownAt = since[page] ?? now
-            if now - shownAt >= Self.settleDelay {
-                sharp.append(job)
+
+            let centerY = (contentOrigin.y + bounds.height / 2) / zoomScale
+            let ordered = visible.sorted {
+                abs(PageLayout.pageRect($0).midY - centerY) < abs(PageLayout.pageRect($1).midY - centerY)
+            }
+            for page in ordered {
+                guard case .pdf(let pdfPageIndex) = content(ofPage: page), let job = sharpJob(pdfPageIndex) else { continue }
+                if bestImage(for: pdfPageIndex, scale: bucket) == nil {
+                    let scale = PDFBackdrop.previewScale
+                    previews.append(PageRenderQueue.Job(key: Self.key(pdfPageIndex, scale), lane: .preview) { [weak backdrop] in
+                        backdrop?.renderBitmap(pdfPageIndex: pdfPageIndex, scale: scale, lane: .preview)
+                    })
+                }
+                let shownAt = since[page] ?? now
+                if now - shownAt >= Self.settleDelay {
+                    sharp.append(job)
+                } else {
+                    nextCheck = min(nextCheck, shownAt + Self.settleDelay)
+                }
+            }
+            if now - visibleChanged >= Self.prefetchDelay {
+                for page in [visible.upperBound + 1, visible.lowerBound - 1] where page >= 0 && page < pageCount {
+                    if case .pdf(let pdfPageIndex) = content(ofPage: page), let job = sharpJob(pdfPageIndex) {
+                        prefetch.append(job)
+                    }
+                }
             } else {
-                nextCheck = min(nextCheck, shownAt + Self.settleDelay)
+                nextCheck = min(nextCheck, visibleChanged + Self.prefetchDelay)
             }
         }
-        if now - visibleChanged >= Self.prefetchDelay {
-            for page in [visible.upperBound + 1, visible.lowerBound - 1] where page >= 0 && page < min(pageCount, map.count) {
-                if let pdfPageIndex = map[page], let job = sharpJob(pdfPageIndex) { prefetch.append(job) }
-            }
-        } else {
-            nextCheck = min(nextCheck, visibleChanged + Self.prefetchDelay)
-        }
-        renderQueue.setWanted(previews + sharp + prefetch)
+        renderQueue.setWanted(paperJobs + previews + sharp + prefetch)
         if nextCheck.isFinite { scheduleReplan(at: nextCheck) }
     }
 
@@ -175,60 +396,8 @@ final class PaperBackgroundView: UIView {
         DispatchQueue.main.asyncAfter(deadline: .now() + max(0, time - CACurrentMediaTime())) { [weak self] in
             guard let self, self.replanAt == time else { return }
             self.replanAt = .infinity
-            self.planRenders()
-        }
-    }
-
-    override func draw(_ rect: CGRect) {
-        guard let ctx = UIGraphicsGetCurrentContext(), zoomScale > 0 else { return }
-        let z = zoomScale
-        let origin = contentOrigin
-        let visibleTop = origin.y / z
-        let visibleBottom = (origin.y + bounds.height) / z
-
-        let first = PageLayout.pageIndex(atY: visibleTop - PageLayout.pageStride)
-        let last = min(pageCount - 1, PageLayout.pageIndex(atY: visibleBottom))
-        guard first <= last else { return }
-
-        let bucket = pageBucket()
-        let pageRectLocal = CGRect(origin: .zero, size: PageLayout.pageSize)
-
-        for index in first...last {
-            let page = PageLayout.pageRect(index)
-            let onScreen = CGRect(x: page.minX * z - origin.x,
-                                  y: page.minY * z - origin.y,
-                                  width: page.width * z,
-                                  height: page.height * z)
-            guard onScreen.intersects(rect.insetBy(dx: -4, dy: -4)) else { continue }
-
-            // Soft edge so the page lifts off the desk (no blur: this runs every scroll frame).
-            ctx.setFillColor(PaperRenderer.edgeColor.cgColor)
-            ctx.fill(onScreen.insetBy(dx: -0.75, dy: -0.75).offsetBy(dx: 0, dy: 0.75))
-            ctx.setFillColor(UIColor(white: 0, alpha: 0.04).cgColor)
-            ctx.fill(onScreen.insetBy(dx: -1.5, dy: -1.5).offsetBy(dx: 0, dy: 2))
-
-            ctx.saveGState()
-            ctx.clip(to: onScreen)
-            ctx.translateBy(x: onScreen.minX, y: onScreen.minY)
-            ctx.scaleBy(x: z, y: z)
-
-            if let backdrop = pdfBackdrop,
-               let map = pdfPageMap, index >= 0, index < map.count,
-               let pdfPageIndex = map[index] {
-                ctx.setFillColor(paperColor.uiColor.cgColor)
-                ctx.fill(pageRectLocal)
-                if pdfPageIndex < backdrop.pageCount, let image = bestImage(for: pdfPageIndex, scale: bucket) {
-                    UIImage(cgImage: image).draw(in: pageRectLocal)
-                } else {
-                    // Instant white placeholder while async render finishes (avoids scroll hitch).
-                    ctx.setFillColor(UIColor.white.cgColor)
-                    ctx.fill(pageRectLocal)
-                }
-            } else {
-                PaperRenderer.drawPaper(in: ctx, style: style, color: paperColor, lineWidth: max(0.6 / z, 1))
-            }
-
-            ctx.restoreGState()
+            self.planSignature = []
+            self.planRenders(visible: self.visiblePages())
         }
     }
 }
