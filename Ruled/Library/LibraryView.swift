@@ -69,6 +69,8 @@ struct LibraryRootView: View {
         .fullScreenCover(item: $openNote) { request in
             if let note = store.note(request.id) {
                 NoteEditorView(note: note, store: store)
+            } else {
+                MissingNoteView { openNote = nil }
             }
         }
         .onAppear(perform: restorePlace)
@@ -96,6 +98,22 @@ struct LibraryRootView: View {
         restored = true
         storedPath = folders.map(\.uuidString).joined(separator: ",")
         storedNote = openNote?.id.uuidString ?? ""
+    }
+}
+
+/// Shown if the note behind the open cover was deleted: a way back out.
+private struct MissingNoteView: View {
+    let onClose: () -> Void
+
+    var body: some View {
+        ContentUnavailableView {
+            Label("Note Not Found", systemImage: "doc.questionmark")
+        } description: {
+            Text("This note is no longer in your library.")
+        } actions: {
+            Button("Back to Library", action: onClose)
+                .buttonStyle(.borderedProminent)
+        }
     }
 }
 
