@@ -178,6 +178,7 @@ struct FolderView: View {
     @State private var importKind: ImportKind = .pdf
     @State private var showImporter = false
     @State private var pdfImportError: String?
+    @State private var pdfImporting = false
     /// The session each note is shared with, for the badge on its card. Only
     /// this part of the Live service is watched: watching all of it would
     /// redraw the library on every sync while you write in a note.
@@ -288,6 +289,7 @@ struct FolderView: View {
         .navigationBarTitleDisplayMode(folderID == nil ? .large : .inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
+                Group {
                 if merging {
                     let allPicked = !notes.isEmpty && notes.allSatisfy { mergeSelection.contains($0.id) }
                     Button(allPicked ? "Deselect All" : "Select All") {
@@ -363,8 +365,28 @@ struct FolderView: View {
                     }
                     .accessibilityLabel("New Note")
                 }
+                }
+                .disabled(busy)
             }
         }
+        .overlay {
+            if busy {
+                ZStack {
+                    Color.black.opacity(0.15).ignoresSafeArea()
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        Text(mergeInProgress ? "Merging notes…" : "Importing PDF…")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .padding(.horizontal, 28)
+                    .padding(.vertical, 22)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                }
+                .transition(.opacity)
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: busy)
         .alert("Merge \(mergeSelection.count) Notes", isPresented: $mergeNamePrompt) {
             TextField("Name", text: $mergeName)
             Button("Cancel", role: .cancel) {}
@@ -386,7 +408,9 @@ struct FolderView: View {
                 importer.start(urls, into: folderID, store: store)
             case .pdf:
                 guard let url = urls.first else { return }
+                pdfImporting = true
                 store.importPDF(from: url, in: folderID) { outcome in
+                    pdfImporting = false
                     switch outcome {
                     case .success(let note):
                         openNote = OpenNote(id: note.id)
@@ -453,6 +477,9 @@ struct FolderView: View {
             )
         }
     }
+
+    /// A merge or PDF import is running: block the library until it finishes.
+    private var busy: Bool { mergeInProgress || pdfImporting }
 
     private func createNote() {
         showNewNote = true
