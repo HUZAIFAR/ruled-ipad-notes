@@ -218,7 +218,6 @@ final class LiveShareService: ObservableObject {
     private var browserRestart: Task<Void, Never>?
     private var syncTask: Task<Void, Never>?
     private var pairingTask: Task<Void, Never>?
-    private var activeSessionsTaskID: UUID?
     /// The certificate the Mac showed when asked for its code; checking the code must reach the same Mac.
     private var pairingCertificate: String?
     /// The advert that answered when asked for the code, tried first for the code itself.
@@ -407,8 +406,8 @@ final class LiveShareService: ObservableObject {
         guard sessionsTask == nil else { return }
         let targetMacID = paired.id
         if claudeSessions.isEmpty { sessionList = .loading }
-        let taskID = UUID()
-        activeSessionsTaskID = taskID
+        // Only one request at a time (see the guard above), so this task is always
+        // the current one when it ends.
         sessionsTask = Task { [weak self] in
             do {
                 guard let self else { return }
@@ -436,10 +435,7 @@ final class LiveShareService: ObservableObject {
                     self.sessionList = .failed(self.describe(error, mac: mac.name))
                 }
             }
-            if let self, self.activeSessionsTaskID == taskID {
-                self.sessionsTask = nil
-                self.activeSessionsTaskID = nil
-            }
+            self?.sessionsTask = nil
         }
     }
 

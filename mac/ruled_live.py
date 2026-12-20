@@ -893,7 +893,6 @@ class Library:
             "pages": {key: value for key, value in pages.items() if key.isdigit() and isinstance(value, dict)}
             if isinstance(pages, dict) else {},
             "sessionId": canonical_uuid(data.get("sessionId")),
-            "sessionProvider": data.get("sessionProvider") if data.get("sessionProvider") in PROVIDERS else "claude",
             "folder": safe_folder_name(data.get("folder")),
         }
 
@@ -978,7 +977,6 @@ class Library:
                     self._remove_link(os.path.join(self.sessions, old))
             link_name = self._session_link(session_id, note["sessionTitle"])
             state["sessionId"] = session_id
-            state["sessionProvider"] = note.get("sessionProvider", "claude")
 
             # Pages the note no longer has.
             for key in [key for key in state["pages"] if int(key) > count]:
@@ -1486,6 +1484,7 @@ class Connection:
         self.title = "Untitled"
         self.session_id = None
         self.session_title = "Claude session"
+        self.session_provider = "claude"
         self.pages_sent = 0
 
 
@@ -1637,8 +1636,7 @@ class Receiver:
         provider = header.get("sessionProvider")
         conn.session_provider = provider if provider in PROVIDERS else "claude"
         pages = self.library.stored_pages(note_id, conn.title)
-        return {"type": "ready", "pages": pages, "receiverName": self.name,
-                "providers": list(PROVIDERS)}, True
+        return {"type": "ready", "pages": pages, "receiverName": self.name}, True
 
     @staticmethod
     def list_sessions():
@@ -1693,7 +1691,7 @@ class Receiver:
             "editedAt": edited if isinstance(edited, str) and TIMESTAMP.match(edited) else None,
             "device": conn.device.get("name", "iPad"),
             "sessionId": conn.session_id,
-            "sessionProvider": getattr(conn, "session_provider", "claude"),
+            "sessionProvider": conn.session_provider,
             "sessionTitle": conn.session_title,
         }
         missing = self.library.commit(conn.note_id, note)
