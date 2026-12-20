@@ -126,6 +126,7 @@ struct NoteEditorView: View {
                 .padding(.bottom, 18)
                 .animation(.easeInOut(duration: 0.18), value: model.statusToast)
                 .animation(.easeInOut(duration: 0.18), value: model.annotationsHidden)
+                .animation(.easeInOut(duration: 0.18), value: model.inkHidden)
                 .animation(.easeInOut(duration: 0.18), value: model.tool)
                 .animation(.easeInOut(duration: 0.18), value: model.arrangingImages)
                 .animation(.easeInOut(duration: 0.18), value: audio.isRecording)

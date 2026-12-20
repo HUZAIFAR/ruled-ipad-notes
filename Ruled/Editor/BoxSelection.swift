@@ -138,13 +138,15 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
                         handlePress(g)
                         return
                     }
-                    if rect.insetBy(dx: -12, dy: -12).contains(start) {
+                    let pad = 12.0 / max(host.zoomScale, 0.25)
+                    if rect.insetBy(dx: -pad, dy: -pad).contains(start) {
                         beginMove(at: start, rect: rect)
                         handlePress(g)
                         return
                     }
                 }
                 clear()
+                if allowsFinger { canvasView.panGestureRecognizer.isEnabled = false }
                 drag = mode == .lasso ? .lasso(points: [start]) : .marquee(start: start)
                 handlePress(g)
             case .marquee:
@@ -179,11 +181,17 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
             switch drag {
             case .pending:
                 // A tap: tapping off the selection (or resize handle) dismisses it.
-                if let rect = selectionRect, rect.insetBy(dx: -14, dy: -14).contains(point) { break }
+                let pad = 14.0 / max(host.zoomScale, 0.25)
+                if let rect = selectionRect, rect.insetBy(dx: -pad, dy: -pad).contains(point) { break }
                 clear()
             case let .marquee(start):
+                canvasView.panGestureRecognizer.isEnabled = true
                 finishMarquee(from: start, to: point)
-            case let .lasso(points):
+            case var .lasso(points):
+                canvasView.panGestureRecognizer.isEnabled = true
+                if let last = points.last, hypot(point.x - last.x, point.y - last.y) > 0.5 {
+                    points.append(point)
+                }
                 finishLasso(points: points)
             case let .move(start, _, _, _, _):
                 finishMove(dx: point.x - start.x, dy: point.y - start.y)
@@ -203,10 +211,19 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
 
     private func resizeScale(for point: CGPoint, in rect: CGRect) -> CGFloat {
         let baseDiag = max(hypot(rect.width, rect.height), 1)
-        let curW = max(24, point.x - rect.minX)
-        let curH = max(24, point.y - rect.minY)
+        let minW = min(24, max(4, rect.width * 0.25))
+        let minH = min(24, max(4, rect.height * 0.25))
+        let curW = max(minW, point.x - rect.minX)
+        let curH = max(minH, point.y - rect.minY)
         let curDiag = hypot(curW, curH)
         return min(max(curDiag / baseDiag, 0.25), 4.0)
+    }
+
+    /// Cancels any active move/resize drag synchronously, restoring the original
+    /// drawing before hiding annotations or closing the note.
+    func cancelActiveDrag() {
+        abandonDrag()
+        drag = nil
     }
 
     private func abandonDrag() {
@@ -357,7 +374,9 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         drag = .move(start: start, base: base, rest: rest, moving: moving, rect: rect)
         canvasView.panGestureRecognizer.isEnabled = false
         isCommitting = true
+        host.noteUndoManager.disableUndoRegistration()
         canvasView.drawing = PKDrawing(strokes: rest)
+        host.noteUndoManager.enableUndoRegistration()
         isCommitting = false
     }
 
@@ -365,11 +384,13 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         guard case let .move(_, base, rest, moving, rect) = drag else { return }
         drag = nil
         canvasView.panGestureRecognizer.isEnabled = true
-        if dx != 0 || dy != 0 {
+        let clampedDX = max(-rect.minX, min(dx, PageLayout.canvasWidth - rect.maxX))
+        let clampedDY = max(-rect.minY, dy)
+        if clampedDX != 0 || clampedDY != 0 {
             keepCircleAction = nil
             menu.setShowsKeepCircle(false)
         }
-        let shift = CGAffineTransform(translationX: dx, y: dy)
+        let shift = CGAffineTransform(translationX: clampedDX, y: clampedDY)
         let moved = moving.map { stroke -> PKStroke in
             var s = stroke
             s.transform = s.transform.concatenating(shift)
@@ -377,16 +398,18 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         }
         let result = PKDrawing(strokes: rest + moved)
         isCommitting = true
-        if dx == 0 && dy == 0 {
+        if clampedDX == 0 && clampedDY == 0 {
+            host.noteUndoManager.disableUndoRegistration()
             canvasView.drawing = base
+            host.noteUndoManager.enableUndoRegistration()
         } else {
             host.commit(result, previous: base, actionName: "Move")
         }
         isCommitting = false
 
         let count = rest.count
-        selectedIndices = dx == 0 && dy == 0 ? selectedIndices : Array(count..<(count + moved.count))
-        selectionRect = rect.offsetBy(dx: dx, dy: dy)
+        selectedIndices = clampedDX == 0 && clampedDY == 0 ? selectedIndices : Array(count..<(count + moved.count))
+        selectionRect = rect.offsetBy(dx: clampedDX, dy: clampedDY)
         layout()
         retireSnapshot()
     }
@@ -401,7 +424,9 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         drag = .resize(start: start, base: base, rest: rest, moving: moving, rect: rect, snapBase: snapRect)
         canvasView.panGestureRecognizer.isEnabled = false
         isCommitting = true
+        host.noteUndoManager.disableUndoRegistration()
         canvasView.drawing = PKDrawing(strokes: rest)
+        host.noteUndoManager.enableUndoRegistration()
         isCommitting = false
     }
 
@@ -424,7 +449,9 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         let result = PKDrawing(strokes: rest + scaled)
         isCommitting = true
         if abs(scale - 1.0) < 0.01 {
+            host.noteUndoManager.disableUndoRegistration()
             canvasView.drawing = base
+            host.noteUndoManager.enableUndoRegistration()
         } else {
             host.commit(result, previous: base, actionName: "Resize")
         }
@@ -450,19 +477,23 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         keepCircleAction = nil
         menu.setShowsKeepCircle(false)
         let base = canvasView.drawing
-        let offset = CGAffineTransform(translationX: 24, y: 24)
+        let dx = min(24, max(-rect.minX, PageLayout.canvasWidth - rect.maxX))
+        let dy: CGFloat = 24
+        let offset = CGAffineTransform(translationX: dx, y: dy)
         let strokes = base.strokes
-        let copies = selectedIndices.map { i -> PKStroke in
+        let copies = selectedIndices.compactMap { i -> PKStroke? in
+            guard strokes.indices.contains(i) else { return nil }
             var s = strokes[i]
             s.transform = s.transform.concatenating(offset)
             return s
         }
+        guard !copies.isEmpty else { return }
         isCommitting = true
         host.commit(PKDrawing(strokes: strokes + copies), previous: base, actionName: "Duplicate")
         isCommitting = false
         let start = strokes.count
         selectedIndices = Array(start..<(start + copies.count))
-        selectionRect = rect.offsetBy(dx: 24, dy: 24)
+        selectionRect = rect.offsetBy(dx: dx, dy: dy)
         layout()
     }
 

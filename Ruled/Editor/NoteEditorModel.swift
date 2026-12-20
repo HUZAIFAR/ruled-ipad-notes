@@ -96,7 +96,10 @@ final class NoteEditorModel: ObservableObject {
 
     @Published var title: String
     @Published var tool: EditorTool = .pen {
-        didSet { if tool == .pen || tool == .highlighter { lastInkTool = tool } }
+        didSet {
+            if tool == .pen || tool == .highlighter { lastInkTool = tool }
+            if tool != oldValue && arrangingImages { arrangingImages = false }
+        }
     }
     @Published var selectionMode: SelectionMode {
         didSet { defaults.set(selectionMode.rawValue, forKey: Keys.selectionMode) }
@@ -300,10 +303,14 @@ final class NoteEditorModel: ObservableObject {
         tool = lastInkTool
     }
 
+    private var toastToken = 0
+
     func showToast(_ message: String) {
+        toastToken &+= 1
+        let token = toastToken
         statusToast = message
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.25) { [weak self] in
-            if self?.statusToast == message { self?.statusToast = nil }
+            if self?.toastToken == token { self?.statusToast = nil }
         }
     }
 

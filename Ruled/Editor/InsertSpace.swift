@@ -83,7 +83,6 @@ final class InsertSpace: NSObject, UIGestureRecognizerDelegate {
         case .began:
             pendingStart = y
             showLine(at: y)
-            setScrolling(false)
         case .changed:
             if let start = pendingStart, (y - start) * z > 3 {
                 pendingStart = nil
@@ -107,11 +106,12 @@ final class InsertSpace: NSObject, UIGestureRecognizerDelegate {
     }
 
     /// Ends the touch. Ink that was not dropped shows where it always was.
-    private func cancel() {
+    func cancel() {
         if drag != nil {
             drag = nil
-            showRealInk()
+            showRealInk(immediate: true)
         } else {
+            canvasView.layer.mask = nil
             setScrolling(true)
         }
         pendingStart = nil
@@ -151,7 +151,10 @@ final class InsertSpace: NSObject, UIGestureRecognizerDelegate {
         let before = canvasView.drawing
         guard let result = Self.adding(dy, at: drag.start, page: drag.page, to: before.strokes,
                                        style: host.model.paperStyle,
-                                       canAddPage: host.model.pageCount < PageLayout.maxPages) else { return }
+                                       canAddPage: host.model.pageCount < PageLayout.maxPages) else {
+            host.model.showToast("Page limit reached (\(PageLayout.maxPages))")
+            return
+        }
         self.drag = nil
         if result.addsPage {
             host.commitInsertSpaceOverflow(newDrawing: PKDrawing(strokes: result.strokes), previous: before, after: drag.page)
@@ -182,7 +185,7 @@ final class InsertSpace: NSObject, UIGestureRecognizerDelegate {
         var toNewPage: CGFloat = 0
         if let overflowTop {
             let pitch = style == .grid ? PageLayout.gridSpacing : PageLayout.lineSpacing
-            let firstLineTop = pageRect.minY + PageLayout.firstLineY - PageLayout.lineSpacing
+            let firstLineTop = pageRect.minY + PageLayout.firstLineY - pitch
             let lines = max(0, ((overflowTop - firstLineTop) / pitch).rounded(.down))
             toNewPage = PageLayout.pageStride - lines * pitch
         }
@@ -190,7 +193,7 @@ final class InsertSpace: NSObject, UIGestureRecognizerDelegate {
         let moved = zip(strokes, boxes).map { stroke, box -> PKStroke in
             let shift: CGFloat
             if isMoving(box) {
-                if let overflowTop, box.midY > overflowTop { shift = toNewPage } else { shift = dy }
+                if let overflowTop, box.midY >= overflowTop { shift = toNewPage } else { shift = dy }
             } else if overflowTop != nil, PageLayout.pageIndex(atY: box.midY) > page {
                 shift = PageLayout.pageStride
             } else {

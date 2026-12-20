@@ -21,7 +21,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private lazy var tapeOverlay = TapeOverlay(host: self)
     private lazy var laser = LaserPointer(host: self)
     private let holdObserver = ShapeHoldObserver()
-    private let noteUndoManager = UndoManager()
+    let noteUndoManager = UndoManager()
     private let lightHaptic = UIImpactFeedbackGenerator(style: .light)
 
     private var cancellables = Set<AnyCancellable>()
@@ -194,6 +194,9 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         super.viewWillDisappear(animated)
         stickyOverlay.dismissKeyboard()
         textOverlay.dismissEditing()
+        selection.cancelActiveDrag()
+        space.cancel()
+        laser.clear()
         laser.isEnabled = false
         flushSave()
         LiveShareService.shared.detach(self)
@@ -205,6 +208,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         let relativeZoom = firstLayout ? 1 : canvasView.zoomScale / oldFit
         let topY = firstLayout ? NoteViewState.position(for: model.noteID) ?? 0
                                : canvasView.contentOffset.y / max(canvasView.zoomScale, 0.01)
+        let leftX = firstLayout ? 0
+                                : (canvasView.contentOffset.x + canvasView.contentInset.left) / max(canvasView.zoomScale, 0.01)
         lastLayoutWidth = width
 
         let fit = width / PageLayout.canvasWidth
@@ -213,7 +218,10 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         canvasView.zoomScale = min(max(fit * relativeZoom, canvasView.minimumZoomScale), canvasView.maximumZoomScale)
         updateContentSize()
         let maxY = max(0, canvasView.contentSize.height - canvasView.bounds.height)
-        canvasView.contentOffset = CGPoint(x: -canvasView.contentInset.left,
+        let maxX = max(0, canvasView.contentSize.width - canvasView.bounds.width + canvasView.contentInset.right)
+        let targetX = firstLayout ? -canvasView.contentInset.left
+                                  : min(maxX, max(-canvasView.contentInset.left, leftX * canvasView.zoomScale - canvasView.contentInset.left))
+        canvasView.contentOffset = CGPoint(x: targetX,
                                            y: min(maxY, max(0, topY * canvasView.zoomScale)))
         positionRestored = true
         if !firstLayout || canvasView.contentOffset.y > 0 { refreshInkTiles() }
@@ -261,8 +269,11 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         let centerY = canvasView.bounds.midY / max(canvasView.zoomScale, 0.01)
         let page = min(model.pageCount, PageLayout.pageIndex(atY: centerY) + 1)
         if page != model.currentPage {
-            model.currentPage = page
-            LiveShareService.shared.noteDidChange()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.model.currentPage != page else { return }
+                self.model.currentPage = page
+                LiveShareService.shared.noteDidChange()
+            }
         }
     }
 
@@ -336,9 +347,12 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         wasAnnotationsHidden = hideInk
 
         isApplyingInternalChange = true
+        noteUndoManager.disableUndoRegistration()
         if hideInk {
+            selection.cancelActiveDrag()
             selection.clear()
             stickyOverlay.dismissKeyboard()
+            textOverlay.dismissEditing()
             hiddenDrawing = canvasView.drawing
             canvasView.drawing = PKDrawing()
             previousDrawing = PKDrawing()
@@ -349,6 +363,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             previousDrawing = restored
             refreshInkTiles()
         }
+        noteUndoManager.enableUndoRegistration()
         isApplyingInternalChange = false
     }
 
@@ -368,7 +383,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         // Insert Space works with BOTH Pencil and finger (drawing is off while .space is active).
         space.allowsFinger = true
         tapeOverlay.setDrawingMode(!model.annotationsHidden && !model.tapesHidden && tool == .tape, allowsFinger: finger, color: model.tapeColor)
-        laser.isEnabled = tool == .laser
+        laser.isEnabled = !model.annotationsHidden && tool == .laser
         laser.allowsFinger = finger
         holdObserver.allowsFinger = finger
         if tool != .box && !preservingCircleSelection { selection.clear() }
@@ -431,7 +446,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
         // 1. Hold-to-Snap Shape (highest priority when the user deliberately held still)
         if model.shapeSnapping && holdDuration >= ShapeHoldObserver.snapThreshold {
-            if let snapped = PenGestures.recognizeShape(from: candidate) {
+            if let snapped = PenGestures.recognizeShape(from: candidate, zoomScale: zoomScale) {
+                undoPencilKitLastStrokeIfPossible(expectedCount: newStrokes.count)
                 let replaced = PKDrawing(strokes: oldStrokes + [snapped])
                 lightHaptic.impactOccurred()
                 model.showToast("Shape snapped")
@@ -444,6 +460,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         if model.tool == .pen,
            model.scribbleToErase,
            let hits = PenGestures.detectScribble(stroke: candidate, in: oldStrokes, zoomScale: zoomScale) {
+            undoPencilKitLastStrokeIfPossible(expectedCount: newStrokes.count)
             let hitSet = Set(hits)
             let kept = oldStrokes.enumerated().filter { !hitSet.contains($0.offset) }.map(\.element)
             let flashRect = candidate.renderBounds.insetBy(dx: -8, dy: -8)
@@ -457,9 +474,10 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         // 3. Circle to Lasso (pen only)
         if model.tool == .pen,
            model.circleToLasso,
-           let match = PenGestures.detectLassoLoop(stroke: candidate, in: oldStrokes) {
+           let match = PenGestures.detectLassoLoop(stroke: candidate, in: oldStrokes, zoomScale: zoomScale) {
             lightHaptic.impactOccurred()
             let savedRing = newDrawing
+            undoPencilKitLastStrokeIfPossible(expectedCount: newStrokes.count)
             isApplyingInternalChange = true
             noteUndoManager.disableUndoRegistration()
             canvasView.drawing = baseDrawing
@@ -478,6 +496,19 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         }
 
         return false
+    }
+
+    /// Pops PencilKit's automatic undo entry for the stroke that just triggered
+    /// a natural pen gesture, avoiding double-undo / orphaned ring undo entries.
+    private func undoPencilKitLastStrokeIfPossible(expectedCount: Int) {
+        guard noteUndoManager.canUndo else { return }
+        let before = canvasView.drawing.strokes.count
+        guard before == expectedCount else { return }
+        isApplyingInternalChange = true
+        noteUndoManager.disableUndoRegistration()
+        noteUndoManager.undo()
+        noteUndoManager.enableUndoRegistration()
+        isApplyingInternalChange = false
     }
 
     private func commitDrawingOnly(_ newDrawing: PKDrawing, previous: PKDrawing, actionName: String) {
@@ -735,6 +766,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     func selectAll() {
         if model.annotationsHidden { model.annotationsHidden = false }
         if model.inkHidden { model.inkHidden = false }
+        applyAnnotationsVisibility()
         model.tool = .box
         selection.selectAll()
     }
@@ -773,14 +805,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     }
 
     func goToLastPage() {
-        let ink = activeDrawing.bounds
-        let last = model.pageCount - 1
-        if model.hasPDF {
-            scrollToPage(last, animated: true)
-        } else {
-            let page = ink.isNull || ink.isEmpty ? last : min(last, PageLayout.pageIndex(atY: ink.maxY))
-            scrollToPage(page, animated: true)
-        }
+        scrollToPage(max(0, model.pageCount - 1), animated: true)
     }
 
     func commitInsertSpaceOverflow(newDrawing: PKDrawing, previous: PKDrawing, after index: Int) {
@@ -932,18 +957,17 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
         let oldImages = imagesDisplay.items
         var newImages: [PageImage] = []
-        let folder = model.store.imagesFolderURL(for: model.noteID)
         for img in oldImages {
             if img.pageIndex <= index {
                 newImages.append(img)
                 if img.pageIndex == index {
                     let dupID = UUID()
                     let dupFile = "\(dupID.uuidString).png"
-                    let src = folder.appendingPathComponent(img.fileName)
-                    let dst = folder.appendingPathComponent(dupFile)
-                    try? FileManager.default.copyItem(at: src, to: dst)
                     if let cached = imagesDisplay.cachedImages[img.id] {
                         imagesDisplay.cacheImage(cached, for: dupID)
+                        model.store.writePageImageData(cached, fileName: dupFile, for: model.noteID)
+                    } else {
+                        model.store.copyPageImage(from: img.fileName, to: dupFile, for: model.noteID)
                     }
                     var dup = img; dup.id = dupID; dup.fileName = dupFile; dup.pageIndex = index + 1
                     newImages.append(dup)
@@ -1091,7 +1115,12 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         savePosition()
         saveWork?.cancel()
         saveWork = nil
-        guard hasUnsavedChanges, !selection.isDragging else { return }
+        stickyOverlay.flushPendingChanges()
+        textOverlay.flushPendingChanges()
+        if selection.isDragging { selection.cancelActiveDrag() }
+        model.store.saveTextBoxes(textOverlay.boxes, for: model.noteID)
+        model.store.savePageImages(imagesDisplay.items, for: model.noteID)
+        guard hasUnsavedChanges else { return }
         hasUnsavedChanges = false
         model.store.saveDrawing(activeDrawing,
                                 pageCount: model.pageCount,

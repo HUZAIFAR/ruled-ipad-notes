@@ -157,6 +157,7 @@ struct PagesOverview: View {
             } label: {
                 Label("Delete Page", systemImage: "trash")
             }
+            .disabled(model.pageCount <= 1)
         }
         .accessibilityLabel("Page \(index + 1)\(bookmarked ? ", bookmarked" : "")")
         .accessibilityAddTraits(current ? .isSelected : [])
@@ -283,25 +284,33 @@ final class PageThumbnails: ObservableObject {
             completion(hit)
             return
         }
+        stateLock.lock()
         wanted.insert(page)
+        let currentRevision = revision
+        stateLock.unlock()
+
         let drawing = drawing
         let style = style
         let paperColor = paperColor
         let pdfURL = pdfURL
         let pdfPageIndex: Int? = (pdfURL != nil && pdfPageMap != nil && page >= 0 && page < pdfPageMap!.count) ? pdfPageMap![page] : nil
         let pageStickies = stickies.filter { $0.pageIndex == page }
-        let revision = revision
         queue.async { [weak self] in
-            let current = self?.isStillWanted(page: page, revision: revision) == true
+            let current = self?.isStillWanted(page: page, revision: currentRevision) == true
             guard current, let cache = self?.cache else { return }
             let image = cache.object(forKey: key) ?? Self.render(page, of: drawing, style: style,
                                                                  paperColor: paperColor,
                                                                  pdfURL: pdfURL, pdfPageIndex: pdfPageIndex,
                                                                  stickies: pageStickies)
             DispatchQueue.main.async {
-                guard let self, self.revision == revision else { return }
+                guard let self else { return }
+                self.stateLock.lock()
+                let stillValid = self.revision == currentRevision
+                let isWanted = self.wanted.contains(page)
+                self.stateLock.unlock()
+                guard stillValid else { return }
                 self.cache.setObject(image, forKey: key)
-                if self.wanted.contains(page) { completion(image) }
+                if isWanted { completion(image) }
             }
         }
     }
@@ -328,7 +337,9 @@ final class PageThumbnails: ObservableObject {
             cache.removeObject(forKey: stale as NSNumber)
         }
         changedFrom = page
+        stateLock.lock()
         revision += 1
+        stateLock.unlock()
     }
 
     private static func render(_ page: Int, of drawing: PKDrawing, style: PaperStyle,

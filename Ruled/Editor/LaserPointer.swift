@@ -48,24 +48,35 @@ final class LaserPointer: NSObject, UIGestureRecognizerDelegate {
         host.view.addSubview(trailView)
     }
 
+    func clear() {
+        trailView.clear()
+        canvasView.panGestureRecognizer.isEnabled = true
+    }
+
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-        other === canvasView.panGestureRecognizer || other === canvasView.pinchGestureRecognizer
+        if allowsFinger {
+            return other === canvasView.pinchGestureRecognizer
+        }
+        return other === canvasView.panGestureRecognizer || other === canvasView.pinchGestureRecognizer
     }
 
     @objc private func handlePress(_ g: UILongPressGestureRecognizer) {
         if g.numberOfTouches > 1 {
+            canvasView.panGestureRecognizer.isEnabled = true
             trailView.endStroke()
             return
         }
         let pt = g.location(in: host.view)
         switch g.state {
         case .began:
+            if allowsFinger { canvasView.panGestureRecognizer.isEnabled = false }
             host.view.bringSubviewToFront(trailView)
             trailView.beginStroke(at: pt)
         case .changed:
             trailView.addPoint(pt)
         case .ended, .cancelled, .failed:
+            canvasView.panGestureRecognizer.isEnabled = true
             trailView.endStroke()
         default:
             break
@@ -126,9 +137,15 @@ private final class LaserTrailView: UIView {
         if window == nil { stopDisplayLink() }
     }
 
+    private final class DisplayLinkProxy: NSObject {
+        weak var owner: LaserTrailView?
+        init(_ owner: LaserTrailView) { self.owner = owner }
+        @objc func tick() { owner?.tick() }
+    }
+
     private func startDisplayLink() {
         guard displayLink == nil else { return }
-        let link = CADisplayLink(target: self, selector: #selector(tick))
+        let link = CADisplayLink(target: DisplayLinkProxy(self), selector: #selector(DisplayLinkProxy.tick))
         link.add(to: .main, forMode: .common)
         displayLink = link
     }
