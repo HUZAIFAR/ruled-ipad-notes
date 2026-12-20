@@ -107,6 +107,11 @@ final class LibraryStore: ObservableObject {
         refreshNoteIDs()
         // A library.json write held back by `persistSoon` goes out before
         // the app can be suspended.
+        if loadedCleanly {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 10) { [weak self] in
+                self?.removeOrphanedFiles()
+            }
+        }
         for name in [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification] {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 self?.flushDeferredPersist()
@@ -115,6 +120,9 @@ final class LibraryStore: ObservableObject {
     }
 
     private var observers: [NSObjectProtocol] = []
+    /// library.json existed and every entry in it was read: the only state in
+    /// which a file can be called an orphan.
+    private var loadedCleanly = false
 
     // MARK: Persistence
 
@@ -123,6 +131,7 @@ final class LibraryStore: ObservableObject {
         do {
             let data = try Data(contentsOf: indexURL)
             index = try JSONDecoder().decode(LibraryIndex.self, from: data)
+            loadedCleanly = index.unreadableEntryCount == 0
             if index.unreadableEntryCount > 0 {
                 // The entries are kept verbatim and written back on save; a copy
                 // of the file as it was is kept too.
@@ -507,6 +516,7 @@ final class LibraryStore: ObservableObject {
         // Copying a big PDF or recordings takes a while: do it on the work
         // queue, after the original's queued saves, so the io queue (which
         // the editor waits on) stays free.
+        beginCreating(copy.id)
         beginWork()
         workQueue.async { [self] in
             defer { endWork() }
@@ -522,12 +532,14 @@ final class LibraryStore: ObservableObject {
                     for url in copied { try? fm.removeItem(at: url) }
                     try? fm.removeItem(at: to)
                     reportSaveFailure(of: "duplicate", for: id, error)
+                    endCreating(copy.id)
                     return
                 }
             }
             DispatchQueue.main.async { [self] in
                 copy.folderID = existing(copy.folderID)
                 index.notes.append(copy)
+                endCreating(copy.id)
                 touchFolder(copy.folderID)
                 persist()
                 thumbnailVersions[copy.id, default: 0] += 1
@@ -617,6 +629,7 @@ final class LibraryStore: ObservableObject {
         let newID = UUID()
         let mergedTitle = cleaned(title, fallback: first.title)
 
+        beginCreating(newID)
         beginWork()
         workQueue.async { [self] in
             defer { endWork() }
@@ -631,6 +644,7 @@ final class LibraryStore: ObservableObject {
             switch outcome {
             case .failure(let error):
                 removeMergeLeftovers(newID)
+                endCreating(newID)
                 DispatchQueue.main.async { completion(.failure(error)) }
             case .success(let merged):
                 DispatchQueue.main.async { [self] in
@@ -640,6 +654,7 @@ final class LibraryStore: ObservableObject {
                                         pdfPageMap: merged.pdfPageMap)
                     note.bookmarkedPages = merged.bookmarks
                     index.notes.append(note)
+                    endCreating(newID)
                     touchFolder(note.folderID)
                     persist()
                     thumbnailVersions[newID, default: 0] += 1
@@ -847,12 +862,14 @@ final class LibraryStore: ObservableObject {
         let fallbackTitle = sourceURL.deletingPathExtension().lastPathComponent
         let chosenTitle = cleaned(title ?? fallbackTitle, fallback: "Imported PDF")
 
+        beginCreating(newID)
         beginWork()
         workQueue.async { [self] in
             defer { endWork() }
             let scoped = sourceURL.startAccessingSecurityScopedResource()
             defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
             func fail(_ error: PDFImportError) {
+                endCreating(newID)
                 DispatchQueue.main.async { completion(.failure(error)) }
             }
 
@@ -881,6 +898,7 @@ final class LibraryStore: ObservableObject {
                                     pageCount: pages, paperStyle: .blank, paperColor: .white,
                                     hasPDF: true, pdfPageMap: pageMap)
                 index.notes.append(note)
+                endCreating(newID)
                 touchFolder(note.folderID)
                 persist()
                 thumbnailVersions[newID, default: 0] += 1
@@ -1342,6 +1360,8 @@ final class LibraryStore: ObservableObject {
         dispatchPrecondition(condition: .notOnQueue(.main))
         dispatchPrecondition(condition: .notOnQueue(ioQueue))
         let id = UUID()
+        beginCreating(id)
+        defer { endCreating(id) } // listed (or nothing written) by the time this returns
         beginWork()
         defer { endWork() }
         do {
@@ -1561,6 +1581,51 @@ final class LibraryStore: ObservableObject {
 
     /// Fingerprint of the last successful write of each list file this session.
     private let lastWritten = OSAllocatedUnfairLock(initialState: [String: Data]())
+
+    // MARK: Orphaned files
+
+    /// Notes whose files are being written before they are listed (import,
+    /// merge, duplicate): their files are never orphans.
+    private let creating = OSAllocatedUnfairLock(initialState: Set<UUID>())
+
+    private func beginCreating(_ id: UUID) { creating.withLock { _ = $0.insert(id) } }
+    private func endCreating(_ id: UUID) { creating.withLock { _ = $0.remove(id) } }
+
+    /// Deletes files left behind for notes that are no longer in the library
+    /// (a delete interrupted by a kill, a late save from an old build). Runs
+    /// once, off the main thread, and only after library.json was read in
+    /// full. Only names that are exactly `<note id>.<ext>` (or a `<note id>`
+    /// folder) in the library's own folders are touched, never the
+    /// `.unreadable-*` copies; a file is removed only if, right then, its
+    /// note is neither listed nor being created. Image files no longer used
+    /// by a listed note's images.json are left alone (undo may bring them back).
+    private func removeOrphanedFiles() {
+        guard loadedCleanly, !libraryLoadFailed else { return }
+        let fm = FileManager.default
+        let files: [(folder: URL, ext: String)] = [(notesURL, "drawing"), (pdfsURL, "pdf"), (stickiesURL, "json"),
+                                                   (textBoxesURL, "json"), (tapesURL, "json"), (thumbnailsURL, "png")]
+        func isOrphan(_ id: UUID) -> Bool {
+            !noteExists(id) && !creating.withLock { $0.contains(id) }
+        }
+        var removed = 0
+        for (folder, ext) in files {
+            for url in (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [] {
+                let name = url.lastPathComponent
+                guard let id = UUID(uuidString: url.deletingPathExtension().lastPathComponent),
+                      name == "\(id.uuidString).\(ext)", isOrphan(id) else { continue }
+                if (try? fm.removeItem(at: url)) != nil { removed += 1 }
+            }
+        }
+        for folder in [imagesURL, audioURL] {
+            for url in (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey])) ?? [] {
+                guard (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true,
+                      let id = UUID(uuidString: url.lastPathComponent),
+                      url.lastPathComponent == id.uuidString, isOrphan(id) else { continue }
+                if (try? fm.removeItem(at: url)) != nil { removed += 1 }
+            }
+        }
+        if removed > 0 { NSLog("Ruled: removed \(removed) files left behind by deleted notes") }
+    }
 
     /// Logs a failed save and publishes it as `lastSaveError` on the main thread.
     private func reportSaveFailure(of what: String, for noteID: UUID?, _ error: Error?) {
