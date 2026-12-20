@@ -542,6 +542,10 @@ final class LibraryStore: ObservableObject {
         }
     }
 
+    func hasAudio(for id: UUID) -> Bool {
+        FileManager.default.fileExists(atPath: audioIndexURL(for: id).path)
+    }
+
     func loadAudioRecordings(for id: UUID) -> [AudioRecording] {
         guard let data = try? Data(contentsOf: audioIndexURL(for: id)),
               let items = try? JSONDecoder().decode([AudioRecording].self, from: data) else {

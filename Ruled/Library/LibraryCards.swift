@@ -53,7 +53,8 @@ struct FolderCard: View {
                         )
                         .shadow(color: .black.opacity(0.08), radius: 4, y: 2)
                 }
-                .shadow(color: .black.opacity(0.06), radius: 6, y: 2)
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.black.opacity(0.06), lineWidth: 0.5))
+                .shadow(color: .black.opacity(0.07), radius: 8, y: 3)
             CardCaption(title: folder.name,
                         subtitle: location ?? (itemCount == 1 ? "1 item" : "\(itemCount) items"))
         }
@@ -70,6 +71,7 @@ struct NoteCard: View {
     /// Session this note is shared with live, if any.
     var sharedWith: String?
     var sharedProvider: AgentProvider? = nil
+    var hasAudio: Bool = false
     @State private var image: UIImage?
 
     var body: some View {
@@ -85,40 +87,60 @@ struct NoteCard: View {
                 }
             }
             .aspectRatio(cardAspect, contentMode: .fit)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.black.opacity(0.08)))
+            .clipShape(RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.black.opacity(0.10), lineWidth: 0.5))
             .overlay(alignment: .topLeading) {
-                if note.hasPDF {
-                    Text("PDF")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(Color(red: 0.85, green: 0.22, blue: 0.22)))
-                        .padding(6)
+                if note.hasPDF || hasAudio {
+                    HStack(spacing: 4) {
+                        if note.hasPDF {
+                            Text("PDF")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2.5)
+                                .background(Capsule().fill(Color(red: 0.85, green: 0.22, blue: 0.22)))
+                        }
+                        if hasAudio {
+                            Image(systemName: "waveform")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 2.5)
+                                .background(Capsule().fill(Color.accentColor))
+                        }
+                    }
+                    .shadow(color: .black.opacity(0.14), radius: 2, y: 1)
+                    .padding(6)
                 }
             }
             .overlay(alignment: .topTrailing) {
                 if !note.bookmarkedPages.isEmpty {
                     Image(systemName: "bookmark.fill")
-                        .font(.system(size: 14))
+                        .font(.system(size: 13.5))
                         .foregroundStyle(.orange)
-                        .shadow(color: .black.opacity(0.2), radius: 2, y: 1)
+                        .shadow(color: .black.opacity(0.22), radius: 2, y: 1)
                         .padding(6)
                 }
             }
             .overlay(alignment: .bottomLeading) {
                 if let sharedWith {
-                    Label(sharedWith, systemImage: sharedProvider?.symbol ?? "dot.radiowaves.left.and.right")
-                        .font(.caption2.weight(.medium))
-                        .lineLimit(1)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(.regularMaterial, in: Capsule())
-                        .padding(6)
+                    HStack(spacing: 4) {
+                        Image(systemName: sharedProvider?.symbol ?? "dot.radiowaves.left.and.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(sharedProvider?.accentColor ?? .accentColor)
+                        Text(sharedWith)
+                            .font(.caption2.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3.5)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.6), lineWidth: 0.5))
+                    .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
+                    .padding(6)
                 }
             }
-            .shadow(color: .black.opacity(0.10), radius: 6, y: 3)
+            .shadow(color: .black.opacity(0.09), radius: 8, y: 4)
 
             CardCaption(title: note.title, subtitle: subtitle)
         }
