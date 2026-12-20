@@ -99,7 +99,7 @@ struct EditorToolbar: View {
             }
             .padding(.horizontal, 8)
             .padding(.leading, cornerPadding(rowTop: 46))
-            .frame(height: 40)
+            .frame(height: 44)
             scrollingTools
         }
     }
@@ -144,7 +144,7 @@ struct EditorToolbar: View {
             Button(action: onClose) {
                 Image(systemName: "chevron.backward")
                     .font(.system(size: 18, weight: .semibold))
-                    .frame(width: 36, height: 36)
+                    .frame(width: 44, height: 44)
             }
             .accessibilityLabel("Back to library")
 
@@ -238,7 +238,7 @@ struct EditorToolbar: View {
                             .fill(ink.color)
                             .frame(width: 22, height: 22)
                     }
-                    .frame(width: 32, height: 36)
+                    .frame(width: 36, height: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -257,6 +257,7 @@ struct EditorToolbar: View {
                         .frame(width: width.dot, height: width.dot)
                         .frame(width: 32, height: 32)
                         .background(selection(widthIndex == width.id))
+                        .frame(width: 38, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -274,6 +275,7 @@ struct EditorToolbar: View {
                     .foregroundStyle(model.rulerActive ? Color.accentColor : Color.secondary.opacity(0.6))
                     .frame(width: 32, height: 32)
                     .background(selection(model.rulerActive))
+                    .frame(width: 38, height: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -292,6 +294,7 @@ struct EditorToolbar: View {
                         .foregroundStyle(model.scribbleToErase ? Color.accentColor : Color.secondary.opacity(0.6))
                         .frame(width: 32, height: 32)
                         .background(selection(model.scribbleToErase))
+                        .frame(width: 38, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -333,6 +336,7 @@ struct EditorToolbar: View {
                         .frame(width: size.dot, height: size.dot)
                         .frame(width: 32, height: 32)
                         .background(selection(model.eraserSizeIndex == size.id))
+                        .frame(width: 38, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -354,7 +358,7 @@ struct EditorToolbar: View {
                             .fill(choice.color)
                             .frame(width: 20, height: 20)
                     }
-                    .frame(width: 30, height: 34)
+                    .frame(width: 36, height: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -422,6 +426,8 @@ struct EditorToolbar: View {
                         RoundedRectangle(cornerRadius: 8)
                             .fill(anyHidden ? Color.orange : Color.clear)
                     )
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(anyHidden ? "Show hidden layers" : "Hide writing")
@@ -431,7 +437,8 @@ struct EditorToolbar: View {
                 Image(systemName: model.isCurrentPageBookmarked ? "bookmark.fill" : "bookmark")
                     .font(.system(size: 17, weight: .regular))
                     .foregroundStyle(model.isCurrentPageBookmarked ? Color.orange : Color.accentColor)
-                    .frame(width: 34, height: 36)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(model.isCurrentPageBookmarked ? "Remove bookmark" : "Bookmark page")
@@ -464,7 +471,8 @@ struct EditorToolbar: View {
             } label: {
                 Image(systemName: "square.and.arrow.up")
                     .font(.system(size: 18, weight: .regular))
-                    .frame(width: 36, height: 38)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .background(GeometryReader { geo in
                 Color.clear
@@ -663,7 +671,8 @@ struct EditorToolbar: View {
         } label: {
             Image(systemName: "ellipsis.circle")
                 .font(.system(size: 19, weight: .regular))
-                .frame(width: 36, height: 38)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
                 .overlay(alignment: .topTrailing) {
                     if audio.isRecording {
                         Circle()
@@ -700,7 +709,7 @@ struct EditorToolbar: View {
                 .padding(.horizontal, 8)
                 .frame(height: 28)
                 .background(Capsule().fill(Color.black.opacity(0.06)))
-                .frame(height: 38)
+                .frame(height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -738,6 +747,7 @@ struct EditorToolbar: View {
                     RoundedRectangle(cornerRadius: 10)
                         .fill(selected ? Color.accentColor : Color.clear)
                 )
+                .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -749,7 +759,8 @@ struct EditorToolbar: View {
         Button(action: action) {
             Image(systemName: icon)
                 .font(.system(size: 17, weight: .regular))
-                .frame(width: 34, height: 38)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
         .disabled(disabled)
         .accessibilityLabel(label)
@@ -766,7 +777,8 @@ private struct ToolbarLiveButton: View {
         Button { isPresented = true } label: {
             Image(systemName: "dot.radiowaves.left.and.right")
                 .font(.system(size: 18, weight: .regular))
-                .frame(width: 38, height: 38)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
                 .overlay(alignment: .topTrailing) {
                     if let color = indicatorColor {
                         Circle()
