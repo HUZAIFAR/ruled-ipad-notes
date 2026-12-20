@@ -155,7 +155,10 @@ struct NoteCard: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityText)
         .task(id: version) {
-            image = await CardThumbnails.load(id: note.id, version: version, url: thumbnailURL)
+            let loaded = await CardThumbnails.load(id: note.id, version: version, url: thumbnailURL)
+            // A newer version's task replaced this one: don't let a late,
+            // older decode overwrite the newer thumbnail.
+            if !Task.isCancelled { image = loaded }
         }
     }
 
@@ -177,19 +180,37 @@ struct NoteCard: View {
     }
 }
 
-/// Decodes card thumbnails off the main thread, already shrunk to card size,
-/// and keeps the results (keyed by note and thumbnail version, so a rewritten
-/// thumbnail is never served stale).
+/// Decodes card thumbnails off the main thread, already shrunk to card size.
+/// One entry per note, holding the thumbnail version it was decoded from, so a
+/// rewritten thumbnail is never served stale and autosaves don't pile up
+/// copies of the same note's card.
 enum CardThumbnails {
-    private static let cache = NSCache<NSString, UIImage>()
-    /// Cards are at most 210 pt wide; 3x covers the densest iPad screens.
+    private final class Entry {
+        let version: Int
+        let image: UIImage
+        init(version: Int, image: UIImage) { self.version = version; self.image = image }
+    }
+
+    private static let cache: NSCache<NSUUID, Entry> = {
+        let cache = NSCache<NSUUID, Entry>()
+        cache.countLimit = 150
+        cache.totalCostLimit = 64 * 1024 * 1024
+        return cache
+    }()
+    /// Cards are at most about 210 pt wide: 640 px on the long side gives a
+    /// 452 px wide A4 card, enough for 2x screens.
     private static let maxPixel = 640
 
     static func load(id: UUID, version: Int, url: URL) async -> UIImage? {
-        let key = "\(id.uuidString)-\(version)" as NSString
-        if let hit = cache.object(forKey: key) { return hit }
+        let key = id as NSUUID
+        if let hit = cache.object(forKey: key), hit.version >= version { return hit.image }
+        if Task.isCancelled { return nil }
         let image = await Task.detached(priority: .utility) { downsample(url) }.value
-        if let image { cache.setObject(image, forKey: key) }
+        guard let image else { return nil }
+        // Keep the newest decode; a slower, older one must not replace it.
+        if let current = cache.object(forKey: key), current.version > version { return image }
+        let cost = Int(image.size.width * image.scale * image.size.height * image.scale * 4)
+        cache.setObject(Entry(version: version, image: image), forKey: key, cost: cost)
         return image
     }
 
