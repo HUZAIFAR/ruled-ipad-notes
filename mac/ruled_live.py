@@ -94,6 +94,10 @@ DIALOGS_PER_ADDRESS = 3         # code dialogs one address can open in an hour
 ADDRESS_TRIES = 5               # wrong codes from one address before it waits for a new code
 CODE_TRIES = 20                 # wrong codes from anywhere before connecting locks until a new code
 TRACKED_ADDRESSES = 512
+LOCKED_FOR_ALL = ("Too many wrong codes, so connecting is locked until tomorrow’s code. "
+                  "To unlock it now, run ruled_live.py --new-code on the computer.")
+LOCKED_FOR_DEVICE = ("Too many wrong codes from this iPad. Wait for tomorrow’s code, or run "
+                     "ruled_live.py --new-code on the computer.")
 LOG_LIMIT = 5 * 1024 * 1024
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -1275,6 +1279,10 @@ class SecurityCode:
         with self.lock:
             return self._fresh()["code"]
 
+    def locked(self):
+        with self.lock:
+            return self._today()["failures"] >= CODE_TRIES
+
     def check(self, attempt):
         """("right" | "wrong" | "locked", wrong tries left). A right code is used up,
         so the next iPad needs a new one."""
@@ -1540,6 +1548,10 @@ class Receiver:
         name = clean_name(header.get("deviceName"), 40).lstrip("-. ") or "An iPad"
         attempt = header.get("code")
         if attempt is None:
+            # While locked, say so rather than show a code that can't work.
+            reason = self._locked_reason(conn.address)
+            if reason:
+                return {"type": "denied", "triesLeft": 0, "reason": reason}, False
             # `shown`: a dialog shows the code now. Older iPads ignore both fields.
             shown, wait = self._show_code(name, conn.address)
             return {"type": "code-needed", "digits": 6, "shown": shown, "retryAfter": wait}, False
@@ -1547,18 +1559,24 @@ class Receiver:
             return {"type": "denied", "reason": "The code has 6 digits.", "triesLeft": ADDRESS_TRIES}, False
         return self._check_code(conn, device_id, name, attempt)
 
+    def _locked_reason(self, address):
+        """Why `address` can't connect with the current code, or None."""
+        if self.code.locked():
+            return LOCKED_FOR_ALL
+        limits = self.limits
+        with limits.lock:
+            limits.sync(self.code.generation())
+            record = limits.guesses.get(address)
+            return LOCKED_FOR_DEVICE if record and record[0] >= ADDRESS_TRIES else None
+
     def _check_code(self, conn, device_id, name, attempt):
-        locked = ("Too many wrong codes, so connecting is locked until tomorrow’s code. "
-                  "To unlock it now, run ruled_live.py --new-code on the computer.")
         limits = self.limits
         with limits.lock:
             limits.sync(self.code.generation())
             record = limits.entry(limits.guesses, conn.address, [0, 0.0])
             now = time.monotonic()
             if record[0] >= ADDRESS_TRIES:
-                return {"type": "denied", "triesLeft": 0,
-                        "reason": "Too many wrong codes from this iPad. Wait for tomorrow’s code, or run "
-                                  "ruled_live.py --new-code on the computer."}, False
+                return {"type": "denied", "triesLeft": 0, "reason": LOCKED_FOR_DEVICE}, False
             if now < record[1]:
                 wait = int(math.ceil(record[1] - now))
                 return {"type": "denied", "triesLeft": ADDRESS_TRIES - record[0],
@@ -1569,15 +1587,13 @@ class Receiver:
                 record[1] = now + 2 ** (record[0] - 1)
                 left = min(left, ADDRESS_TRIES - record[0])
         if result == "locked":
-            return {"type": "denied", "triesLeft": 0, "reason": locked}, False
+            return {"type": "denied", "triesLeft": 0, "reason": LOCKED_FOR_ALL}, False
         if result == "wrong":
             log("Wrong security code from %s (%s), %d tr%s left" % (name, conn.address, left, "y" if left == 1 else "ies"))
             time.sleep(1)  # slows guessing
             if left == 0:
                 return {"type": "denied", "triesLeft": 0,
-                        "reason": locked if record[0] < ADDRESS_TRIES else
-                        "Too many wrong codes from this iPad. Wait for tomorrow’s code, or run "
-                        "ruled_live.py --new-code on the computer."}, False
+                        "reason": LOCKED_FOR_ALL if record[0] < ADDRESS_TRIES else LOCKED_FOR_DEVICE}, False
             return {"type": "denied", "triesLeft": left,
                     "reason": "That code isn’t right. %d tr%s left." % (left, "y" if left == 1 else "ies")}, False
         token = self.devices.add(device_id, name)
