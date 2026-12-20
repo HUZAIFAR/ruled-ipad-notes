@@ -503,7 +503,13 @@ final class LibraryStore: ObservableObject {
         if original.hasPDF {
             pairs.append((pdfURL(for: id), pdfURL(for: copy.id)))
         }
-        enqueue { [weak self] in
+        // Copying a big PDF or recordings takes a while: do it on the work
+        // queue, after the original's queued saves, so the io queue (which
+        // the editor waits on) stays free.
+        beginWork()
+        workQueue.async { [self] in
+            defer { endWork() }
+            waitForPendingWrites()
             let fm = FileManager.default
             var copied: [URL] = []
             for (from, to) in pairs where fm.fileExists(atPath: from.path) {
@@ -514,17 +520,16 @@ final class LibraryStore: ObservableObject {
                     // A partial copy is never listed: remove what was copied.
                     for url in copied { try? fm.removeItem(at: url) }
                     try? fm.removeItem(at: to)
-                    self?.reportSaveFailure(of: "duplicate", for: id, error)
+                    reportSaveFailure(of: "duplicate", for: id, error)
                     return
                 }
             }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                copy.folderID = self.existing(copy.folderID)
-                self.index.notes.append(copy)
-                self.touchFolder(copy.folderID)
-                self.persist()
-                self.thumbnailVersions[copy.id, default: 0] += 1
+            DispatchQueue.main.async { [self] in
+                copy.folderID = existing(copy.folderID)
+                index.notes.append(copy)
+                touchFolder(copy.folderID)
+                persist()
+                thumbnailVersions[copy.id, default: 0] += 1
             }
         }
     }
