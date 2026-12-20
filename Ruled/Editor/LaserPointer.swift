@@ -10,10 +10,19 @@ final class LaserPointer: NSObject, UIGestureRecognizerDelegate {
     private let press = UILongPressGestureRecognizer()
     private let trailView = LaserTrailView()
 
+    /// The trail view is a full-screen layer above everything: it is only
+    /// shown (and only ever redrawn) while the laser is the tool.
     var isEnabled = false {
         didSet {
+            guard isEnabled != oldValue else { return }
             press.isEnabled = isEnabled
-            if !isEnabled { trailView.clear() }
+            if isEnabled {
+                trailView.isHidden = false
+                host.view.bringSubviewToFront(trailView)
+            } else {
+                trailView.clear()
+                trailView.isHidden = true
+            }
         }
     }
 
@@ -40,11 +49,12 @@ final class LaserPointer: NSObject, UIGestureRecognizerDelegate {
         press.delegate = self
         canvas.addGestureRecognizer(press)
         allowsFinger = false
-        isEnabled = false
+        press.isEnabled = false // `isEnabled` starts false, so its didSet won't do it
 
         trailView.frame = host.view.bounds
         trailView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         trailView.isUserInteractionEnabled = false
+        trailView.isHidden = true
         host.view.addSubview(trailView)
     }
 
@@ -126,9 +136,10 @@ private final class LaserTrailView: UIView {
     }
 
     func clear() {
+        stopDisplayLink()
+        guard !samples.isEmpty || activeTip != nil else { return }
         samples.removeAll()
         activeTip = nil
-        stopDisplayLink()
         setNeedsDisplay()
     }
 
@@ -162,6 +173,10 @@ private final class LaserTrailView: UIView {
             stopDisplayLink()
         }
         setNeedsDisplay()
+    }
+
+    override var isHidden: Bool {
+        didSet { if isHidden { stopDisplayLink() } }
     }
 
     override func draw(_ rect: CGRect) {
