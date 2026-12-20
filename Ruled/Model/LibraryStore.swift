@@ -109,7 +109,7 @@ final class LibraryStore: ObservableObject {
         // the app can be suspended.
         if loadedCleanly {
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 10) { [weak self] in
-                self?.removeOrphanedFiles()
+                self?.quarantineOrphanedFiles()
             }
         }
         for name in [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification] {
@@ -131,7 +131,7 @@ final class LibraryStore: ObservableObject {
         do {
             let data = try Data(contentsOf: indexURL)
             index = try JSONDecoder().decode(LibraryIndex.self, from: data)
-            loadedCleanly = index.droppedEntryCount == 0
+            loadedCleanly = index.droppedEntryCount == 0 && !index.notesListMissing
             if index.droppedEntryCount > 0 {
                 // The entries are kept verbatim and written back on save; a copy
                 // of the file as it was is kept too.
@@ -1595,37 +1595,47 @@ final class LibraryStore: ObservableObject {
     private func beginCreating(_ id: UUID) { creating.withLock { _ = $0.insert(id) } }
     private func endCreating(_ id: UUID) { creating.withLock { _ = $0.remove(id) } }
 
-    /// Deletes files left behind for notes that are no longer in the library
-    /// (a delete interrupted by a kill, a late save from an old build). Runs
-    /// once, off the main thread, and only after library.json was read in
-    /// full and no copy of an unreadable library.json is around. Only names that are exactly `<note id>.<ext>` (or a `<note id>`
-    /// folder) in the library's own folders are touched, never the
-    /// `.unreadable-*` copies; a file is removed only if, right then, its
-    /// note is neither listed nor being created. Image files no longer used
-    /// by a listed note's images.json are left alone (undo may bring them back).
-    private func removeOrphanedFiles() {
+    /// At most this many notes' files are ever moved aside in one launch;
+    /// more than that suggests a library.json that lost notes, not leftovers.
+    private static let maxOrphanedNotesToMove = 3
+
+    /// Moves files left behind for notes that are no longer in the library
+    /// (a delete cut short by a kill, a late save from an old build) out of
+    /// the way, into `Recovered/<date>/<note id>/<Notes|PDFs|…>/`, laid out
+    /// like the library so they can be put back by hand. Nothing is ever
+    /// deleted. Runs once, off the main thread, and does nothing at all
+    /// unless library.json was read in full, has a non-empty `notes` list,
+    /// no copy of an unreadable library.json is around, and at most
+    /// `maxOrphanedNotesToMove` notes' files would move. Only names that are
+    /// exactly `<note id>.<ext>` (or a `<note id>` folder) in the library's
+    /// own folders are touched, never the `.unreadable-*` copies, and a file
+    /// moves only if, right then, its note is neither listed nor being
+    /// created. Image files no longer used by a listed note's images.json
+    /// are left alone (undo may bring them back).
+    private func quarantineOrphanedFiles() {
         guard loadedCleanly, !libraryLoadFailed else { return }
+        guard !noteIDs.withLock({ $0.isEmpty }) else { return }
         let fm = FileManager.default
         // A library.json that couldn't be read once (older builds then saved
         // an empty one over it) may be the only record of notes still on
         // disk: while any such copy is around, nothing is an orphan.
         let rootNames = (try? fm.contentsOfDirectory(atPath: rootURL.path)) ?? []
         guard !rootNames.contains(where: { $0.hasPrefix("library-unreadable-") }) else {
-            NSLog("Ruled: not removing unlisted note files: an earlier library.json couldn't be read")
+            NSLog("Ruled: leaving unlisted note files alone: an earlier library.json couldn't be read")
             return
         }
-        let files: [(folder: URL, ext: String)] = [(notesURL, "drawing"), (pdfsURL, "pdf"), (stickiesURL, "json"),
-                                                   (textBoxesURL, "json"), (tapesURL, "json"), (thumbnailsURL, "png")]
         func isOrphan(_ id: UUID) -> Bool {
             !noteExists(id) && !creating.withLock { $0.contains(id) }
         }
-        var removed = 0
+
+        var found: [UUID: [URL]] = [:]
+        let files: [(folder: URL, ext: String)] = [(notesURL, "drawing"), (pdfsURL, "pdf"), (stickiesURL, "json"),
+                                                   (textBoxesURL, "json"), (tapesURL, "json"), (thumbnailsURL, "png")]
         for (folder, ext) in files {
             for url in (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [] {
-                let name = url.lastPathComponent
                 guard let id = UUID(uuidString: url.deletingPathExtension().lastPathComponent),
-                      name == "\(id.uuidString).\(ext)", isOrphan(id) else { continue }
-                if (try? fm.removeItem(at: url)) != nil { removed += 1 }
+                      url.lastPathComponent == "\(id.uuidString).\(ext)", isOrphan(id) else { continue }
+                found[id, default: []].append(url)
             }
         }
         for folder in [imagesURL, audioURL] {
@@ -1633,10 +1643,39 @@ final class LibraryStore: ObservableObject {
                 guard (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true,
                       let id = UUID(uuidString: url.lastPathComponent),
                       url.lastPathComponent == id.uuidString, isOrphan(id) else { continue }
-                if (try? fm.removeItem(at: url)) != nil { removed += 1 }
+                found[id, default: []].append(url)
             }
         }
-        if removed > 0 { NSLog("Ruled: removed \(removed) files left behind by deleted notes") }
+        guard !found.isEmpty else { return }
+        guard found.count <= Self.maxOrphanedNotesToMove else {
+            NSLog("Ruled: files of \(found.count) notes aren't in the library; leaving them where they are")
+            return
+        }
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd-HHmmss"
+        let batch = rootURL.appendingPathComponent("Recovered", isDirectory: true)
+            .appendingPathComponent(formatter.string(from: Date()), isDirectory: true)
+        for (id, urls) in found {
+            var moved = 0
+            for url in urls where isOrphan(id) {
+                // Recovered/<date>/<id>/Notes/<id>.drawing, …/Images/<id>/, …
+                let kind = url.deletingLastPathComponent().lastPathComponent
+                let destFolder = batch.appendingPathComponent(id.uuidString, isDirectory: true)
+                    .appendingPathComponent(kind, isDirectory: true)
+                do {
+                    try fm.createDirectory(at: destFolder, withIntermediateDirectories: true)
+                    try fm.moveItem(at: url, to: destFolder.appendingPathComponent(url.lastPathComponent))
+                    moved += 1
+                } catch {
+                    NSLog("Ruled: couldn't move an unlisted note's file aside (\(error)); left it in place")
+                }
+            }
+            if moved > 0 {
+                NSLog("Ruled: note \(id.uuidString) isn't in the library; moved its \(moved) files to Recovered/\(batch.lastPathComponent)/\(id.uuidString)")
+            }
+        }
     }
 
     /// Logs a failed save and publishes it as `lastSaveError` on the main thread.

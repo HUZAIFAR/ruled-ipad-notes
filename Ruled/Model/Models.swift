@@ -148,6 +148,9 @@ struct LibraryIndex: Codable {
     /// Entries skipped while reading, nulls and anything not kept included
     /// (not saved).
     var droppedEntryCount = 0
+    /// The file had no `notes` list at all (missing or null), as opposed to
+    /// an empty one (not saved).
+    var notesListMissing = false
 
     private enum CodingKeys: String, CodingKey {
         case folders, notes
@@ -159,7 +162,9 @@ extension LibraryIndex {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let folderList = try c.decodeIfPresent(LossyArray<Folder>.self, forKey: .folders) ?? LossyArray()
-        let noteList = try c.decodeIfPresent(LossyArray<NoteMeta>.self, forKey: .notes) ?? LossyArray()
+        let decodedNotes = try c.decodeIfPresent(LossyArray<NoteMeta>.self, forKey: .notes)
+        let noteList = decodedNotes ?? LossyArray()
+        notesListMissing = decodedNotes == nil
         folders = folderList.elements
         unreadableFolders = folderList.unreadable
         notes = noteList.elements
