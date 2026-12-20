@@ -9,6 +9,11 @@ import os
 /// (`os_proc_available_memory()`), so the cache shrinks on its own when the
 /// rest of the app is busy (an export, a big import) instead of pushing the
 /// app towards a jetsam kill.
+///
+/// Bitmaps on screen are *pinned*: never evicted and not counted against the
+/// limit (layers hold them anyway, so dropping them frees nothing). Without
+/// that, a limit smaller than what is on screen made the view render the same
+/// bitmap over and over: rendered, evicted before it was shown, wanted again.
 final class PageBitmapCache<Value: AnyObject> {
     private struct Entry {
         let value: Value
@@ -21,11 +26,30 @@ final class PageBitmapCache<Value: AnyObject> {
     private var clock: UInt64 = 0
     private let lock = NSLock()
     private var ceiling: Int
+    private let initialCeiling: Int
+    private var lastShrink: TimeInterval = -.infinity
+    private var pinned: Set<String> = []
 
-    /// - Parameter ceiling: most bytes the cache may ever hold; the live limit
-    ///   can be lower when the app has little memory left.
+    /// A ceiling halved by a memory warning comes back after this long without one.
+    static var shrinkRecovery: TimeInterval { 60 }
+
+    /// - Parameter ceiling: most bytes the cache may ever hold (besides pinned
+    ///   bitmaps); the live limit can be lower when the app has little memory left.
     init(ceiling: Int = PageBitmapCache.defaultCeiling()) {
         self.ceiling = ceiling
+        self.initialCeiling = ceiling
+    }
+
+    /// Bytes of unpinned bitmaps the cache may hold right now.
+    var limit: Int {
+        lock.lock(); defer { lock.unlock() }
+        return currentLimit()
+    }
+
+    /// Marks the bitmaps on screen (see the type's description).
+    func setPinned(_ keys: Set<String>) {
+        lock.lock(); defer { lock.unlock() }
+        pinned = keys
     }
 
     /// Bytes currently held.
@@ -66,7 +90,9 @@ final class PageBitmapCache<Value: AnyObject> {
         clock &+= 1
         entries[key] = Entry(value: value, cost: cost, lastUse: clock)
         totalCost += cost
-        evict(toFit: currentLimit())
+        // Keep the newcomer even if it alone is over the limit: it was
+        // rendered to be shown, and is pinned once it is.
+        evict(toFit: currentLimit(), sparing: key)
     }
 
     func removeObject(forKey key: String) {
@@ -80,24 +106,28 @@ final class PageBitmapCache<Value: AnyObject> {
         totalCost = 0
     }
 
-    /// Drops least-recently-used entries until at most `bytes` remain.
+    /// Drops least-recently-used unpinned entries until at most `bytes` of
+    /// unpinned bitmaps remain.
     func trim(toCost bytes: Int) {
         lock.lock(); defer { lock.unlock() }
         evict(toFit: bytes)
     }
 
-    /// Empties the cache and halves its ceiling (never below `floor`) for the
-    /// rest of its life: what to do on a memory warning.
+    /// Drops every unpinned bitmap and halves the ceiling (never below
+    /// `floor`) for a minute: what to do on a memory warning.
     func purgeAndShrink(floor: Int = PageBitmapCache.megabytes(32)) {
         lock.lock(); defer { lock.unlock() }
-        entries.removeAll()
-        totalCost = 0
+        evict(toFit: 0)
         ceiling = max(floor, ceiling / 2)
+        lastShrink = ProcessInfo.processInfo.systemUptime
     }
 
     // MARK: Private (lock held)
 
     private func currentLimit() -> Int {
+        if ceiling < initialCeiling, ProcessInfo.processInfo.systemUptime - lastShrink > Self.shrinkRecovery {
+            ceiling = initialCeiling
+        }
         let available = Int(clamping: os_proc_available_memory())
         // 0 means "unknown" (the simulator, Mac Catalyst): use the ceiling alone.
         guard available > 0 else { return ceiling }
@@ -105,9 +135,11 @@ final class PageBitmapCache<Value: AnyObject> {
         return min(ceiling, max(Self.megabytes(24), available / 8))
     }
 
-    private func evict(toFit limit: Int) {
-        while totalCost > limit, entries.count > 0 {
-            guard let oldest = entries.min(by: { $0.value.lastUse < $1.value.lastUse }) else { break }
+    private func evict(toFit limit: Int, sparing spared: String? = nil) {
+        let pinnedCost = pinned.reduce(0) { $0 + (entries[$1]?.cost ?? 0) }
+        while totalCost - pinnedCost > limit {
+            let candidates = entries.filter { !pinned.contains($0.key) && $0.key != spared }
+            guard let oldest = candidates.min(by: { $0.value.lastUse < $1.value.lastUse }) else { break }
             entries.removeValue(forKey: oldest.key)
             totalCost -= oldest.value.cost
         }

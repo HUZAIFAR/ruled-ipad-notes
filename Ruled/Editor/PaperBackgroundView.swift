@@ -152,6 +152,7 @@ final class PaperBackgroundView: UIView {
         }
         guard let visible else {
             planRenders(visible: nil)
+            pinShownBitmaps()
             return
         }
 
@@ -211,6 +212,24 @@ final class PaperBackgroundView: UIView {
                 slot.clearDetail()
             }
         }
+        pinShownBitmaps()
+    }
+
+    private var pinnedKeys: Set<String> = []
+
+    /// Keeps the bitmaps on screen in the cache (see `PageBitmapCache`).
+    private func pinShownBitmaps() {
+        var keys = Set<String>()
+        for slot in slots.values {
+            if let key = slot.imageKey { keys.insert(key) }
+            if let key = slot.detailSpec?.key { keys.insert(key) }
+        }
+        if let paper = lastPaper, slots.keys.contains(where: { content(ofPage: $0) == .paper }) {
+            keys.insert(paper.key)
+        }
+        guard keys != pinnedKeys else { return }
+        pinnedKeys = keys
+        renderQueue.cache.setPinned(keys)
     }
 
     /// Layers for one page: two translucent edges peeking out below and to
@@ -635,8 +654,11 @@ final class PaperBackgroundView: UIView {
         }
         detailWanted = wantedDetail
 
-        // Nothing ahead of need for a while after a memory warning.
-        if backdrop != nil, now - renderQueue.lastMemoryWarning > 10 {
+        // Nothing ahead of need for a while after a memory warning, nor when
+        // the cache couldn't hold both neighbours (they would evict each other
+        // and render again and again).
+        let pageBytes = Int(PageLayout.pageSize.width * PageLayout.pageSize.height * bucket * bucket) * 4
+        if backdrop != nil, now - renderQueue.lastMemoryWarning > 10, renderQueue.cache.limit >= 2 * pageBytes {
             if now - visibleChanged >= Self.prefetchDelay {
                 for page in [visible.upperBound + 1, visible.lowerBound - 1] where page >= 0 && page < pageCount {
                     if case .pdf(let pdfPageIndex) = content(ofPage: page), let job = sharpJob(pdfPageIndex) {
