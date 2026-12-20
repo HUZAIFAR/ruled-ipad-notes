@@ -6,6 +6,11 @@
 	<string>Ruled records voice and lecture audio attached to your notes while you write.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Ruled sends the note you’re writing to your computer (Mac or Windows), so your AI coding session there can read it.</string>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+	</dict>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_ruledlive._tcp</string>
