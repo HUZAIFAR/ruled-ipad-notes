@@ -279,6 +279,14 @@ final class PageThumbnails: ObservableObject {
     private var wanted = Set<Int>()
     private let queue = DispatchQueue(label: "ruled.page-thumbnails", qos: .userInitiated)
 
+    // Touched only on `queue`.
+    /// Strokes touching each page, built once per drawing revision rather
+    /// than every cell scanning every stroke of the note.
+    private var strokeIndex: (revision: Int, pages: [Int: [PKStroke]])?
+    /// The PDF background, open only while cells are being rendered.
+    private var pdfReader: PDFBackdrop.PageReader?
+    private var rendersSoFar = 0
+
     init(drawing: PKDrawing, style: PaperStyle, paperColor: PaperColor = .white,
          pdfURL: URL? = nil, pdfPageMap: [Int?]? = nil, stickies: [StickyNote] = []) {
         self.drawing = drawing
@@ -308,13 +316,18 @@ final class PageThumbnails: ObservableObject {
         let pdfPageIndex: Int? = (pdfURL != nil && pdfPageMap != nil && page >= 0 && page < pdfPageMap!.count) ? pdfPageMap![page] : nil
         let pageStickies = stickies.filter { $0.pageIndex == page }
         queue.async { [weak self] in
-            let current = self?.isStillWanted(page: page, revision: currentRevision) == true
-            guard current, let cache = self?.cache else { return }
-            let image = cache.object(forKey: key) ?? Self.render(page, of: drawing, style: style,
-                                                                 paperColor: paperColor,
-                                                                 pdfURL: pdfURL, pdfPageIndex: pdfPageIndex,
-                                                                 stickies: pageStickies)
-            DispatchQueue.main.async {
+            guard let self, self.isStillWanted(page: page, revision: currentRevision) else { return }
+            let image: UIImage
+            if let hit = self.cache.object(forKey: key) {
+                image = hit
+            } else {
+                image = Self.render(page, strokes: self.strokes(onPage: page, of: drawing, revision: currentRevision),
+                                    style: style, paperColor: paperColor, hasPDF: pdfURL != nil,
+                                    pdfReader: self.openPDFReader(pdfURL), pdfPageIndex: pdfPageIndex,
+                                    stickies: pageStickies)
+                self.closePDFWhenIdle()
+            }
+            DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.stateLock.lock()
                 let stillValid = self.revision == currentRevision
@@ -354,9 +367,45 @@ final class PageThumbnails: ObservableObject {
         stateLock.unlock()
     }
 
-    private static func render(_ page: Int, of drawing: PKDrawing, style: PaperStyle,
-                               paperColor: PaperColor, pdfURL: URL?, pdfPageIndex: Int?,
-                               stickies: [StickyNote]) -> UIImage {
+    /// The strokes touching `page`, from an index of the whole drawing built
+    /// once per revision. Same order as in the drawing, so they render the same.
+    private func strokes(onPage page: Int, of drawing: PKDrawing, revision: Int) -> [PKStroke] {
+        if strokeIndex?.revision != revision {
+            var pages: [Int: [PKStroke]] = [:]
+            for stroke in drawing.strokes {
+                let bounds = stroke.renderBounds
+                let first = PageLayout.pageIndex(atY: bounds.minY)
+                let last = min(PageLayout.pageIndex(atY: bounds.maxY), PageLayout.maxPages - 1)
+                guard first <= last else { continue }
+                for p in first...last where bounds.intersects(PageLayout.pageRect(p)) {
+                    pages[p, default: []].append(stroke)
+                }
+            }
+            strokeIndex = (revision, pages)
+        }
+        return strokeIndex?.pages[page] ?? []
+    }
+
+    private func openPDFReader(_ url: URL?) -> PDFBackdrop.PageReader? {
+        guard let url else { return nil }
+        if pdfReader == nil { pdfReader = PDFBackdrop.PageReader(url: url, reopenEvery: 8) }
+        return pdfReader
+    }
+
+    /// Lets the PDF (and the images it decoded) go once no cell has been
+    /// rendered for a couple of seconds.
+    private func closePDFWhenIdle() {
+        rendersSoFar += 1
+        let renders = rendersSoFar
+        queue.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self, self.rendersSoFar == renders else { return }
+            self.pdfReader = nil
+        }
+    }
+
+    private static func render(_ page: Int, strokes: [PKStroke], style: PaperStyle,
+                               paperColor: PaperColor, hasPDF: Bool, pdfReader: PDFBackdrop.PageReader?,
+                               pdfPageIndex: Int?, stickies: [StickyNote]) -> UIImage {
         let width: CGFloat = 180
         let scale = width / PageLayout.pageSize.width
         let size = CGSize(width: width, height: PageLayout.pageSize.height * scale)
@@ -365,17 +414,17 @@ final class PageThumbnails: ObservableObject {
         format.opaque = true
         let rect = PageLayout.pageRect(page)
         var ink: UIImage?
-        if drawing.strokes.contains(where: { $0.renderBounds.intersects(rect) }) {
+        if !strokes.isEmpty {
             UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
-                ink = drawing.image(from: rect, scale: scale * 2)
+                ink = PKDrawing(strokes: strokes).image(from: rect, scale: scale * 2)
             }
         }
         return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
             ctx.cgContext.scaleBy(x: scale, y: scale)
-            if let pdfURL, let pdfPageIndex {
+            if hasPDF, let pdfPageIndex {
                 ctx.cgContext.setFillColor(paperColor.uiColor.cgColor)
                 ctx.cgContext.fill(CGRect(origin: .zero, size: PageLayout.pageSize))
-                PDFBackdrop.drawDirect(pageIndex: pdfPageIndex, from: pdfURL, in: ctx.cgContext)
+                pdfReader?.draw(pageIndex: pdfPageIndex, in: ctx.cgContext)
             } else {
                 PaperRenderer.drawPaper(in: ctx.cgContext, style: style, color: paperColor, lineWidth: 1.5)
             }
