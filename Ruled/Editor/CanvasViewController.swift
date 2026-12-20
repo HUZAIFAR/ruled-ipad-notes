@@ -196,6 +196,11 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         space.install(on: canvasView)
         space.onFinish = { [weak self] in self?.model.backToInk() }
         textOverlay.install(on: canvasView)
+        // Covered study tape is peeled by a tap, so text boxes under it don't
+        // take that tap (or open for editing).
+        textOverlay.isCoveredByTape = { [weak self] point in
+            self?.tapeOverlay.isCovered(canvasPoint: point) ?? false
+        }
         tapeOverlay.install(on: canvasView)
         laser.install(on: canvasView)
         holdObserver.install(on: canvasView)
