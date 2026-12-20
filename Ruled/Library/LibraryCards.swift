@@ -23,7 +23,7 @@ struct NewNoteCard: View {
                         }
                         .foregroundStyle(Color.accentColor)
                     }
-                CardCaption(title: " ", subtitle: " ")
+                CardCaption.placeholder
             }
         }
         .buttonStyle(.plain)
@@ -223,6 +223,14 @@ struct PaperPreview: View {
 private struct CardCaption: View {
     let title: String
     let subtitle: String
+
+    /// Takes the room of a real caption without showing any text, so the New
+    /// Note tile lines up with the cards beside it.
+    static var placeholder: some View {
+        CardCaption(title: "Title", subtitle: "Subtitle")
+            .hidden()
+            .accessibilityHidden(true)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
