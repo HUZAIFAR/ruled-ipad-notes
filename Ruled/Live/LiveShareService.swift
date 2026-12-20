@@ -20,6 +20,9 @@ struct LiveSnapshot {
     var pageImages: [PageImage] = []
     var cachedImages: [UUID: CGImage] = [:]
     var overlayVersion: Int = 0
+    /// As on screen: pass none while they're hidden.
+    var stickies: [StickyNote] = []
+    var tapes: [TapeStrip] = []
 }
 
 /// Where Live gets the open note from: the editor.
@@ -250,6 +253,8 @@ final class LiveShareService: ObservableObject {
         let pageImages: [PageImage]
         /// Images loaded for display (only those are drawn).
         let drawnImages: Set<UUID>
+        let stickies: [StickyNote]
+        let tapes: [TapeStrip]
     }
     private var retryDelay: TimeInterval = 2
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
@@ -571,12 +576,13 @@ final class LiveShareService: ObservableObject {
             let paperColor = snapshot.paperColor, pdfPageMap = snapshot.pdfPageMap
             let textBoxes = snapshot.textBoxes, pageImages = snapshot.pageImages
             let drawnImages = Set(snapshot.cachedImages.keys)
+            let stickies = snapshot.stickies, tapes = snapshot.tapes
             let key = FingerprintKey(noteID: snapshot.noteID, editedAt: snapshot.editedAt,
                                      pageCount: pageCount, style: style,
                                      paperColor: paperColor, pdfPageMap: pdfPageMap,
                                      overlayVersion: snapshot.overlayVersion,
                                      textBoxes: textBoxes, pageImages: pageImages,
-                                     drawnImages: drawnImages)
+                                     drawnImages: drawnImages, stickies: stickies, tapes: tapes)
             let fingerprints: [Int: String]
             if let cached = fingerprintCache, cached.key == key {
                 fingerprints = cached.fingerprints
@@ -585,7 +591,7 @@ final class LiveShareService: ObservableObject {
                     LivePages.fingerprints(of: drawing, pageCount: pageCount, style: style,
                                            paperColor: paperColor, pdfPageMap: pdfPageMap,
                                            textBoxes: textBoxes, pageImages: pageImages,
-                                           drawnImages: drawnImages)
+                                           drawnImages: drawnImages, stickies: stickies, tapes: tapes)
                 }.value
                 fingerprintCache = (key, fingerprints)
             }
@@ -674,13 +680,14 @@ final class LiveShareService: ObservableObject {
         let textBoxes = snapshot.textBoxes
         let pageImages = snapshot.pageImages
         let cachedImages = snapshot.cachedImages
+        let stickies = snapshot.stickies, tapes = snapshot.tapes
         let idx = page - 1
         let pdfPageIndex: Int? = (pdfURL != nil && snapshot.pdfPageMap != nil && idx >= 0 && idx < snapshot.pdfPageMap!.count) ? snapshot.pdfPageMap![idx] : nil
         let png = await Task.detached(priority: .userInitiated) {
             NoteExporter.pagePNG(idx, of: drawing, style: style, paperColor: paperColor,
                                  pdfURL: pdfURL, pdfPageIndex: pdfPageIndex,
                                  textBoxes: textBoxes, pageImages: pageImages,
-                                 cachedImages: cachedImages)
+                                 cachedImages: cachedImages, stickies: stickies, tapes: tapes)
         }.value
         let reply = try await connection.request(["type": "page", "index": page, "fingerprint": fingerprint],
                                                  payload: png, timeout: 20)

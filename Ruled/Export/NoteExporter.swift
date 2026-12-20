@@ -302,14 +302,17 @@ enum NoteExporter {
         return destination
     }
 
-    /// One page as a PNG, exactly as the PNG export draws it (used by Live).
-    /// When `textBoxes` and `pageImages` are empty, takes the zero-overhead fast path.
+    /// One page as a PNG, as the PNG export draws it (used by Live), except that
+    /// study tape shows as it does on screen: covered tape is opaque, peeled-back
+    /// tape a faint dashed outline. Overlays that are empty cost nothing.
     static func pagePNG(_ index: Int, of drawing: PKDrawing, style: PaperStyle,
                         paperColor: PaperColor = .white,
                         pdfURL: URL? = nil, pdfPageIndex: Int? = nil,
                         textBoxes: [PageTextBox] = [],
                         pageImages: [PageImage] = [],
                         cachedImages: [UUID: CGImage] = [:],
+                        stickies: [StickyNote] = [],
+                        tapes: [TapeStrip] = [],
                         scale: CGFloat = pngScale) -> Data {
         let format = UIGraphicsImageRendererFormat()
         format.scale = scale
@@ -320,6 +323,28 @@ enum NoteExporter {
         let inked: Set<Int> = drawing.strokes.contains { $0.renderBounds.intersects(rect) } ? [index] : []
         let pageTexts = textBoxes.isEmpty ? [] : textBoxes.filter { $0.pageIndex == index }
         let pageImgs = pageImages.isEmpty ? [] : pageImages.filter { $0.pageIndex == index }
+        let pageTapes = tapes.isEmpty ? [] : tapes.filter { $0.pageIndex == index }
+        let pageStickies = stickies.isEmpty ? [] : stickies.filter { $0.pageIndex == index }
+        func drawTape(_ tape: TapeStrip, in cg: CGContext) {
+            guard tape.isRevealed else {
+                tape.drawInExportContext(cg)
+                return
+            }
+            cg.saveGState()
+            cg.translateBy(x: tape.center.x, y: tape.center.y)
+            cg.rotate(by: tape.angle)
+            let strip = CGRect(x: -tape.length / 2, y: -tape.thickness / 2, width: tape.length, height: tape.thickness)
+            let path = UIBezierPath(roundedRect: strip, cornerRadius: 5).cgPath
+            cg.setFillColor(tape.color.uiColor.withAlphaComponent(0.10).cgColor)
+            cg.addPath(path)
+            cg.fillPath()
+            cg.setStrokeColor(tape.color.uiColor.withAlphaComponent(0.65).cgColor)
+            cg.setLineWidth(1.5)
+            cg.setLineDash(phase: 0, lengths: [6, 4])
+            cg.addPath(path)
+            cg.strokePath()
+            cg.restoreGState()
+        }
         return renderer.pngData { ctx in
             if let pdfURL, let pdfPageIndex {
                 ctx.cgContext.setFillColor(paperColor.uiColor.cgColor)
@@ -346,6 +371,12 @@ enum NoteExporter {
             }
             for box in pageTexts {
                 box.drawInExportContext(ctx.cgContext)
+            }
+            for tape in pageTapes {
+                drawTape(tape, in: ctx.cgContext)
+            }
+            for sticky in pageStickies {
+                sticky.drawInExportContext(ctx.cgContext)
             }
         }
     }

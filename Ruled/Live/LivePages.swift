@@ -18,7 +18,9 @@ enum LivePages {
                              pdfPageMap: [Int?]? = nil,
                              textBoxes: [PageTextBox] = [],
                              pageImages: [PageImage] = [],
-                             drawnImages: Set<UUID>? = nil) -> [Int: String] {
+                             drawnImages: Set<UUID>? = nil,
+                             stickies: [StickyNote] = [],
+                             tapes: [TapeStrip] = []) -> [Int: String] {
         guard pageCount > 0 else { return [:] }
         let drawing = (try? PKDrawing(data: drawing.dataRepresentation())) ?? drawing
         var hashes = (0..<pageCount).map { index -> FNV in
@@ -65,6 +67,26 @@ enum LivePages {
                 hashes[img.pageIndex].add(img.x); hashes[img.pageIndex].add(img.y)
                 hashes[img.pageIndex].add(img.width); hashes[img.pageIndex].add(img.height)
             }
+        }
+        // Sticky notes and study tape only change the pages they're on, so other
+        // pages keep their fingerprints (and aren't sent again).
+        for sticky in stickies where sticky.pageIndex >= 0 && sticky.pageIndex < pageCount {
+            var item = FNV()
+            item.add("sticky")
+            item.add(sticky.id.uuidString)
+            item.add(sticky.x); item.add(sticky.y); item.add(sticky.width); item.add(sticky.height)
+            item.add(sticky.title); item.add(sticky.text); item.add(sticky.color.rawValue)
+            item.add(UInt64(sticky.isCollapsed ? 1 : 0))
+            hashes[sticky.pageIndex].add(item.value)
+        }
+        for tape in tapes where tape.pageIndex >= 0 && tape.pageIndex < pageCount {
+            var item = FNV()
+            item.add("tape")
+            item.add(tape.id.uuidString)
+            item.add(tape.x1); item.add(tape.y1); item.add(tape.x2); item.add(tape.y2)
+            item.add(tape.thickness); item.add(tape.color.rawValue)
+            item.add(UInt64(tape.isRevealed ? 1 : 0))
+            hashes[tape.pageIndex].add(item.value)
         }
         var result: [Int: String] = [:]
         for (index, hash) in hashes.enumerated() { result[index + 1] = hash.hex }
