@@ -20,6 +20,9 @@ struct EditorToolbar: View {
             singleRow(titleWidth: 100)
             twoRows(titleWidth: 240)
             twoRows(titleWidth: 160)
+            // iPad mini portrait: a shorter title keeps the First/Last page
+            // arrows, which the chip-only rows below drop.
+            twoRows(titleWidth: 90)
             narrowRows
             narrowestRows
         }
@@ -60,7 +63,7 @@ struct EditorToolbar: View {
             .padding(.horizontal, 14)
             .padding(.leading, cornerPadding(rowTop: 0))
             .frame(height: 46)
-            tools()
+            tools(tight: true)
                 .padding(.horizontal, 14)
                 .padding(.leading, cornerPadding(rowTop: 46))
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -106,7 +109,7 @@ struct EditorToolbar: View {
 
     private var scrollingTools: some View {
         ViewThatFits(in: .horizontal) {
-            tools()
+            tools().padding(.horizontal, 8)
             ScrollView(.horizontal, showsIndicators: false) {
                 tools().padding(.horizontal, 8)
             }
