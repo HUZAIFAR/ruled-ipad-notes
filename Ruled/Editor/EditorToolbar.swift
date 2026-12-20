@@ -326,7 +326,7 @@ struct EditorToolbar: View {
         iconButton("arrow.uturn.forward", label: "Redo", disabled: !model.canRedo) { model.canvas?.redo() }
     }
 
-    /// Minimalist primary actions: Undo/Redo, Eye, Bookmark, Page Chip, •••, Live, Share.
+    /// Minimalist primary actions: Undo/Redo, Eye, Bookmark, First/Page/Last, •••, Live, Share.
     private func actions(history showsHistory: Bool = true, pages: PageControls, tight: Bool = false) -> some View {
         HStack(spacing: tight ? 1 : 4) {
             if showsHistory { history }
@@ -359,7 +359,12 @@ struct EditorToolbar: View {
             .buttonStyle(.plain)
             .accessibilityLabel(model.isCurrentPageBookmarked ? "Remove bookmark" : "Bookmark page")
 
-            if pages == .buttons || pages == .chip {
+            if pages == .buttons {
+                iconButton("arrow.up.to.line", label: "First page", disabled: false) { model.canvas?.goToFirstPage() }
+                    .padding(.leading, tight ? 1 : 2)
+                pageChip
+                iconButton("arrow.down.to.line", label: "Last page", disabled: false) { model.canvas?.goToLastPage() }
+            } else if pages == .chip {
                 pageChip
             }
 
