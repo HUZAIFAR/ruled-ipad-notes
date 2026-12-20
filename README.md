@@ -6,7 +6,7 @@ A lined-paper handwriting notes app for iPad mini, inspired by Colla-style note 
 
 - **Five page templates & paper tints**: Lined, Blank, Grid, Dotted, or Cornell notes, in White, Warm Cream, or Yellow Pad. Pick them in the New Note popup, or change them later in the ••• menu. Pages are A4-shaped and sized to the iPad mini's screen width. Pinch to zoom from 0.5× to 5×, and the paper stays crisp at any zoom.
 - **PDF import & annotation**: Import any PDF from the library (Import button › **Import PDF**, or inside the New Note popup) and write, highlight, and add sticky notes directly on its pages. Export as **PDF (with writing)**, **Clean PDF (without writing)**, or PNGs.
-- **Minimalist toolbar**: Keeps **Pen**, **Highlighter**, **Eraser**, **Lasso/Box**, **Eye**, **Bookmark**, **Live to Computer**, and **Share** up front. Secondary tools (**Text Box**, **Insert Image**, **Sticky Note**, **Study Tape**, **Ruler**, **Laser Pointer**, **Audio Notes**, **Select All**, **Insert Space**, **Layers**, and page templates) live neatly inside the **•••** menu, with floating exit pills whenever a secondary tool or audio recording is active.
+- **Minimalist toolbar**: Keeps **Pen**, **Highlighter**, **Eraser**, **Lasso/Box**, **Eye**, **Bookmark**, **First/Last Page** arrows around the page chip, **Live to Computer**, and **Share** up front. Secondary tools (**Text Box**, **Insert Image**, **Sticky Note**, **Study Tape**, **Ruler**, **Laser Pointer**, **Audio Notes**, **Select All**, **Insert Space**, **Layers**, and page templates) live neatly inside the **•••** menu, with floating exit pills whenever a secondary tool or audio recording is active.
 - **Hide / Show writing & layers**: Tap the eye button in the toolbar to hide all annotations (handwriting, sticky notes, text boxes, images, and study tape) for a clean view of PDFs or notes. For finer control, toggle individual layers under ••• › **Layers**.
 - **Insert images beneath ink**: Pick photos or diagrams from your Photo Library right into a page. They sit beneath your handwriting so you can annotate and highlight directly over them, and you can move, resize, or delete them anytime via ••• › **Arrange Images**.
 - **Typed text boxes**: Add formatted text boxes anywhere on a page from the toolbar, with font size, bold, italic, text color, background tint, drag-to-move, resize, persistence, and PDF/PNG export.
@@ -73,13 +73,13 @@ This installs `mac/ruled_live.py` into `%LOCALAPPDATA%\RuledLive\`, installs `ze
 
 > Long-term App Store plan: the companion receiver scripts (`mac/` and `windows/`) are self-contained so they can be hosted in a dedicated public GitHub repo that App Store users install on their computer. Update `LiveShareService.companionRepoURL` once that repo is published.
 
-So that Claude Code knows where to look and can read the pages without asking each time:
+Both `mac/install.sh` and `windows\install.ps1` automatically install the `ruled-live` skill (with fast delta-only reading) for:
 
-```bash
-mkdir -p ~/.claude/skills/ruled-live && cp mac/claude-skill/SKILL.md ~/.claude/skills/ruled-live/
-```
+- **Claude Code**: `~/.claude/skills/ruled-live/SKILL.md` (add `"Read(~/RuledLive/**)"` to `permissions.allow` in `~/.claude/settings.json` to skip read prompts)
+- **Antigravity**: `~/.gemini/config/skills/ruled-live/SKILL.md`
+- **Codex**: `~/.codex/skills/ruled-live/SKILL.md`
 
-and add `"Read(~/RuledLive/**)"` to `permissions.allow` in `~/.claude/settings.json`.
+On a follow-up check, each agent compares `receivedAt` and `pages[].receivedAt` in `note.json` against the last snapshot and reads only the page PNG(s) that changed.
 
 ### Connect the iPad (once)
 
@@ -149,9 +149,12 @@ Ruled/
     LivePages.swift           page fingerprints, so only changed pages are sent
     LiveViews.swift           toolbar button and the Live panel
 mac/
-  ruled_live.py               the Mac receiver (system Python, no packages)
-  install.sh, uninstall.sh    start/stop it at login
-  claude-skill/SKILL.md       tells Claude Code where to look
+  ruled_live.py               the Mac/Windows receiver (system Python, no packages on macOS)
+  install.sh, uninstall.sh    start/stop it at login and install agent skills
+  claude-skill/SKILL.md       Claude Code skill (delta reading via $CLAUDE_SESSION_ID)
+  skills/ruled-live/SKILL.md  shared Antigravity & Codex skill (fast delta reading)
+windows/
+  install.ps1, uninstall.ps1  Windows startup task + agent skill installer
 Ruled-Info.plist              Local Network usage text and the Bonjour service types
 ```
 
