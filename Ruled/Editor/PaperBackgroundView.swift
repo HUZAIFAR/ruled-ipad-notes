@@ -91,6 +91,11 @@ final class PaperBackgroundView: UIView {
             self.planSignature = []
             self.layoutPages()
         }
+        // Bitmap scales depend on the screen's (the view may be laid out
+        // before it is in a window, or move to another screen).
+        registerForTraitChanges([UITraitDisplayScale.self]) { (view: PaperBackgroundView, _) in
+            view.layoutPages()
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
