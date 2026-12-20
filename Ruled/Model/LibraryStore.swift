@@ -53,12 +53,13 @@ final class LibraryStore: ObservableObject {
     // MARK: Persistence
 
     private func load() {
-        guard let data = try? Data(contentsOf: indexURL) else { return } // first launch
+        guard FileManager.default.fileExists(atPath: indexURL.path) else { return } // genuine first launch
         do {
+            let data = try Data(contentsOf: indexURL)
             index = try JSONDecoder().decode(LibraryIndex.self, from: data)
         } catch {
-            // Never write over a library we couldn't read: keep a copy beside it.
-            let stamp = Int(Date().timeIntervalSince1970)
+            // Never write over a library we couldn't read: keep a uniquely named copy beside it.
+            let stamp = "\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6))"
             let backup = rootURL.appendingPathComponent("library-unreadable-\(stamp).json")
             try? FileManager.default.copyItem(at: indexURL, to: backup)
             NSLog("Ruled: library.json could not be read (\(error)); saved a copy to \(backup.lastPathComponent)")
@@ -113,11 +114,12 @@ final class LibraryStore: ObservableObject {
         index.folders.filter { $0.parentID == folderID }.count + index.notes.filter { $0.folderID == folderID }.count
     }
 
-    /// Ancestors from the root down to (and including) the folder.
+    /// Ancestors from the root down to (and including) the folder (cycle-safe).
     func path(to folderID: UUID?) -> [Folder] {
         var result: [Folder] = []
+        var visited = Set<UUID>()
         var current = folder(folderID)
-        while let f = current {
+        while let f = current, visited.insert(f.id).inserted {
             result.insert(f, at: 0)
             current = folder(f.parentID)
         }
@@ -183,6 +185,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func moveFolder(_ id: UUID, to parentID: UUID?) {
+        let parentID = existing(parentID)
         guard canMove(folder: id, to: parentID),
               let i = index.folders.firstIndex(where: { $0.id == id }) else { return }
         index.folders[i].parentID = parentID
@@ -248,6 +251,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func moveNote(_ id: UUID, to folderID: UUID?) {
+        let folderID = existing(folderID)
         guard let i = index.notes.firstIndex(where: { $0.id == id }) else { return }
         index.notes[i].folderID = folderID
         touchFolder(folderID)
@@ -260,16 +264,16 @@ final class LibraryStore: ObservableObject {
         removeFiles(for: [id])
     }
 
-    @discardableResult
-    func duplicateNote(_ id: UUID) -> NoteMeta? {
-        guard let original = note(id) else { return nil }
-        var copy = original // keeps page style, page count and folder
+    /// Copies all files on disk BEFORE listing the duplicate note so opening it
+    /// immediately never loads an empty note and overwrites it.
+    func duplicateNote(_ id: UUID) {
+        guard let original = note(id) else { return }
+        var copy = original
         copy.id = UUID()
+        copy.sourceID = nil // never leak imported sourceID onto a duplicate
         copy.title = original.title + " copy"
         copy.created = Date()
         copy.modified = Date()
-        index.notes.append(copy)
-        persist()
         var pairs = [(drawingURL(for: id), drawingURL(for: copy.id)),
                      (thumbnailURL(for: id), thumbnailURL(for: copy.id)),
                      (stickiesURL(for: id), stickiesURL(for: copy.id)),
@@ -284,9 +288,15 @@ final class LibraryStore: ObservableObject {
             for (from, to) in pairs where FileManager.default.fileExists(atPath: from.path) {
                 try? FileManager.default.copyItem(at: from, to: to)
             }
-            DispatchQueue.main.async { self?.thumbnailVersions[copy.id, default: 0] += 1 }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                copy.folderID = self.existing(copy.folderID)
+                self.index.notes.append(copy)
+                self.touchFolder(copy.folderID)
+                self.persist()
+                self.thumbnailVersions[copy.id, default: 0] += 1
+            }
         }
-        return copy
     }
 
     // MARK: Merging
@@ -587,22 +597,22 @@ final class LibraryStore: ObservableObject {
     /// thread, updates metadata, and refreshes the library thumbnail.
     func saveDrawing(_ drawing: PKDrawing, pageCount: Int, for id: UUID,
                      stickies: [StickyNote]? = nil, pdfPageMap: [Int?]? = nil) {
-        let meta = note(id)
-        let style = meta?.paperStyle ?? .lined
-        let paperColor = meta?.paperColor ?? .white
-        let activeMap = pdfPageMap ?? meta?.pdfPageMap
-        let hasPDF = meta?.hasPDF ?? false
+        // Never write orphaned files after a note has been deleted.
+        guard let i = index.notes.firstIndex(where: { $0.id == id }) else { return }
+        let meta = index.notes[i]
+        let style = meta.paperStyle
+        let paperColor = meta.paperColor
+        let activeMap = pdfPageMap ?? meta.pdfPageMap
+        let hasPDF = meta.hasPDF
         let pdfFileURL: URL? = hasPDF ? pdfURL(for: id) : nil
         let firstPDFPage: Int? = (hasPDF && activeMap != nil && !(activeMap?.isEmpty ?? true)) ? activeMap?[0] : nil
         let firstPageStickies = stickies?.filter { $0.pageIndex == 0 } ?? []
 
-        if let i = index.notes.firstIndex(where: { $0.id == id }) {
-            index.notes[i].modified = Date()
-            index.notes[i].pageCount = pageCount
-            if let pdfPageMap { index.notes[i].pdfPageMap = pdfPageMap }
-            touchFolder(index.notes[i].folderID)
-            persist()
-        }
+        index.notes[i].modified = Date()
+        index.notes[i].pageCount = pageCount
+        if let pdfPageMap { index.notes[i].pdfPageMap = pdfPageMap }
+        touchFolder(index.notes[i].folderID)
+        persist()
         let drawingURL = drawingURL(for: id)
         let thumbURL = thumbnailURL(for: id)
         let stickyURL = stickiesURL(for: id)
@@ -716,6 +726,10 @@ final class LibraryStore: ObservableObject {
 
     private func removeFiles(for ids: [UUID]) {
         NoteViewState.forget(ids)
+        for id in ids {
+            ThumbnailCache.shared.invalidate(id)
+            thumbnailVersions.removeValue(forKey: id)
+        }
         let urls = ids.flatMap { [drawingURL(for: $0), pdfURL(for: $0), stickiesURL(for: $0),
                                   textBoxesURL(for: $0), imagesFolderURL(for: $0),
                                   tapesURL(for: $0), audioFolderURL(for: $0), thumbnailURL(for: $0)] }

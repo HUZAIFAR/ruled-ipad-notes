@@ -36,6 +36,10 @@ final class LibraryExporter: ObservableObject {
                     loadDrawing: { store.loadDrawing(for: $0) },
                     pdfURL: { store.pdfURL(for: $0) },
                     loadStickies: { store.loadStickies(for: $0) },
+                    loadTextBoxes: { store.loadTextBoxes(for: $0) },
+                    loadPageImages: { store.loadPageImages(for: $0) },
+                    imagesFolder: { store.imagesFolderURL(for: $0) },
+                    loadTapes: { store.loadTapes(for: $0) },
                     progress: { fraction, title in
                         DispatchQueue.main.async {
                             self?.job?.progress = fraction
@@ -61,6 +65,10 @@ final class LibraryExporter: ObservableObject {
                 let drawing = store.loadDrawing(for: note.id)
                 let pdf = note.hasPDF ? store.pdfURL(for: note.id) : nil
                 let stickies = store.loadStickies(for: note.id)
+                let textBoxes = store.loadTextBoxes(for: note.id)
+                let pageImages = store.loadPageImages(for: note.id)
+                let imagesFolder = store.imagesFolderURL(for: note.id)
+                let tapes = store.loadTapes(for: note.id)
                 let url = try NoteExporter.makePDF(drawing: drawing,
                                                    title: note.title,
                                                    style: note.paperStyle,
@@ -68,6 +76,10 @@ final class LibraryExporter: ObservableObject {
                                                    pdfURL: pdf,
                                                    pdfPageMap: note.pdfPageMap,
                                                    stickies: stickies,
+                                                   textBoxes: textBoxes,
+                                                   pageImages: pageImages,
+                                                   imagesFolder: imagesFolder,
+                                                   tapes: tapes,
                                                    pageCount: note.hasPDF ? note.pageCount : nil) { fraction in
                     DispatchQueue.main.async { self?.job?.progress = fraction }
                 }

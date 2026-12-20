@@ -14,14 +14,22 @@ enum NoteExporter {
         var errorDescription: String? { message }
     }
 
-    /// Every page up to the last one with ink (blank pages in between are kept;
-    /// the spare blank page at the end is dropped). Always at least one page.
-    static func exportPageCount(for drawing: PKDrawing) -> Int {
-        var lastInk = -1
+    /// Every page up to the last one containing any layer (ink, stickies, text
+    /// boxes, images, or study tape). Always at least one page.
+    static func exportPageCount(for drawing: PKDrawing,
+                                stickies: [StickyNote] = [],
+                                textBoxes: [PageTextBox] = [],
+                                pageImages: [PageImage] = [],
+                                tapes: [TapeStrip] = []) -> Int {
+        var last = -1
         for stroke in drawing.strokes {
-            lastInk = max(lastInk, PageLayout.pageIndex(atY: stroke.renderBounds.maxY))
+            last = max(last, PageLayout.pageIndex(atY: stroke.renderBounds.maxY))
         }
-        return min(PageLayout.maxPages, max(1, lastInk + 1))
+        for s in stickies { last = max(last, s.pageIndex) }
+        for b in textBoxes { last = max(last, b.pageIndex) }
+        for img in pageImages { last = max(last, img.pageIndex) }
+        for t in tapes { last = max(last, t.pageIndex) }
+        return min(PageLayout.maxPages, max(1, last + 1))
     }
 
     // MARK: Single note
@@ -34,6 +42,7 @@ enum NoteExporter {
                         textBoxes: [PageTextBox] = [],
                         pageImages: [PageImage] = [],
                         imagesFolder: URL? = nil,
+                        tapes: [TapeStrip] = [],
                         pageCount: Int? = nil,
                         progress: (Double) -> Void) throws -> URL {
         let url = try freshExportFolder().appendingPathComponent(fileName(title) + ".pdf")
@@ -41,7 +50,7 @@ enum NoteExporter {
                      paperColor: paperColor, pdfURL: pdfURL, pdfPageMap: pdfPageMap,
                      stickies: stickies, textBoxes: textBoxes,
                      pageImages: pageImages, imagesFolder: imagesFolder,
-                     pageCount: pageCount, to: url, progress: progress)
+                     tapes: tapes, pageCount: pageCount, to: url, progress: progress)
         return url
     }
 
@@ -53,11 +62,15 @@ enum NoteExporter {
                          textBoxes: [PageTextBox] = [],
                          pageImages: [PageImage] = [],
                          imagesFolder: URL? = nil,
+                         tapes: [TapeStrip] = [],
                          pageCount: Int? = nil,
                          progress: (Double) -> Void) throws -> [URL] {
-        let count = pageCount.map { max(exportPageCount(for: drawing), $0) } ?? exportPageCount(for: drawing)
+        let layerCount = exportPageCount(for: drawing, stickies: stickies, textBoxes: textBoxes,
+                                         pageImages: pageImages, tapes: tapes)
+        let count = min(PageLayout.maxPages, max(layerCount, pageCount ?? 1))
         let inked = inkedPages(drawing)
         let folder = try freshExportFolder()
+        let pdfDoc = pdfURL.flatMap { CGPDFDocument($0 as CFURL) }
         let format = UIGraphicsImageRendererFormat()
         format.scale = pngScale
         format.opaque = true
@@ -66,15 +79,17 @@ enum NoteExporter {
         var urls: [URL] = []
         for index in 0..<count {
             try autoreleasepool {
-                let pdfPageIndex = (pdfURL != nil && pdfPageMap != nil && index < pdfPageMap!.count) ? pdfPageMap![index] : nil
+                let pdfPageIndex = (pdfDoc != nil && pdfPageMap != nil && index < pdfPageMap!.count) ? pdfPageMap![index] : nil
                 let pageStickies = stickies.filter { $0.pageIndex == index }
                 let pageTexts = textBoxes.filter { $0.pageIndex == index }
                 let imgs = pageImages.filter { $0.pageIndex == index }
+                let pageTapes = tapes.filter { $0.pageIndex == index }
                 let data = renderer.pngData { ctx in
                     drawPage(index, of: drawing, style: style, paperColor: paperColor,
-                             pdfURL: pdfURL, pdfPageIndex: pdfPageIndex,
+                             pdfDoc: pdfDoc, pdfPageIndex: pdfPageIndex,
                              stickies: pageStickies, textBoxes: pageTexts,
                              pageImages: imgs, imagesFolder: imagesFolder,
+                             tapes: pageTapes,
                              inked: inked, in: ctx.cgContext, inkScale: pngScale)
                 }
                 let name = count == 1 ? base : "\(base) - Page \(index + 1)"
@@ -95,10 +110,14 @@ enum NoteExporter {
                          textBoxes: [PageTextBox] = [],
                          pageImages: [PageImage] = [],
                          imagesFolder: URL? = nil,
+                         tapes: [TapeStrip] = [],
                          pageCount: Int? = nil,
                          to url: URL, progress: (Double) -> Void = { _ in }) throws {
-        let count = pageCount.map { max(exportPageCount(for: drawing), $0) } ?? exportPageCount(for: drawing)
+        let layerCount = exportPageCount(for: drawing, stickies: stickies, textBoxes: textBoxes,
+                                         pageImages: pageImages, tapes: tapes)
+        let count = min(PageLayout.maxPages, max(layerCount, pageCount ?? 1))
         let inked = inkedPages(drawing)
+        let pdfDoc = pdfURL.flatMap { CGPDFDocument($0 as CFURL) }
         let scale = pdfPageWidth / PageLayout.pageSize.width
         let pdfSize = CGSize(width: pdfPageWidth, height: PageLayout.pageSize.height * scale)
 
@@ -115,14 +134,16 @@ enum NoteExporter {
                     let cg = ctx.cgContext
                     cg.saveGState()
                     cg.scaleBy(x: scale, y: scale)
-                    let pdfPageIndex = (pdfURL != nil && pdfPageMap != nil && index < pdfPageMap!.count) ? pdfPageMap![index] : nil
+                    let pdfPageIndex = (pdfDoc != nil && pdfPageMap != nil && index < pdfPageMap!.count) ? pdfPageMap![index] : nil
                     let pageStickies = stickies.filter { $0.pageIndex == index }
                     let pageTexts = textBoxes.filter { $0.pageIndex == index }
                     let imgs = pageImages.filter { $0.pageIndex == index }
+                    let pageTapes = tapes.filter { $0.pageIndex == index }
                     drawPage(index, of: drawing, style: style, paperColor: paperColor,
-                             pdfURL: pdfURL, pdfPageIndex: pdfPageIndex,
+                             pdfDoc: pdfDoc, pdfPageIndex: pdfPageIndex,
                              stickies: pageStickies, textBoxes: pageTexts,
                              pageImages: imgs, imagesFolder: imagesFolder,
+                             tapes: pageTapes,
                              inked: inked, in: cg, inkScale: inkScale)
                     cg.restoreGState()
                 }
@@ -140,13 +161,17 @@ enum NoteExporter {
                              loadDrawing: (UUID) -> PKDrawing,
                              pdfURL: (UUID) -> URL? = { _ in nil },
                              loadStickies: (UUID) -> [StickyNote] = { _ in [] },
+                             loadTextBoxes: (UUID) -> [PageTextBox] = { _ in [] },
+                             loadPageImages: (UUID) -> [PageImage] = { _ in [] },
+                             imagesFolder: (UUID) -> URL? = { _ in nil },
+                             loadTapes: (UUID) -> [TapeStrip] = { _ in [] },
                              progress: (_ fraction: Double, _ noteTitle: String) -> Void) throws -> URL {
         let root = try freshExportFolder().appendingPathComponent(fileName(name), isDirectory: true)
         let fm = FileManager.default
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
 
-        // Plan every file first, so progress can count notes.
         var jobs: [(note: NoteMeta, url: URL)] = []
+        var visitedFolders = Set<UUID>()
         func plan(_ parent: UUID?, into dir: URL) throws {
             var used = Set<String>()
             let notes = index.notes.filter { $0.folderID == parent }
@@ -157,7 +182,7 @@ enum NoteExporter {
             }
             let folders = index.folders.filter { $0.parentID == parent }
                 .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-            for folder in folders {
+            for folder in folders where visitedFolders.insert(folder.id).inserted {
                 let sub = dir.appendingPathComponent(uniqueName(fileName(folder.name), ext: nil, used: &used),
                                                      isDirectory: true)
                 try fm.createDirectory(at: sub, withIntermediateDirectories: true)
@@ -168,9 +193,14 @@ enum NoteExporter {
 
         for (i, job) in jobs.enumerated() {
             try autoreleasepool {
-                let drawing = loadDrawing(job.note.id)
-                let pdf = job.note.hasPDF ? pdfURL(job.note.id) : nil
-                let stickies = loadStickies(job.note.id)
+                let id = job.note.id
+                let drawing = loadDrawing(id)
+                let pdf = job.note.hasPDF ? pdfURL(id) : nil
+                let stickies = loadStickies(id)
+                let textBoxes = loadTextBoxes(id)
+                let imgs = loadPageImages(id)
+                let imgFolder = imagesFolder(id)
+                let tapes = loadTapes(id)
                 try writePDF(drawing: drawing,
                              title: job.note.title,
                              style: job.note.paperStyle,
@@ -178,6 +208,10 @@ enum NoteExporter {
                              pdfURL: pdf,
                              pdfPageMap: job.note.pdfPageMap,
                              stickies: stickies,
+                             textBoxes: textBoxes,
+                             pageImages: imgs,
+                             imagesFolder: imgFolder,
+                             tapes: tapes,
                              pageCount: job.note.hasPDF ? job.note.pageCount : nil,
                              to: job.url) { pageFraction in
                     progress((Double(i) + pageFraction) / Double(jobs.count), job.note.title)
@@ -188,7 +222,6 @@ enum NoteExporter {
         return root
     }
 
-    /// Packs a folder into "<name>.zip" next to it, using the system's own zip support.
     static func zip(_ folder: URL) throws -> URL {
         let destination = folder.deletingLastPathComponent().appendingPathComponent(folder.lastPathComponent + ".zip")
         var coordinatorError: NSError?
@@ -205,6 +238,7 @@ enum NoteExporter {
         guard FileManager.default.fileExists(atPath: destination.path) else {
             throw ExportError(message: "The ZIP file couldn't be created.")
         }
+        try? FileManager.default.removeItem(at: folder) // free duplicate disk space once zipped
         return destination
     }
 
@@ -258,19 +292,20 @@ enum NoteExporter {
 
     // MARK: Drawing
 
-    /// Paper or PDF background first, then images, then ink, then text boxes, then sticky notes.
+    /// Paper or PDF background first, then images, then ink, then text boxes, then tape, then sticky notes.
     private static func drawPage(_ index: Int, of drawing: PKDrawing, style: PaperStyle,
                                  paperColor: PaperColor,
-                                 pdfURL: URL?, pdfPageIndex: Int?,
+                                 pdfDoc: CGPDFDocument?, pdfPageIndex: Int?,
                                  stickies: [StickyNote],
                                  textBoxes: [PageTextBox] = [],
                                  pageImages: [PageImage] = [],
                                  imagesFolder: URL? = nil,
+                                 tapes: [TapeStrip] = [],
                                  inked: Set<Int>, in ctx: CGContext, inkScale: CGFloat) {
-        if let pdfURL, let pdfPageIndex {
+        if let pdfDoc, let pdfPageIndex, let page = pdfDoc.page(at: pdfPageIndex + 1) {
             ctx.setFillColor(paperColor.uiColor.cgColor)
             ctx.fill(CGRect(origin: .zero, size: PageLayout.pageSize))
-            PDFBackdrop.drawDirect(pageIndex: pdfPageIndex, from: pdfURL, in: ctx)
+            PDFBackdrop.draw(page, in: ctx, target: CGRect(origin: .zero, size: PageLayout.pageSize))
         } else {
             PaperRenderer.drawPaper(in: ctx, style: style, color: paperColor)
         }
@@ -286,6 +321,9 @@ enum NoteExporter {
         }
         for box in textBoxes {
             box.drawInExportContext(ctx)
+        }
+        for tape in tapes {
+            tape.drawInExportContext(ctx)
         }
         for sticky in stickies {
             sticky.drawInExportContext(ctx)
@@ -309,12 +347,23 @@ enum NoteExporter {
 
     // MARK: Files
 
-    /// A fresh temp folder per export; earlier exports are cleared out.
+    /// A fresh unique temp folder per export without wiping concurrent active share-sheet transfers.
     private static func freshExportFolder() throws -> URL {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("Exports", isDirectory: true)
-        try? FileManager.default.removeItem(at: root)
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("Exports", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        // Prune stale export folders older than 24 hours.
+        if let entries = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey]) {
+            let cutoff = Date().addingTimeInterval(-86400)
+            for entry in entries {
+                if let date = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                   date < cutoff {
+                    try? fm.removeItem(at: entry)
+                }
+            }
+        }
         let folder = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         return folder
     }
 
@@ -333,10 +382,20 @@ enum NoteExporter {
     }
 
     static func fileName(_ title: String) -> String {
-        let illegal = CharacterSet(charactersIn: "/\\:?%*|\"<>")
+        let illegal = CharacterSet(charactersIn: "/\\:?%*|\"<>").union(.controlCharacters)
         let cleaned = title.components(separatedBy: illegal).joined(separator: "-")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmed = cleaned.hasPrefix(".") ? "_" + cleaned.dropFirst() : cleaned
-        return trimmed.isEmpty ? "Untitled" : String(trimmed.prefix(120))
+        guard !trimmed.isEmpty else { return "Untitled" }
+        // Truncate safely under APFS's 255-byte filename limit (leaving room for extension/suffix).
+        var result = ""
+        var byteCount = 0
+        for ch in trimmed {
+            let len = String(ch).utf8.count
+            if byteCount + len > 180 { break }
+            result.append(ch)
+            byteCount += len
+        }
+        return result.isEmpty ? "Untitled" : result
     }
 }

@@ -35,6 +35,7 @@ final class PDFBackdrop {
         self.url = url
         guard FileManager.default.fileExists(atPath: url.path),
               let doc = CGPDFDocument(url as CFURL),
+              doc.isUnlocked,
               doc.numberOfPages > 0 else {
             return nil
         }
@@ -91,9 +92,8 @@ final class PDFBackdrop {
 
     func drawPage(_ pdfPageIndex: Int, in ctx: CGContext, target: CGRect = CGRect(origin: .zero, size: PageLayout.pageSize)) {
         lock.lock()
-        let page = document?.page(at: pdfPageIndex + 1)
-        lock.unlock()
-        guard let page else { return }
+        defer { lock.unlock() }
+        guard let page = document?.page(at: pdfPageIndex + 1) else { return }
         Self.draw(page, in: ctx, target: target)
     }
 
@@ -113,16 +113,20 @@ final class PDFBackdrop {
 
     // MARK: Static helpers (thumbnails, export, Live)
 
-    /// Extracts the PDF's built-in Table of Contents / outline entries (if any).
+    /// Extracts the PDF's built-in Table of Contents / outline entries (if any), cycle-safe.
     static func outlineEntries(of url: URL) -> [PDFOutlineEntry] {
         guard let doc = PDFDocument(url: url), let root = doc.outlineRoot else { return [] }
         var result: [PDFOutlineEntry] = []
+        var visited = Set<ObjectIdentifier>()
         func walk(_ node: PDFOutline, depth: Int) {
-            if depth > 0, let label = node.label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty,
-               let page = node.destination?.page {
-                let idx = doc.index(for: page)
-                if idx != NSNotFound && idx >= 0 {
-                    result.append(PDFOutlineEntry(title: label, pdfPageIndex: idx, depth: min(depth - 1, 5)))
+            guard depth <= 12, visited.insert(ObjectIdentifier(node)).inserted else { return }
+            if depth > 0, let label = node.label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+                let page = node.destination?.page ?? (node.action as? PDFActionGoTo)?.destination.page
+                if let page {
+                    let idx = doc.index(for: page)
+                    if idx != NSNotFound && idx >= 0 {
+                        result.append(PDFOutlineEntry(title: label, pdfPageIndex: idx, depth: min(depth - 1, 5)))
+                    }
                 }
             }
             for i in 0..<node.numberOfChildren {
@@ -160,8 +164,12 @@ final class PDFBackdrop {
     /// Draws a `CGPDFPage` aspect-fit and centered into `target`, assuming a flipped
     /// UIKit coordinate system (`(0,0)` top-left, `+y` downward).
     static func draw(_ page: CGPDFPage, in ctx: CGContext, target: CGRect) {
+        var boxType: CGPDFBox = .cropBox
         var box = page.getBoxRect(.cropBox)
-        if box.isEmpty || box.isNull { box = page.getBoxRect(.mediaBox) }
+        if box.isEmpty || box.isNull {
+            boxType = .mediaBox
+            box = page.getBoxRect(.mediaBox)
+        }
         guard box.width > 0, box.height > 0 else { return }
 
         let rotation = ((page.rotationAngle % 360) + 360) % 360
@@ -187,7 +195,7 @@ final class PDFBackdrop {
         ctx.translateBy(x: dest.minX, y: dest.maxY)
         ctx.scaleBy(x: 1, y: -1)
         let localRect = CGRect(origin: .zero, size: dest.size)
-        let transform = page.getDrawingTransform(.cropBox, rect: localRect, rotate: 0, preserveAspectRatio: true)
+        let transform = page.getDrawingTransform(boxType, rect: localRect, rotate: 0, preserveAspectRatio: true)
         ctx.concatenate(transform)
         ctx.interpolationQuality = .high
         ctx.drawPDFPage(page)

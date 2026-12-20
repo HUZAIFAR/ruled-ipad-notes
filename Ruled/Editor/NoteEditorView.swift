@@ -142,6 +142,10 @@ struct NoteEditorView: View {
         .statusBarHidden(false)
         .onChange(of: model.currentPage) { flashPageBadge() }
         .onChange(of: model.pageCount) { flashPageBadge() }
+        .onDisappear {
+            audio.stopRecording()
+            audio.stopPlayback()
+        }
         .alert("Rename Note", isPresented: $renaming) {
             TextField("Title", text: $renameText)
             Button("Cancel", role: .cancel) {}

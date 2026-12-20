@@ -209,13 +209,13 @@ final class NoteEditorModel: ObservableObject {
         pageCount = max(minPages, PageLayout.pagesNeeded(for: drawing.bounds))
 
         selectionMode = SelectionMode(rawValue: defaults.string(forKey: Keys.selectionMode) ?? "") ?? .lasso
-        colorIndex = min(defaults.integer(forKey: Keys.color), PenColor.palette.count - 1)
-        widthIndex = min(defaults.object(forKey: Keys.width) as? Int ?? 1, PenWidth.all.count - 1)
-        highlighterColorIndex = min(defaults.integer(forKey: Keys.highlighterColor), Highlighter.palette.count - 1)
-        highlighterWidthIndex = min(defaults.object(forKey: Keys.highlighterWidth) as? Int ?? 1,
-                                    Highlighter.widths.count - 1)
+        colorIndex = max(0, min(defaults.integer(forKey: Keys.color), PenColor.palette.count - 1))
+        widthIndex = max(0, min(defaults.object(forKey: Keys.width) as? Int ?? 1, PenWidth.all.count - 1))
+        highlighterColorIndex = max(0, min(defaults.integer(forKey: Keys.highlighterColor), Highlighter.palette.count - 1))
+        highlighterWidthIndex = max(0, min(defaults.object(forKey: Keys.highlighterWidth) as? Int ?? 1,
+                                    Highlighter.widths.count - 1))
         eraserMode = EraserMode(rawValue: defaults.string(forKey: Keys.eraserMode) ?? "") ?? .pixel
-        eraserSizeIndex = min(defaults.object(forKey: Keys.eraserSize) as? Int ?? 1, EraserSize.all.count - 1)
+        eraserSizeIndex = max(0, min(defaults.object(forKey: Keys.eraserSize) as? Int ?? 1, EraserSize.all.count - 1))
         scribbleToErase = defaults.object(forKey: Keys.scribbleToErase) as? Bool ?? true
         // Off by default so circling answers/formulas never interrupts writing; toggleable in ••• › Pen Gestures.
         circleToLasso = defaults.object(forKey: Keys.circleToLasso) as? Bool ?? false

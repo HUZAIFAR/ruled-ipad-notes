@@ -65,6 +65,11 @@ struct PageTextBox: Codable, Identifiable, Equatable {
     }
 
     mutating func clampToPage() {
+        if !width.isFinite { width = Self.defaultSize.width }
+        if !height.isFinite { height = Self.defaultSize.height }
+        if !x.isFinite { x = 48 }
+        if !y.isFinite { y = 48 }
+        if !fontSize.isFinite { fontSize = 18 }
         width = min(max(width, Self.minSize.width), Self.maxSize.width)
         height = min(max(height, Self.minSize.height), Self.maxSize.height)
         x = min(max(x, 8), max(8, PageLayout.pageSize.width - width - 8))

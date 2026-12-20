@@ -1146,12 +1146,14 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         let textBoxes = format == .pdfClean ? [] : textOverlay.boxes
         let pageImages = format == .pdfClean ? [] : imagesDisplay.items
         let imagesFolder = model.store.imagesFolderURL(for: model.noteID)
+        let tapes = format == .pdfClean ? [] : tapeOverlay.strips
+        let pageCount = model.pageCount
+        let explicitPageCount: Int? = (model.hasPDF || format == .pdfClean) ? pageCount : nil
         let title = model.title
         let style = model.paperStyle
         let paperColor = model.paperColor
         let pdfURL = model.pdfURL
         let pdfPageMap = model.pdfPageMap
-        let pageCount = model.pageCount
         model.exportProgress = 0
         let model = self.model
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -1172,7 +1174,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                                                      textBoxes: textBoxes,
                                                      pageImages: pageImages,
                                                      imagesFolder: imagesFolder,
-                                                     pageCount: model.hasPDF ? pageCount : nil,
+                                                     tapes: tapes,
+                                                     pageCount: explicitPageCount,
                                                      progress: progress)]
                 case .png:
                     urls = try NoteExporter.makePNGs(drawing: drawing,
@@ -1185,7 +1188,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                                                      textBoxes: textBoxes,
                                                      pageImages: pageImages,
                                                      imagesFolder: imagesFolder,
-                                                     pageCount: model.hasPDF ? pageCount : nil,
+                                                     tapes: tapes,
+                                                     pageCount: explicitPageCount,
                                                      progress: progress)
                 }
             } catch {

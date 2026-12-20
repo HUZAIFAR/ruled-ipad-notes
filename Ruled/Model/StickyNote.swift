@@ -78,10 +78,14 @@ struct StickyNote: Codable, Identifiable, Equatable {
 
     /// Clamps the note's top-left corner inside its page so it can't get lost off-screen.
     mutating func clampToPage() {
-        let w = isCollapsed ? Self.collapsedSize : width
-        let h = isCollapsed ? Self.collapsedSize : height
+        if !width.isFinite { width = Self.defaultSize.width }
+        if !height.isFinite { height = Self.defaultSize.height }
+        if !x.isFinite { x = 40 }
+        if !y.isFinite { y = 40 }
         width = min(max(width, Self.minSize.width), Self.maxSize.width)
         height = min(max(height, Self.minSize.height), Self.maxSize.height)
+        let w = isCollapsed ? Self.collapsedSize : width
+        let h = isCollapsed ? Self.collapsedSize : height
         x = min(max(x, 8), max(8, PageLayout.pageSize.width - w - 8))
         y = min(max(y, 8), max(8, PageLayout.pageSize.height - h - 8))
     }

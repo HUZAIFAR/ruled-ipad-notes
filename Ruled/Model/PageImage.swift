@@ -17,6 +17,10 @@ struct PageImage: Codable, Identifiable, Equatable {
     var fileName: String
 
     mutating func clampToPage() {
+        if !width.isFinite { width = 240 }
+        if !height.isFinite { height = 240 }
+        if !x.isFinite { x = 48 }
+        if !y.isFinite { y = 48 }
         width = min(max(width, Self.minSide), Self.maxWidth)
         height = min(max(height, Self.minSide), Self.maxHeight)
         x = min(max(x, 8), max(8, PageLayout.pageSize.width - width - 8))

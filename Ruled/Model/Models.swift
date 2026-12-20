@@ -119,14 +119,15 @@ extension NoteMeta {
         folderID = try c.decodeIfPresent(UUID.self, forKey: .folderID)
         created = try c.decodeIfPresent(Date.self, forKey: .created) ?? Date()
         modified = try c.decodeIfPresent(Date.self, forKey: .modified) ?? Date()
-        pageCount = try c.decodeIfPresent(Int.self, forKey: .pageCount) ?? 1
+        pageCount = min(PageLayout.maxPages, max(1, try c.decodeIfPresent(Int.self, forKey: .pageCount) ?? 1))
         // An unknown style written by a newer version falls back to lined.
         paperStyle = (try? c.decodeIfPresent(PaperStyle.self, forKey: .paperStyle)) ?? .lined
         paperColor = (try? c.decodeIfPresent(PaperColor.self, forKey: .paperColor)) ?? .white
         sourceID = try? c.decodeIfPresent(String.self, forKey: .sourceID)
-        hasPDF = try c.decodeIfPresent(Bool.self, forKey: .hasPDF) ?? false
-        pdfPageMap = try c.decodeIfPresent([Int?].self, forKey: .pdfPageMap)
-        bookmarkedPages = try c.decodeIfPresent(Set<Int>.self, forKey: .bookmarkedPages) ?? []
+        hasPDF = (try? c.decodeIfPresent(Bool.self, forKey: .hasPDF)) ?? false
+        pdfPageMap = try? c.decodeIfPresent([Int?].self, forKey: .pdfPageMap)
+        let rawBookmarks = (try? c.decodeIfPresent(Set<Int>.self, forKey: .bookmarkedPages)) ?? []
+        bookmarkedPages = rawBookmarks.filter { $0 >= 0 && $0 < PageLayout.maxPages }
     }
 }
 

@@ -25,9 +25,23 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         self.store = store
         super.init()
         recordings = store.loadAudioRecordings(for: noteID)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleInterruption(_:)),
+                                               name: AVAudioSession.interruptionNotification, object: nil)
+    }
+
+    @objc private func handleInterruption(_ note: Notification) {
+        guard let info = note.userInfo,
+              let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw),
+              type == .began else { return }
+        DispatchQueue.main.async {
+            if self.isRecording { self.stopRecording() }
+            if self.playingID != nil { self.stopPlayback() }
+        }
     }
 
     deinit {
+        NotificationCenter.default.removeObserver(self)
         stopTimer()
         recorder?.stop()
         player?.stop()
@@ -67,6 +81,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     }
 
     private func beginRecordingSession() {
+        guard !isRecording else { return }
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
@@ -90,7 +105,11 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         do {
             let rec = try AVAudioRecorder(url: url, settings: settings)
             rec.delegate = self
-            rec.record()
+            guard rec.record() else {
+                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                errorMessage = "Couldn’t start recording."
+                return
+            }
             recorder = rec
             activeFileName = fileName
             isRecording = true
@@ -98,6 +117,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
             recordingElapsed = 0
             startTimer()
         } catch {
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
             errorMessage = error.localizedDescription
         }
     }
@@ -155,7 +175,10 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         playingID = nil
         playbackTime = 0
         playbackDuration = 0
-        if !isRecording { stopTimer() }
+        if !isRecording {
+            stopTimer()
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     func delete(_ recording: AudioRecording) {
@@ -330,7 +353,7 @@ struct AudioNotesPanel: View {
             }
         }
         .padding(18)
-        .frame(width: 340)
+        .frame(minWidth: 280, idealWidth: 340, maxWidth: 380)
     }
 
     private func formatTime(_ t: TimeInterval) -> String {

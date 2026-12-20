@@ -10,7 +10,7 @@ struct PagesOverview: View {
     @State private var confirmDelete = false
     @State private var pageToDelete = 0
     @State private var tab: OverviewTab = .all
-    private let outline: [PDFOutlineEntry]
+    @State private var outline: [PDFOutlineEntry] = []
 
     private enum OverviewTab: Hashable {
         case all, bookmarked, outline
@@ -22,7 +22,6 @@ struct PagesOverview: View {
         self.model = model
         let drawing = model.canvas?.activeDrawing ?? PKDrawing()
         let stickies = model.canvas?.currentStickies ?? []
-        self.outline = model.pdfURL.map { PDFBackdrop.outlineEntries(of: $0) } ?? []
         _thumbnails = StateObject(wrappedValue: PageThumbnails(drawing: drawing,
                                                                style: model.paperStyle,
                                                                paperColor: model.paperColor,
@@ -54,9 +53,12 @@ struct PagesOverview: View {
 
                 if tab == .outline {
                     List(outline) { entry in
+                        let mappedIndex = model.pdfPageMap?.firstIndex(where: { $0 == entry.pdfPageIndex })
+                        let targetPage = model.hasPDF ? mappedIndex : entry.pdfPageIndex
                         Button {
-                            let targetPage = model.pdfPageMap?.firstIndex(where: { $0 == entry.pdfPageIndex }) ?? entry.pdfPageIndex
-                            open(min(max(0, targetPage), model.pageCount - 1))
+                            if let page = targetPage, model.pageCount > 0 {
+                                open(min(max(0, page), model.pageCount - 1))
+                            }
                         } label: {
                             HStack {
                                 Text(entry.title)
@@ -64,13 +66,19 @@ struct PagesOverview: View {
                                     .padding(.leading, CGFloat(entry.depth) * 16)
                                     .lineLimit(2)
                                 Spacer()
-                                let displayPage = (model.pdfPageMap?.firstIndex(where: { $0 == entry.pdfPageIndex }) ?? entry.pdfPageIndex) + 1
-                                Text("\(displayPage)")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
+                                if let page = targetPage {
+                                    Text("\(page + 1)")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    Text("Removed")
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                }
                             }
                         }
-                        .foregroundStyle(.primary)
+                        .disabled(targetPage == nil)
+                        .foregroundStyle(targetPage == nil ? Color.secondary : Color.primary)
                     }
                     .listStyle(.plain)
                 } else {
@@ -104,6 +112,17 @@ struct PagesOverview: View {
             }
         }
         .preferredColorScheme(.light)
+        .onAppear {
+            if let pdfURL = model.pdfURL, outline.isEmpty {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let entries = PDFBackdrop.outlineEntries(of: pdfURL)
+                    DispatchQueue.main.async { outline = entries }
+                }
+            }
+        }
+        .onChange(of: model.bookmarkedPages) { _, new in
+            if tab == .bookmarked && new.isEmpty { tab = .all }
+        }
         .alert("Delete page \(pageToDelete + 1)?", isPresented: $confirmDelete) {
             Button("Cancel", role: .cancel) {}
             Button("Delete Page", role: .destructive) { delete(pageToDelete) }
@@ -273,7 +292,7 @@ final class PageThumbnails: ObservableObject {
         let pageStickies = stickies.filter { $0.pageIndex == page }
         let revision = revision
         queue.async { [weak self] in
-            let current = DispatchQueue.main.sync { self?.revision == revision && self?.wanted.contains(page) == true }
+            let current = self?.isStillWanted(page: page, revision: revision) == true
             guard current, let cache = self?.cache else { return }
             let image = cache.object(forKey: key) ?? Self.render(page, of: drawing, style: style,
                                                                  paperColor: paperColor,
@@ -287,8 +306,18 @@ final class PageThumbnails: ObservableObject {
         }
     }
 
+    private let stateLock = NSLock()
+
+    private func isStillWanted(page: Int, revision: Int) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return self.revision == revision && self.wanted.contains(page)
+    }
+
     func cancel(_ page: Int) {
+        stateLock.lock()
         wanted.remove(page)
+        stateLock.unlock()
     }
 
     func update(_ drawing: PKDrawing, pdfPageMap: [Int?]?, stickies: [StickyNote], from page: Int) {
