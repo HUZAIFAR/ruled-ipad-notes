@@ -551,26 +551,26 @@ struct EditorToolbar: View {
                     Label("Layers", systemImage: "square.3.layers.3d")
                 }
 
-                if model.stickyCount > 0 {
-                    Menu {
-                        ForEach(StickyColor.allCases) { color in
-                            Button {
-                                model.stickyDefaultColor = color
-                                model.canvas?.addStickyNote(color: color)
-                            } label: {
-                                Text("New \(color.label) Note")
-                            }
+                Menu {
+                    ForEach(StickyColor.allCases) { color in
+                        Button {
+                            model.stickyDefaultColor = color
+                            model.canvas?.addStickyNote(color: color)
+                        } label: {
+                            Text("New \(color.label) Note")
                         }
-                        Divider()
-                        Button { model.canvas?.collapseAllStickies() } label: {
-                            Label("Collapse All Notes", systemImage: "arrow.down.right.and.arrow.up.left")
-                        }
-                        Button { model.canvas?.expandAllStickies() } label: {
-                            Label("Expand All Notes", systemImage: "arrow.up.left.and.arrow.down.right")
-                        }
-                    } label: {
-                        Label("Sticky Notes", systemImage: "note.text")
                     }
+                    Divider()
+                    Button { model.canvas?.collapseAllStickies() } label: {
+                        Label("Collapse All Notes", systemImage: "arrow.down.right.and.arrow.up.left")
+                    }
+                    .disabled(model.stickyCount == 0)
+                    Button { model.canvas?.expandAllStickies() } label: {
+                        Label("Expand All Notes", systemImage: "arrow.up.left.and.arrow.down.right")
+                    }
+                    .disabled(model.stickyCount == 0)
+                } label: {
+                    Label("Sticky Notes", systemImage: "note.text")
                 }
 
                 if model.tapeCount > 0 {
