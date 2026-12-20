@@ -83,6 +83,9 @@ final class LibraryStore: ObservableObject {
     /// sees a file older than a save already made.
     private let ioQueue = DispatchQueue(label: "ruled.library.io", qos: .userInitiated)
     private static let ioQueueKey = DispatchSpecificKey<Bool>()
+    /// Heavy one-off jobs (PDF import, merge, duplicate) run here, so the io
+    /// queue, which the editor waits on, only ever holds short writes.
+    private let workQueue = DispatchQueue(label: "ruled.library.work", qos: .userInitiated)
 
     init(rootURL: URL? = nil) {
         ioQueue.setSpecific(key: Self.ioQueueKey, value: true)
@@ -606,6 +609,10 @@ final class LibraryStore: ObservableObject {
         case unreadable
         case encrypted
         case tooManyPages(Int)
+        /// There wasn't room on the device for the copy.
+        case diskFull
+        /// The PDF opened but couldn't be copied into the library.
+        case copyFailed(String)
 
         var errorDescription: String? {
             switch self {
@@ -613,12 +620,16 @@ final class LibraryStore: ObservableObject {
             case .encrypted: return "Password-protected PDFs aren’t supported yet."
             case .tooManyPages(let count):
                 return "This PDF has \(count) pages; a note can hold up to \(PageLayout.maxPages) pages."
+            case .diskFull: return "There isn’t enough free space on this iPad to import this PDF."
+            case .copyFailed(let reason): return "This PDF couldn’t be copied into Ruled: \(reason)"
             }
         }
     }
 
     /// Copies a user-picked PDF into `RuledLibrary/PDFs/` and creates a new note
-    /// backed by its pages (one note page per PDF page).
+    /// backed by its pages (one note page per PDF page). The copy, checks and
+    /// thumbnail run on the work queue, so saves aren't held up behind a big
+    /// PDF; only the listing happens on main. `completion` is called on main.
     func importPDF(from sourceURL: URL, title: String? = nil, in folderID: UUID?,
                    completion: @escaping (Result<NoteMeta, PDFImportError>) -> Void) {
         let folderID = existing(folderID)
@@ -628,49 +639,55 @@ final class LibraryStore: ObservableObject {
         let fallbackTitle = sourceURL.deletingPathExtension().lastPathComponent
         let chosenTitle = cleaned(title ?? fallbackTitle, fallback: "Imported PDF")
 
-        enqueue { [weak self] in
+        beginWork()
+        workQueue.async { [self] in
+            defer { endWork() }
             let scoped = sourceURL.startAccessingSecurityScopedResource()
             defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
+            func fail(_ error: PDFImportError) {
+                DispatchQueue.main.async { completion(.failure(error)) }
+            }
 
-            if PDFBackdrop.isEncrypted(sourceURL) {
-                DispatchQueue.main.async { completion(.failure(.encrypted)) }
-                return
-            }
-            let pages = PDFBackdrop.pageCount(of: sourceURL)
-            guard pages > 0 else {
-                DispatchQueue.main.async { completion(.failure(.unreadable)) }
-                return
-            }
-            guard pages <= PageLayout.maxPages else {
-                DispatchQueue.main.async { completion(.failure(.tooManyPages(pages))) }
-                return
-            }
+            // One open answers everything: readable, locked, page count.
+            guard let document = CGPDFDocument(sourceURL as CFURL) else { return fail(.unreadable) }
+            guard document.isUnlocked else { return fail(.encrypted) }
+            let pages = document.numberOfPages
+            guard pages > 0 else { return fail(.unreadable) }
+            guard pages <= PageLayout.maxPages else { return fail(.tooManyPages(pages)) }
             do {
-                try? FileManager.default.removeItem(at: destURL)
+                // `newID` is fresh, so there is never a file to replace.
                 try FileManager.default.copyItem(at: sourceURL, to: destURL)
             } catch {
-                DispatchQueue.main.async { completion(.failure(.unreadable)) }
-                return
+                try? FileManager.default.removeItem(at: destURL) // no partial copy left behind
+                NSLog("Ruled: couldn't copy an imported PDF (\(error))")
+                return fail(Self.isOutOfSpace(error) ? .diskFull : .copyFailed(error.localizedDescription))
             }
-            let background = CGPDFDocument(destURL as CFURL)?.page(at: 1)
-                .map { Self.renderThumbnailBackground($0, paperColor: .white) }
+            let background = document.page(at: 1).map { Self.renderThumbnailBackground($0, paperColor: .white) }
             if let png = Self.renderThumbnail(for: PKDrawing(), style: .blank, paperColor: .white,
                                               background: background).pngData() {
                 try? png.write(to: thumbURL, options: .atomic)
             }
             let pageMap: [Int?] = (0..<pages).map { Optional($0) }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                let note = NoteMeta(id: newID, title: chosenTitle, folderID: self.existing(folderID),
+            DispatchQueue.main.async { [self] in
+                let note = NoteMeta(id: newID, title: chosenTitle, folderID: existing(folderID),
                                     pageCount: pages, paperStyle: .blank, paperColor: .white,
                                     hasPDF: true, pdfPageMap: pageMap)
-                self.index.notes.append(note)
-                self.touchFolder(note.folderID)
-                self.persist()
-                self.thumbnailVersions[newID, default: 0] += 1
+                index.notes.append(note)
+                touchFolder(note.folderID)
+                persist()
+                thumbnailVersions[newID, default: 0] += 1
                 completion(.success(note))
             }
         }
+    }
+
+    /// True when a write failed for lack of space.
+    private static func isOutOfSpace(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain, ns.code == NSFileWriteOutOfSpaceError { return true }
+        if ns.domain == NSPOSIXErrorDomain, ns.code == Int(ENOSPC) || ns.code == Int(EDQUOT) { return true }
+        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? Error { return isOutOfSpace(underlying) }
+        return false
     }
 
     func loadStickies(for id: UUID) -> [StickyNote] {
