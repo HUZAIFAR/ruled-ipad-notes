@@ -83,6 +83,9 @@ final class PaperBackgroundView: UIView {
         isOpaque = true
         backgroundColor = PaperRenderer.deskColor
         isUserInteractionEnabled = false
+        // Page layers run past the viewport (a zoomed-in page is several
+        // screens tall); without clipping they would cover the toolbar.
+        clipsToBounds = true
         renderQueue.onImageReady = { [weak self] _ in
             guard let self else { return }
             self.planSignature = []
