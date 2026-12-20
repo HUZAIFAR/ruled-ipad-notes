@@ -17,6 +17,7 @@ struct LibraryRootView: View {
     @SceneStorage("library.folderPath") private var storedPath = ""
     @SceneStorage("library.openNote") private var storedNote = ""
     @State private var restored = false
+    @State private var libraryWarningShown = false
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -60,6 +61,24 @@ struct LibraryRootView: View {
         } message: {
             Text(importer.summary.map(Self.importMessage) ?? "")
         }
+        // A library that couldn't be read is never saved over (the store
+        // refuses), so say so, and keep new notes from being made into it.
+        .alert("Your library couldn’t be read", isPresented: Binding(
+            get: { store.libraryLoadFailed && !libraryWarningShown },
+            set: { if !$0 { libraryWarningShown = true } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(Self.libraryWarning(backup: store.libraryBackupName))
+        }
+        // A save that didn't reach disk. Shown here once the editor is closed;
+        // the editor shows its own note's failures while it is open.
+        .alert("Couldn’t save", isPresented: Binding(
+            get: { store.lastSaveError != nil && openNote == nil },
+            set: { if !$0 { store.lastSaveError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(store.lastSaveError?.description ?? "")
+        }
         .alert("Couldn't export", isPresented: Binding(get: { exporter.errorMessage != nil },
                                                       set: { if !$0 { exporter.errorMessage = nil } })) {
             Button("OK", role: .cancel) {}
@@ -80,6 +99,12 @@ struct LibraryRootView: View {
         .onChange(of: openNote) { _, new in
             if restored { storedNote = new?.id.uuidString ?? "" }
         }
+    }
+
+    static func libraryWarning(backup: String?) -> String {
+        let kept = backup.map { "A copy of the file was kept as “\($0)”. " } ?? ""
+        return "Ruled couldn’t read the list of your folders and notes, so it is showing an empty library and won’t save changes to it. "
+            + kept + "Your notes’ own files haven’t been touched. Quit Ruled and open it again; if this keeps happening, don’t create new notes and contact support."
     }
 
     /// Reopens the folder and note from last time, skipping anything deleted since.
@@ -275,8 +300,8 @@ struct FolderView: View {
                     // Stays in merge mode, dimmed, so the notes don't shift
                     // under your finger as the mode starts.
                     NewNoteCard { createNote() }
-                        .disabled(merging)
-                        .opacity(merging ? 0.4 : 1)
+                        .disabled(merging || store.libraryLoadFailed)
+                        .opacity(merging || store.libraryLoadFailed ? 0.4 : 1)
                 }
 
                 ForEach(folders) { folder in
@@ -424,7 +449,8 @@ struct FolderView: View {
                     .accessibilityLabel("New Note")
                 }
                 }
-                .disabled(busy)
+                // Nothing made now would be saved into a library that couldn't be read.
+                .disabled(busy || store.libraryLoadFailed)
             }
         }
         .overlay {
