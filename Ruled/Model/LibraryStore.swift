@@ -553,7 +553,8 @@ final class LibraryStore: ObservableObject {
         case tooManyPages(Int)
         /// Fewer than two of the chosen notes are still in the library.
         case notesMissing
-        /// Part of this note couldn't be read, so the merge would leave it out.
+        /// Part of this note (a layer, or its PDF background) couldn't be
+        /// read, so the merge would leave it out.
         case unreadable(String)
         /// The merged note's files couldn't be written.
         case writeFailed(String)
@@ -744,8 +745,11 @@ final class LibraryStore: ObservableObject {
             // them, so its page map carries over shifted by where they start.
             var base: Int?
             var sourcePageCount = 0
-            if let map = source.pdfMap, map.contains(where: { $0 != nil }),
-               let document = PDFDocument(url: pdfURL(for: id)), !document.isLocked, document.pageCount > 0 {
+            if let map = source.pdfMap, map.contains(where: { $0 != nil }) {
+                // A PDF background that can't be opened would silently become
+                // plain paper in the merge.
+                guard let document = PDFDocument(url: pdfURL(for: id)), !document.isLocked,
+                      document.pageCount > 0 else { throw MergeError.unreadable(source.meta.title) }
                 base = mergedPDF.pageCount
                 sourcePageCount = document.pageCount
                 for i in 0..<document.pageCount {
