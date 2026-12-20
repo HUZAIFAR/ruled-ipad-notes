@@ -11,6 +11,23 @@ struct NoteEditorView: View {
     @State private var showAudio = false
     @State private var showPageBadge = false
     @State private var hideBadgeWork: DispatchWorkItem?
+    @State private var unreadableAnswered = false
+
+    private var unreadableTitle: String {
+        model.unreadableLayers.contains(.drawing) ? "This note’s handwriting couldn’t be read"
+                                                  : "Part of this note couldn’t be read"
+    }
+
+    private var unreadableMessage: String {
+        let parts = NoteLayer.allCases.filter(model.unreadableLayers.contains).map(\.label)
+        let list = ListFormatter.localizedString(byJoining: parts)
+        if model.unreadableLayers.contains(.drawing) {
+            return "Ruled couldn’t read this note’s \(list), so it isn’t shown, and a copy of the file was kept. "
+                + "Start Fresh lets you write in this note again (the copy stays beside it); anything written before is not shown."
+        }
+        return "Ruled couldn’t read this note’s \(list), so they aren’t shown, and a copy was kept. "
+            + "Leave As Is keeps the file untouched (new ones you add won’t be saved). Start Fresh lets you add and save new ones."
+    }
 
     init(note: NoteMeta, store: LibraryStore) {
         _model = StateObject(wrappedValue: NoteEditorModel(note: note, store: store))
@@ -134,6 +151,31 @@ struct NoteEditorView: View {
         .onDisappear {
             audio.stopRecording()
             audio.stopPlayback()
+        }
+        // A part of the note that couldn't be read is shown empty and never
+        // saved over. Say so; for handwriting, writing would otherwise be
+        // silently lost, so the only choices are to leave or start fresh.
+        .alert(unreadableTitle, isPresented: Binding(
+            get: { !model.unreadableLayers.isEmpty && !unreadableAnswered },
+            set: { if !$0 { unreadableAnswered = true } })) {
+            if model.unreadableLayers.contains(.drawing) {
+                Button("Close Note", role: .cancel) { close() }
+            } else {
+                Button("Leave As Is", role: .cancel) {}
+            }
+            Button("Start Fresh") {
+                let kept = model.startFresh(model.unreadableLayers)
+                if kept.contains(.drawing) { close() }
+            }
+        } message: {
+            Text(unreadableMessage)
+        }
+        .alert("Couldn’t save", isPresented: Binding(
+            get: { model.saveFailure != nil },
+            set: { if !$0 { model.saveFailure = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text((model.saveFailure?.description ?? "") + " Ruled will keep trying; your changes are still here.")
         }
         .alert("Rename Note", isPresented: $renaming) {
             TextField("Title", text: $renameText)

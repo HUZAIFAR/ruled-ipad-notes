@@ -1,3 +1,4 @@
+import Combine
 import PencilKit
 import SwiftUI
 import UIKit
@@ -184,6 +185,26 @@ final class NoteEditorModel: ObservableObject {
     private var lastInkTool = EditorTool.pen
 
     private let defaults = UserDefaults.standard
+    private var storeWatch: AnyCancellable?
+
+    /// Parts of this note whose files couldn't be read when it opened. They
+    /// show empty, and the store keeps their files (plus a backup copy) from
+    /// being saved over until the user chooses to start them fresh.
+    @Published var unreadableLayers: Set<NoteLayer> = []
+    /// A save of this note that didn't reach disk, for the editor to show.
+    @Published var saveFailure: LibraryStore.SaveFailure?
+
+    /// Lets the given unreadable parts be written again. Returns the parts
+    /// that stay protected because no backup copy of them could be kept.
+    @discardableResult
+    func startFresh(_ layers: Set<NoteLayer>) -> Set<NoteLayer> {
+        var kept: Set<NoteLayer> = []
+        for layer in layers where !store.allowSavingOverUnreadableLayer(layer, for: noteID) {
+            kept.insert(layer)
+        }
+        unreadableLayers = kept
+        return kept
+    }
     private enum Keys {
         static let color = "pen.color"
         static let width = "pen.width"
@@ -221,6 +242,7 @@ final class NoteEditorModel: ObservableObject {
         initialTapes = tapes
         tapeCount = tapes.count
         stickyCount = stickies.count
+        unreadableLayers = store.unreadableLayers(for: note.id)
         let minPages = max(note.pageCount, note.pdfPageMap?.count ?? 1)
         pageCount = max(minPages, PageLayout.pagesNeeded(for: drawing.bounds))
 
@@ -242,6 +264,16 @@ final class NoteEditorModel: ObservableObject {
         let fingerDefault = false
         #endif
         fingerDrawing = defaults.object(forKey: Keys.finger) as? Bool ?? fingerDefault
+
+        // Failed saves of this note are shown in the editor; others wait for
+        // the library.
+        storeWatch = store.$lastSaveError
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] failure in
+                guard let self, let failure, failure.noteID == self.noteID else { return }
+                self.saveFailure = failure
+                self.store.lastSaveError = nil
+            }
     }
 
     var penColor: PenColor { PenColor.palette[colorIndex] }
