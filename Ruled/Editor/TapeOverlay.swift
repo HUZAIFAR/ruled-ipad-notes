@@ -21,10 +21,18 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
     /// LaserPointer turned off for their own gestures.
     private var didDisableCanvasPan = false
 
+    private var stripLayers: [UUID: TapeStripLayer] = [:]
+    private var reusableStripLayers: [TapeStripLayer] = []
+    private var previewLayer: TapeStripLayer?
+    private var lastLayoutZoom: CGFloat = 1
+    private var rasterZoom: CGFloat = 1
+    private var rasterWork: DispatchWorkItem?
+
     var areHidden = false {
         didSet {
             isHidden = areHidden
             if areHidden { cancelDrawing() }
+            layoutStrips()
         }
     }
 
@@ -34,7 +42,7 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
         self.host = host
         super.init(frame: .zero)
         backgroundColor = .clear
-        contentMode = .redraw
+        isOpaque = false
         autoresizingMask = [.flexibleWidth, .flexibleHeight]
     }
 
@@ -230,64 +238,235 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    override func draw(_ rect: CGRect) {
-        guard !isHidden, let ctx = UIGraphicsGetCurrentContext() else { return }
+    // MARK: Rendering (one layer per on-screen strip)
+
+    /// The canvas calls this on every scroll/zoom frame (via `refreshPaper()`).
+    /// Nothing is drawn: on-screen strips are layers that are only moved, and it
+    /// returns immediately when the note has no tape.
+    override func setNeedsDisplay() {
+        layoutStrips()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        layoutStrips()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        layoutStrips()
+    }
+
+    /// False when there's no tape (or it's hidden): the per-frame scroll/zoom
+    /// refresh can skip this view entirely.
+    var needsRedrawOnScroll: Bool { (!strips.isEmpty || previewStrip != nil) && !isHidden }
+
+    func layoutStrips() {
+        guard needsRedrawOnScroll, window != nil else {
+            if !stripLayers.isEmpty || previewLayer != nil { removeAllStripLayers() }
+            return
+        }
         let z = max(host.zoomScale, 0.01)
+        noteZoom(z)
         let origin = canvasView.bounds.origin
+        let visible = bounds.insetBy(dx: -40, dy: -40)
+        let screenScale = max(1, window?.screen.scale ?? traitCollection.displayScale)
+        var onScreen = Set<UUID>()
 
-        let all = previewStrip.map { strips + [$0] } ?? strips
-        for strip in all {
-            let page = PageLayout.pageRect(strip.pageIndex)
-            let centerScreen = CGPoint(x: (page.minX + strip.center.x) * z - origin.x,
-                                       y: (page.minY + strip.center.y) * z - origin.y)
-            let len = strip.length * z
-            let thick = strip.thickness * z
-            let roughBox = CGRect(x: centerScreen.x - len / 2 - thick,
-                                  y: centerScreen.y - len / 2 - thick,
-                                  width: len + thick * 2,
-                                  height: len + thick * 2)
-            guard roughBox.intersects(rect) else { continue }
+        for (index, strip) in strips.enumerated() {
+            guard let frame = screenPlacement(of: strip, zoom: z, origin: origin),
+                  frame.box.intersects(visible) else { continue }
+            onScreen.insert(strip.id)
+            let layer = stripLayers[strip.id] ?? makeStripLayer(for: strip.id)
+            layer.zPosition = CGFloat(index)
+            layer.configure(with: strip, rasterZoom: rasterZoom, screenScale: screenScale)
+            layer.place(center: frame.center, angle: strip.angle, zoom: z)
+        }
+        for (id, layer) in stripLayers where !onScreen.contains(id) {
+            stripLayers[id] = nil
+            layer.removeFromSuperlayer()
+            if reusableStripLayers.count < 12 { reusableStripLayers.append(layer) }
+        }
 
-            ctx.saveGState()
-            ctx.translateBy(x: centerScreen.x, y: centerScreen.y)
-            ctx.rotate(by: strip.angle)
-            let stripRect = CGRect(x: -len / 2, y: -thick / 2, width: len, height: thick)
-            let path = UIBezierPath(roundedRect: stripRect, cornerRadius: max(3, 5 * z))
-
-            if strip.isRevealed {
-                // Translucent peeled state: dashed outline so you know tape lives here.
-                ctx.setFillColor(strip.color.uiColor.withAlphaComponent(0.10).cgColor)
-                ctx.addPath(path.cgPath)
-                ctx.fillPath()
-                ctx.setStrokeColor(strip.color.uiColor.withAlphaComponent(0.65).cgColor)
-                ctx.setLineWidth(1.5)
-                ctx.setLineDash(phase: 0, lengths: [6, 4])
-                ctx.addPath(path.cgPath)
-                ctx.strokePath()
-            } else {
-                // Opaque tape with subtle diagonal masking-tape sheen.
-                ctx.setShadow(offset: CGSize(width: 0, height: 1.5), blur: 3, color: UIColor(white: 0, alpha: 0.16).cgColor)
-                ctx.setFillColor(strip.color.uiColor.cgColor)
-                ctx.addPath(path.cgPath)
-                ctx.fillPath()
-                ctx.setShadow(offset: .zero, blur: 0, color: nil)
-
-                ctx.saveGState()
-                ctx.addPath(path.cgPath)
-                ctx.clip()
-                ctx.setStrokeColor(strip.color.stripeUI.cgColor)
-                ctx.setLineWidth(max(2, 4 * z))
-                var sx = stripRect.minX - thick
-                let step = max(10, 14 * z)
-                while sx < stripRect.maxX + thick {
-                    ctx.move(to: CGPoint(x: sx, y: stripRect.maxY))
-                    ctx.addLine(to: CGPoint(x: sx + thick * 0.7, y: stripRect.minY))
-                    sx += step
-                }
-                ctx.strokePath()
-                ctx.restoreGState()
-            }
-            ctx.restoreGState()
+        if let preview = previewStrip, let frame = screenPlacement(of: preview, zoom: z, origin: origin) {
+            let layer = previewLayer ?? {
+                let l = TapeStripLayer()
+                self.layer.addSublayer(l)
+                previewLayer = l
+                return l
+            }()
+            layer.zPosition = CGFloat(strips.count + 1)
+            layer.configure(with: preview, rasterZoom: rasterZoom, screenScale: screenScale)
+            layer.place(center: frame.center, angle: preview.angle, zoom: z)
+        } else if let layer = previewLayer {
+            layer.removeFromSuperlayer()
+            previewLayer = nil
         }
     }
+
+    private func screenPlacement(of strip: TapeStrip, zoom z: CGFloat,
+                                 origin: CGPoint) -> (center: CGPoint, box: CGRect)? {
+        guard strip.length.isFinite, strip.thickness.isFinite else { return nil }
+        let page = PageLayout.pageRect(strip.pageIndex)
+        let center = CGPoint(x: (page.minX + strip.center.x) * z - origin.x,
+                             y: (page.minY + strip.center.y) * z - origin.y)
+        let reach = (strip.length / 2 + strip.thickness) * z
+        return (center, CGRect(x: center.x - reach, y: center.y - reach, width: reach * 2, height: reach * 2))
+    }
+
+    private func makeStripLayer(for id: UUID) -> TapeStripLayer {
+        let layer = reusableStripLayers.popLast() ?? TapeStripLayer()
+        self.layer.addSublayer(layer)
+        stripLayers[id] = layer
+        return layer
+    }
+
+    private func removeAllStripLayers() {
+        for layer in stripLayers.values { layer.removeFromSuperlayer() }
+        stripLayers.removeAll()
+        reusableStripLayers.removeAll()
+        previewLayer?.removeFromSuperlayer()
+        previewLayer = nil
+    }
+
+    /// While pinching, strips are scaled by their transform; once the zoom has
+    /// settled they are re-rasterized at the new scale so edges stay crisp.
+    private func noteZoom(_ z: CGFloat) {
+        guard abs(z - lastLayoutZoom) > 0.0001 else { return }
+        lastLayoutZoom = z
+        rasterWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.rasterWork = nil
+            self.rasterZoom = self.lastLayoutZoom
+            self.layoutStrips()
+        }
+        rasterWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+}
+
+/// One tape strip, built in page points and placed with a rotate+scale
+/// transform. Paths are rebuilt only when the strip's look changes; the shadow
+/// uses an explicit shadowPath so it costs no offscreen pass.
+private final class TapeStripLayer: CALayer {
+    private struct Look: Equatable {
+        var length: CGFloat
+        var thickness: CGFloat
+        var color: TapeColor
+        var isRevealed: Bool
+    }
+
+    private static let cornerRadius: CGFloat = 5
+    private static let stripeWidth: CGFloat = 4
+    private static let stripeStep: CGFloat = 14
+
+    private let fill = TapeShapeLayer()
+    private let stripes = TapeShapeLayer()
+    private var look: Look?
+    private var appliedRaster: (zoom: CGFloat, scale: CGFloat)?
+
+    override init() {
+        super.init()
+        shadowColor = UIColor.black.cgColor
+        shadowOffset = CGSize(width: 0, height: 1.5)
+        addSublayer(fill)
+        addSublayer(stripes)
+    }
+
+    override init(layer: Any) {
+        super.init(layer: layer)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func action(forKey event: String) -> CAAction? { nil }
+
+    func configure(with strip: TapeStrip, rasterZoom: CGFloat, screenScale: CGFloat) {
+        let newLook = Look(length: max(strip.length, 0.5), thickness: max(strip.thickness, 0.5),
+                           color: strip.color, isRevealed: strip.isRevealed)
+        if newLook != look {
+            look = newLook
+            rebuild(newLook)
+            appliedRaster = nil
+        }
+        if appliedRaster?.zoom != rasterZoom || appliedRaster?.scale != screenScale {
+            appliedRaster = (rasterZoom, screenScale)
+            applyRaster(zoom: rasterZoom, screenScale: screenScale)
+        }
+    }
+
+    func place(center: CGPoint, angle: CGFloat, zoom: CGFloat) {
+        position = center
+        transform = CATransform3DMakeAffineTransform(
+            CGAffineTransform(rotationAngle: angle).scaledBy(x: zoom, y: zoom))
+    }
+
+    private func rebuild(_ look: Look) {
+        let rect = CGRect(x: 0, y: 0, width: look.length, height: look.thickness)
+        bounds = rect
+        fill.frame = rect
+        stripes.frame = rect
+        let radius = min(Self.cornerRadius, look.thickness / 2, look.length / 2)
+        let outline = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        fill.path = outline
+        let color = look.color.uiColor
+
+        if look.isRevealed {
+            // Translucent peeled state: dashed outline so you know tape lives here.
+            fill.fillColor = color.withAlphaComponent(0.10).cgColor
+            fill.strokeColor = color.withAlphaComponent(0.65).cgColor
+            stripes.isHidden = true
+            stripes.path = nil
+            shadowOpacity = 0
+            shadowPath = nil
+        } else {
+            // Opaque tape with a subtle diagonal masking-tape sheen.
+            fill.fillColor = color.cgColor
+            fill.strokeColor = nil
+            fill.lineDashPattern = nil
+            stripes.isHidden = false
+            stripes.fillColor = look.color.stripeUI.cgColor
+            stripes.path = Self.stripePath(in: rect, clippedTo: outline)
+            shadowOpacity = 0.16
+            shadowPath = outline
+        }
+    }
+
+    /// Diagonal sheen lines as filled shapes already clipped to the rounded
+    /// strip, so no mask layer (and no offscreen render) is needed.
+    private static func stripePath(in rect: CGRect, clippedTo outline: CGPath) -> CGPath {
+        let lines = CGMutablePath()
+        let thick = rect.height
+        var x = rect.minX - thick
+        while x < rect.maxX + thick {
+            lines.move(to: CGPoint(x: x, y: rect.maxY))
+            lines.addLine(to: CGPoint(x: x + thick * 0.7, y: rect.minY))
+            x += stripeStep
+        }
+        let bands = lines.copy(strokingWithWidth: stripeWidth, lineCap: .butt, lineJoin: .miter, miterLimit: 10)
+        return bands.intersection(outline)
+    }
+
+    /// Keeps the outline, dash and shadow a constant on-screen size and
+    /// re-rasterizes the shapes for the current zoom (capped to bound memory).
+    private func applyRaster(zoom: CGFloat, screenScale: CGFloat) {
+        let z = max(zoom, 0.01)
+        let scale = min(screenScale * max(z, 1), screenScale * 3)
+        contentsScale = scale
+        fill.contentsScale = scale
+        stripes.contentsScale = scale
+        shadowRadius = 1.5 / z
+        shadowOffset = CGSize(width: 0, height: 1.5 / z)
+        if look?.isRevealed == true {
+            fill.lineWidth = 1.5 / z
+            fill.lineDashPattern = [NSNumber(value: Double(6 / z)), NSNumber(value: Double(4 / z))]
+        } else {
+            fill.lineWidth = 0
+        }
+    }
+}
+
+private final class TapeShapeLayer: CAShapeLayer {
+    override func action(forKey event: String) -> CAAction? { nil }
 }
