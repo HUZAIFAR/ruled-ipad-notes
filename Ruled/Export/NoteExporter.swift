@@ -8,6 +8,9 @@ enum NoteExporter {
     static let pdfPageWidth: CGFloat = 595.28
     static let inkScale: CGFloat = 3 // ~270 dpi ink in the PDF
     static let pngScale: CGFloat = 2 // 1488 × 2104 px per page
+    /// PNG export draws the background into bitmaps, which makes the PDF
+    /// document decode and keep every image (~3.4 MB per scanned page).
+    static let pngPagesPerOpen = 8
 
     struct ExportError: LocalizedError {
         let message: String
@@ -72,7 +75,10 @@ enum NoteExporter {
         return url
     }
 
-    /// Writes one PNG per page into a fresh export folder.
+    /// Writes one PNG per page into a fresh export folder, one page at a
+    /// time: each page is written to disk as soon as it's drawn, and the PDF
+    /// background is reopened every `pngPagesPerOpen` pages so the images it
+    /// decodes don't pile up.
     static func makePNGs(drawing: PKDrawing, title: String, style: PaperStyle,
                          paperColor: PaperColor = .white,
                          pdfURL: URL? = nil, pdfPageMap: [Int?]? = nil,
@@ -90,7 +96,7 @@ enum NoteExporter {
         let folder = try freshExportFolder()
         let reader: PDFBackdrop.PageReader?
         if let pdfURL {
-            guard let opened = PDFBackdrop.PageReader(url: pdfURL, reopenEvery: .max) else {
+            guard let opened = PDFBackdrop.PageReader(url: pdfURL, reopenEvery: pngPagesPerOpen) else {
                 try? FileManager.default.removeItem(at: folder)
                 throw BackgroundUnavailable()
             }
