@@ -1,6 +1,16 @@
 import CoreGraphics
 import Foundation
+import PDFKit
 import UIKit
+
+/// One entry from an imported PDF's built-in table of contents (outline).
+struct PDFOutlineEntry: Identifiable, Hashable {
+    let id = UUID()
+    let title: String
+    /// 0-based index inside the original PDF file.
+    let pdfPageIndex: Int
+    let depth: Int
+}
 
 /// Loads and renders pages of a note's imported PDF background.
 ///
@@ -102,6 +112,28 @@ final class PDFBackdrop {
     }
 
     // MARK: Static helpers (thumbnails, export, Live)
+
+    /// Extracts the PDF's built-in Table of Contents / outline entries (if any).
+    static func outlineEntries(of url: URL) -> [PDFOutlineEntry] {
+        guard let doc = PDFDocument(url: url), let root = doc.outlineRoot else { return [] }
+        var result: [PDFOutlineEntry] = []
+        func walk(_ node: PDFOutline, depth: Int) {
+            if depth > 0, let label = node.label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty,
+               let page = node.destination?.page {
+                let idx = doc.index(for: page)
+                if idx != NSNotFound && idx >= 0 {
+                    result.append(PDFOutlineEntry(title: label, pdfPageIndex: idx, depth: min(depth - 1, 5)))
+                }
+            }
+            for i in 0..<node.numberOfChildren {
+                if let child = node.child(at: i) {
+                    walk(child, depth: depth + 1)
+                }
+            }
+        }
+        walk(root, depth: 0)
+        return result
+    }
 
     /// Returns the number of pages in the PDF at `url`, or 0 if unreadable/encrypted.
     static func pageCount(of url: URL) -> Int {

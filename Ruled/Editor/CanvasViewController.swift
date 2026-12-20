@@ -765,6 +765,108 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         scrollToPage(index + 1, animated: true)
     }
 
+    func duplicatePage(_ index: Int) {
+        guard model.pageCount < PageLayout.maxPages, index >= 0, index < model.pageCount else { return }
+        let old = activeDrawing
+        let shift = CGAffineTransform(translationX: 0, y: PageLayout.pageStride)
+        var result: [PKStroke] = []
+        for stroke in old.strokes {
+            let p = PageLayout.pageIndex(atY: stroke.renderBounds.midY)
+            if p <= index {
+                result.append(stroke)
+                if p == index {
+                    var copy = stroke
+                    copy.transform = copy.transform.concatenating(shift)
+                    result.append(copy)
+                }
+            } else {
+                var shifted = stroke
+                shifted.transform = shifted.transform.concatenating(shift)
+                result.append(shifted)
+            }
+        }
+
+        var newMap = model.pdfPageMap
+        if var map = newMap {
+            while map.count < model.pageCount { map.append(nil) }
+            let duplicatedPDFPage = map[index]
+            map.insert(duplicatedPDFPage, at: min(index + 1, map.count))
+            newMap = map
+        }
+
+        let oldStickies = stickyOverlay.notes
+        var newStickies: [StickyNote] = []
+        for note in oldStickies {
+            if note.pageIndex < index {
+                newStickies.append(note)
+            } else if note.pageIndex == index {
+                newStickies.append(note)
+                var dup = note
+                dup.id = UUID()
+                dup.pageIndex = index + 1
+                newStickies.append(dup)
+            } else {
+                var shifted = note
+                shifted.pageIndex += 1
+                newStickies.append(shifted)
+            }
+        }
+
+        var newBoxes: [PageTextBox] = []
+        for box in textOverlay.boxes {
+            if box.pageIndex <= index {
+                newBoxes.append(box)
+                if box.pageIndex == index {
+                    var dup = box
+                    dup.id = UUID()
+                    dup.pageIndex = index + 1
+                    newBoxes.append(dup)
+                }
+            } else {
+                var shifted = box
+                shifted.pageIndex += 1
+                newBoxes.append(shifted)
+            }
+        }
+        textOverlay.setBoxes(newBoxes)
+        model.store.saveTextBoxes(newBoxes, for: model.noteID)
+
+        var newTapes: [TapeStrip] = []
+        for tape in tapeOverlay.strips {
+            if tape.pageIndex <= index {
+                newTapes.append(tape)
+                if tape.pageIndex == index {
+                    var dup = tape
+                    dup.id = UUID()
+                    dup.pageIndex = index + 1
+                    newTapes.append(dup)
+                }
+            } else {
+                var shifted = tape
+                shifted.pageIndex += 1
+                newTapes.append(shifted)
+            }
+        }
+        tapeOverlay.setStrips(newTapes)
+        model.tapeCount = newTapes.count
+        model.store.saveTapes(newTapes, for: model.noteID)
+
+        let shiftedBookmarks = Set(model.bookmarkedPages.map { $0 > index ? $0 + 1 : $0 })
+        model.bookmarkedPages = shiftedBookmarks
+        model.store.setBookmarkedPages(shiftedBookmarks, for: model.noteID)
+
+        selection.clear()
+        commit(PKDrawing(strokes: result),
+               previous: old,
+               pageCount: model.pageCount + 1,
+               pdfPageMap: newMap,
+               previousPDFPageMap: model.pdfPageMap,
+               stickies: newStickies,
+               previousStickies: oldStickies,
+               actionName: "Duplicate Page")
+        scrollToPage(index + 1, animated: true)
+    }
+
     func deleteCurrentPage() {
         deletePage(model.currentPage - 1)
     }

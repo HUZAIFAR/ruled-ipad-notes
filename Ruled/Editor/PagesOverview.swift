@@ -9,7 +9,12 @@ struct PagesOverview: View {
     @Environment(\.dismiss) private var dismiss
     @State private var confirmDelete = false
     @State private var pageToDelete = 0
-    @State private var filterBookmarksOnly = false
+    @State private var tab: OverviewTab = .all
+    private let outline: [PDFOutlineEntry]
+
+    private enum OverviewTab: Hashable {
+        case all, bookmarked, outline
+    }
 
     private let columns = [GridItem(.adaptive(minimum: 140, maximum: 180), spacing: 18)]
 
@@ -17,6 +22,7 @@ struct PagesOverview: View {
         self.model = model
         let drawing = model.canvas?.activeDrawing ?? PKDrawing()
         let stickies = model.canvas?.currentStickies ?? []
+        self.outline = model.pdfURL.map { PDFBackdrop.outlineEntries(of: $0) } ?? []
         _thumbnails = StateObject(wrappedValue: PageThumbnails(drawing: drawing,
                                                                style: model.paperStyle,
                                                                paperColor: model.paperColor,
@@ -26,14 +32,19 @@ struct PagesOverview: View {
     }
 
     var body: some View {
-        let indices = (0..<model.pageCount).filter { !filterBookmarksOnly || model.bookmarkedPages.contains($0) }
+        let indices = (0..<model.pageCount).filter { tab != .bookmarked || model.bookmarkedPages.contains($0) }
 
         NavigationStack {
             VStack(spacing: 0) {
-                if !model.bookmarkedPages.isEmpty {
-                    Picker("Filter", selection: $filterBookmarksOnly) {
-                        Text("All Pages (\(model.pageCount))").tag(false)
-                        Text("Bookmarked (\(model.bookmarkedPages.count))").tag(true)
+                if !model.bookmarkedPages.isEmpty || !outline.isEmpty {
+                    Picker("View", selection: $tab) {
+                        Text("All (\(model.pageCount))").tag(OverviewTab.all)
+                        if !model.bookmarkedPages.isEmpty {
+                            Text("Bookmarked (\(model.bookmarkedPages.count))").tag(OverviewTab.bookmarked)
+                        }
+                        if !outline.isEmpty {
+                            Text("Outline").tag(OverviewTab.outline)
+                        }
                     }
                     .pickerStyle(.segmented)
                     .padding(.horizontal, 20)
@@ -41,23 +52,46 @@ struct PagesOverview: View {
                     .background(Color(uiColor: PaperRenderer.deskColor))
                 }
 
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        if indices.isEmpty {
-                            Text("No bookmarked pages yet.")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                                .padding(.top, 48)
-                        } else {
-                            LazyVGrid(columns: columns, spacing: 18) {
-                                ForEach(indices, id: \.self) { index in
-                                    cell(index)
-                                }
+                if tab == .outline {
+                    List(outline) { entry in
+                        Button {
+                            let targetPage = model.pdfPageMap?.firstIndex(where: { $0 == entry.pdfPageIndex }) ?? entry.pdfPageIndex
+                            open(min(max(0, targetPage), model.pageCount - 1))
+                        } label: {
+                            HStack {
+                                Text(entry.title)
+                                    .font(entry.depth == 0 ? .subheadline.weight(.semibold) : .subheadline)
+                                    .padding(.leading, CGFloat(entry.depth) * 16)
+                                    .lineLimit(2)
+                                Spacer()
+                                let displayPage = (model.pdfPageMap?.firstIndex(where: { $0 == entry.pdfPageIndex }) ?? entry.pdfPageIndex) + 1
+                                Text("\(displayPage)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
                             }
-                            .padding(20)
                         }
+                        .foregroundStyle(.primary)
                     }
-                    .onAppear { proxy.scrollTo(model.currentPage - 1, anchor: .center) }
+                    .listStyle(.plain)
+                } else {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            if indices.isEmpty {
+                                Text("No bookmarked pages yet.")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.top, 48)
+                            } else {
+                                LazyVGrid(columns: columns, spacing: 18) {
+                                    ForEach(indices, id: \.self) { index in
+                                        cell(index)
+                                    }
+                                }
+                                .padding(20)
+                            }
+                        }
+                        .onAppear { proxy.scrollTo(model.currentPage - 1, anchor: .center) }
+                    }
                 }
             }
             .background(Color(uiColor: PaperRenderer.deskColor))
@@ -90,6 +124,10 @@ struct PagesOverview: View {
                 Label(bookmarked ? "Remove Bookmark" : "Bookmark Page",
                       systemImage: bookmarked ? "bookmark.slash" : "bookmark")
             }
+            Button { duplicate(index) } label: {
+                Label("Duplicate Page", systemImage: "plus.square.on.square")
+            }
+            .disabled(model.pageCount >= PageLayout.maxPages)
             Button { insert(after: index) } label: {
                 Label("Insert Page After", systemImage: "plus.rectangle.on.rectangle")
             }
@@ -117,6 +155,12 @@ struct PagesOverview: View {
             model.bookmarkedPages.insert(index)
         }
         model.store.setBookmarkedPages(model.bookmarkedPages, for: model.noteID)
+    }
+
+    private func duplicate(_ index: Int) {
+        guard let canvas = model.canvas else { return }
+        canvas.duplicatePage(index)
+        thumbnails.update(canvas.activeDrawing, pdfPageMap: model.pdfPageMap, stickies: canvas.currentStickies, from: index + 1)
     }
 
     private func insert(after index: Int) {

@@ -492,6 +492,10 @@ struct EditorToolbar: View {
 
                 Divider()
                 Button { onRename() } label: { Label("Rename", systemImage: "pencil") }
+                Button { model.canvas?.duplicatePage(model.currentPage - 1) } label: {
+                    Label("Duplicate Page \(model.currentPage)", systemImage: "plus.square.on.square")
+                }
+                .disabled(model.pageCount >= PageLayout.maxPages)
                 Button { model.canvas?.insertPage(after: model.currentPage - 1) } label: {
                     Label("Insert Page After Page \(model.currentPage)", systemImage: "plus.rectangle.on.rectangle")
                 }
