@@ -1,6 +1,32 @@
 import PencilKit
 import UIKit
 
+/// Lets the UI stop an export that is under way: give the same token to the
+/// exporter and to a Cancel button. The exporter checks it between pages,
+/// chunks and notes, removes what it has written and throws
+/// `CancellationError`.
+final class ExportCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    /// Throws `CancellationError` once `cancel()` has been called.
+    func check() throws {
+        if isCancelled { throw CancellationError() }
+    }
+}
+
 /// Turns notes into PDFs or PNGs, and whole folders into a folder of PDFs (or a ZIP).
 /// Pages are rendered one at a time so even a 500-page note stays light on memory.
 enum NoteExporter {
@@ -65,13 +91,21 @@ enum NoteExporter {
                         imagesFolder: URL? = nil,
                         tapes: [TapeStrip] = [],
                         pageCount: Int? = nil,
+                        cancellation: ExportCancellation? = nil,
                         progress: (Double) -> Void) throws -> URL {
-        let url = try freshExportFolder().appendingPathComponent(fileName(title) + ".pdf")
-        try writePDF(drawing: drawing, title: title, style: style,
-                     paperColor: paperColor, pdfURL: pdfURL, pdfPageMap: pdfPageMap,
-                     stickies: stickies, textBoxes: textBoxes,
-                     pageImages: pageImages, imagesFolder: imagesFolder,
-                     tapes: tapes, pageCount: pageCount, to: url, progress: progress)
+        let folder = try freshExportFolder()
+        let url = folder.appendingPathComponent(fileName(title) + ".pdf")
+        do {
+            try writePDF(drawing: drawing, title: title, style: style,
+                         paperColor: paperColor, pdfURL: pdfURL, pdfPageMap: pdfPageMap,
+                         stickies: stickies, textBoxes: textBoxes,
+                         pageImages: pageImages, imagesFolder: imagesFolder,
+                         tapes: tapes, pageCount: pageCount, to: url,
+                         cancellation: cancellation, progress: progress)
+        } catch {
+            try? FileManager.default.removeItem(at: folder)
+            throw error
+        }
         return url
     }
 
@@ -88,6 +122,7 @@ enum NoteExporter {
                          imagesFolder: URL? = nil,
                          tapes: [TapeStrip] = [],
                          pageCount: Int? = nil,
+                         cancellation: ExportCancellation? = nil,
                          progress: (Double) -> Void) throws -> [URL] {
         let layerCount = exportPageCount(for: drawing, stickies: stickies, textBoxes: textBoxes,
                                          pageImages: pageImages, tapes: tapes)
@@ -110,27 +145,33 @@ enum NoteExporter {
         let renderer = UIGraphicsImageRenderer(size: PageLayout.pageSize, format: format)
         let base = fileName(title)
         var urls: [URL] = []
-        for index in 0..<count {
-            try autoreleasepool {
-                let pdfPageIndex = (reader != nil && pdfPageMap != nil && index < pdfPageMap!.count) ? pdfPageMap![index] : nil
-                let pageStickies = stickies.filter { $0.pageIndex == index }
-                let pageTexts = textBoxes.filter { $0.pageIndex == index }
-                let imgs = pageImages.filter { $0.pageIndex == index }
-                let pageTapes = tapes.filter { $0.pageIndex == index }
-                let data = renderer.pngData { ctx in
-                    drawPage(index, of: drawing, style: style, paperColor: paperColor,
-                             pdfReader: reader, pdfPageIndex: pdfPageIndex,
-                             stickies: pageStickies, textBoxes: pageTexts,
-                             pageImages: imgs, imagesFolder: imagesFolder,
-                             tapes: pageTapes,
-                             inked: inked, in: ctx.cgContext, inkScale: pngScale)
+        do {
+            for index in 0..<count {
+                try cancellation?.check()
+                try autoreleasepool {
+                    let pdfPageIndex = (reader != nil && pdfPageMap != nil && index < pdfPageMap!.count) ? pdfPageMap![index] : nil
+                    let pageStickies = stickies.filter { $0.pageIndex == index }
+                    let pageTexts = textBoxes.filter { $0.pageIndex == index }
+                    let imgs = pageImages.filter { $0.pageIndex == index }
+                    let pageTapes = tapes.filter { $0.pageIndex == index }
+                    let data = renderer.pngData { ctx in
+                        drawPage(index, of: drawing, style: style, paperColor: paperColor,
+                                 pdfReader: reader, pdfPageIndex: pdfPageIndex,
+                                 stickies: pageStickies, textBoxes: pageTexts,
+                                 pageImages: imgs, imagesFolder: imagesFolder,
+                                 tapes: pageTapes,
+                                 inked: inked, in: ctx.cgContext, inkScale: pngScale)
+                    }
+                    let name = count == 1 ? base : "\(base) - Page \(index + 1)"
+                    let url = folder.appendingPathComponent(name + ".png")
+                    try data.write(to: url, options: .atomic)
+                    urls.append(url)
                 }
-                let name = count == 1 ? base : "\(base) - Page \(index + 1)"
-                let url = folder.appendingPathComponent(name + ".png")
-                try data.write(to: url, options: .atomic)
-                urls.append(url)
+                progress(Double(index + 1) / Double(count))
             }
-            progress(Double(index + 1) / Double(count))
+        } catch {
+            try? FileManager.default.removeItem(at: folder) // no half an export (or one cancelled)
+            throw error
         }
         return urls
     }
@@ -154,7 +195,8 @@ enum NoteExporter {
                          imagesFolder: URL? = nil,
                          tapes: [TapeStrip] = [],
                          pageCount: Int? = nil,
-                         to url: URL, progress: (Double) -> Void = { _ in }) throws {
+                         to url: URL, cancellation: ExportCancellation? = nil,
+                         progress: (Double) -> Void = { _ in }) throws {
         let layerCount = exportPageCount(for: drawing, stickies: stickies, textBoxes: textBoxes,
                                          pageImages: pageImages, tapes: tapes)
         let count = min(PageLayout.maxPages, max(layerCount, pageCount ?? 1))
@@ -191,7 +233,7 @@ enum NoteExporter {
         }
 
         guard count > chunk else {
-            try writePages(0..<count, title: title, to: url, draw: draw) { index in
+            try writePages(0..<count, title: title, to: url, cancellation: cancellation, draw: draw) { index in
                 progress(Double(index + 1) / Double(count))
             }
             return
@@ -204,14 +246,16 @@ enum NoteExporter {
         var partURLs: [URL] = []
         for start in stride(from: 0, to: count, by: chunk) {
             let partURL = parts.appendingPathComponent("part-\(partURLs.count).pdf")
-            try writePages(start..<min(count, start + chunk), title: title, to: partURL, draw: draw) { index in
+            try writePages(start..<min(count, start + chunk), title: title, to: partURL,
+                           cancellation: cancellation, draw: draw) { index in
                 progress(pagesShare * Double(index + 1) / Double(count))
             }
             closeBackground() // the images it decoded go with this chunk's context
             partURLs.append(partURL)
         }
         do {
-            try PDFChunkMerger.merge(partURLs, into: url, expectedPageCount: count, progress: { fraction in
+            try PDFChunkMerger.merge(partURLs, into: url, expectedPageCount: count,
+                                     checkCancelled: { try cancellation?.check() }, progress: { fraction in
                 progress(pagesShare + (1 - pagesShare) * fraction)
             })
         } catch let error as PDFChunkMerger.Unsupported {
@@ -219,7 +263,7 @@ enum NoteExporter {
             // export that uses more memory beats no export: draw it in one go.
             NSLog("NoteExporter: %@; writing the PDF in one pass", error.description)
             closeBackground()
-            try writePages(0..<count, title: title, to: url, draw: draw) { index in
+            try writePages(0..<count, title: title, to: url, cancellation: cancellation, draw: draw) { index in
                 progress(Double(index + 1) / Double(count))
             }
         }
@@ -235,7 +279,9 @@ enum NoteExporter {
     }
 
     /// Writes `pages` of a note as one PDF file through one PDF context.
+    /// When cancelled, stops at the next page, removes the file and throws.
     private static func writePages(_ pages: Range<Int>, title: String, to url: URL,
+                                   cancellation: ExportCancellation?,
                                    draw: (Int, CGContext) -> Void,
                                    pageDone: (Int) -> Void) throws {
         let scale = pdfPageWidth / PageLayout.pageSize.width
@@ -246,8 +292,13 @@ enum NoteExporter {
             kCGPDFContextCreator as String: "Ruled",
         ]
         let renderer = UIGraphicsPDFRenderer(bounds: CGRect(origin: .zero, size: pdfSize), format: format)
+        var cancelled = false
         try renderer.writePDF(to: url) { ctx in
             for index in pages {
+                if cancellation?.isCancelled == true {
+                    cancelled = true
+                    break
+                }
                 autoreleasepool {
                     ctx.beginPage()
                     let cg = ctx.cgContext
@@ -258,6 +309,10 @@ enum NoteExporter {
                 }
                 pageDone(index)
             }
+        }
+        if cancelled {
+            try? FileManager.default.removeItem(at: url)
+            throw CancellationError()
         }
     }
 
@@ -271,7 +326,9 @@ enum NoteExporter {
     /// left out; both are listed in the result so the caller can say so.
     /// `isIncomplete` is asked after a note's parts are loaded, to list notes
     /// with a part that couldn't be read. Throws only when nothing could be
-    /// exported at all.
+    /// exported at all, or `CancellationError` (leaving nothing behind) when
+    /// `cancellation` is cancelled. Each note is loaded, written and let go
+    /// before the next.
     static func exportFolder(_ folderID: UUID?, named name: String, index: LibraryIndex,
                              loadDrawing: (UUID) -> PKDrawing,
                              pdfURL: (UUID) -> URL? = { _ in nil },
@@ -281,8 +338,10 @@ enum NoteExporter {
                              imagesFolder: (UUID) -> URL? = { _ in nil },
                              loadTapes: (UUID) -> [TapeStrip] = { _ in [] },
                              isIncomplete: (UUID) -> Bool = { _ in false },
+                             cancellation: ExportCancellation? = nil,
                              progress: (_ fraction: Double, _ noteTitle: String) -> Void) throws -> FolderExport {
-        let root = try freshExportFolder().appendingPathComponent(fileName(name), isDirectory: true)
+        let container = try freshExportFolder()
+        let root = container.appendingPathComponent(fileName(name), isDirectory: true)
         let fm = FileManager.default
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
 
@@ -309,8 +368,13 @@ enum NoteExporter {
 
         var result = FolderExport(url: root)
         var firstError: Error?
-        for (i, job) in jobs.enumerated() {
+        var cancelled = cancellation?.isCancelled == true
+        for (i, job) in jobs.enumerated() where !cancelled {
             autoreleasepool {
+                if cancellation?.isCancelled == true {
+                    cancelled = true
+                    return
+                }
                 let id = job.note.id
                 let drawing = loadDrawing(id)
                 let pdf = job.note.hasPDF ? pdfURL(id) : nil
@@ -333,7 +397,7 @@ enum NoteExporter {
                                  imagesFolder: imgFolder,
                                  tapes: tapes,
                                  pageCount: job.note.hasPDF ? job.note.pageCount : nil,
-                                 to: job.url) { pageFraction in
+                                 to: job.url, cancellation: cancellation) { pageFraction in
                         progress((Double(i) + pageFraction) / Double(jobs.count), job.note.title)
                     }
                 }
@@ -344,12 +408,18 @@ enum NoteExporter {
                         try write(background: nil)
                         result.withoutBackground.append(job.note.title)
                     }
+                } catch is CancellationError {
+                    cancelled = true
                 } catch {
                     try? fm.removeItem(at: job.url) // no half-written PDF in the export
                     result.skipped.append(job.note.title)
                     firstError = firstError ?? error
                 }
             }
+        }
+        if cancelled || cancellation?.isCancelled == true {
+            try? fm.removeItem(at: container)
+            throw CancellationError()
         }
         if let firstError, !jobs.isEmpty, result.skipped.count == jobs.count { throw firstError }
         progress(1, "")

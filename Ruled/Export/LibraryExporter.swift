@@ -25,6 +25,16 @@ final class LibraryExporter: ObservableObject {
     /// couldn't be read), for the UI to show once the share sheet is up.
     /// The UI clears it to nil once shown.
     @Published var notice: String?
+    /// Stops the export under way; set while `job` is.
+    private var cancellation: ExportCancellation?
+
+    /// Stops the export under way (the Cancel button on the progress card).
+    /// Nothing is shared and no files are left behind.
+    func cancel() {
+        guard let cancellation, !cancellation.isCancelled else { return }
+        cancellation.cancel()
+        job?.detail = "Cancelling…"
+    }
 
     /// Exports a folder (or the whole library when `folderID` is nil) as PDFs.
     func shareFolder(_ folderID: UUID?, format: FolderFormat, store: LibraryStore) {
@@ -32,6 +42,8 @@ final class LibraryExporter: ObservableObject {
         let name = store.folder(folderID)?.name ?? "Notes"
         let index = store.index
         job = Job(title: "Preparing “\(name)”", detail: "", progress: 0)
+        let cancellation = ExportCancellation()
+        self.cancellation = cancellation
         let started = Date()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             store.waitForPendingWrites() // make sure the latest ink is on disk
@@ -46,16 +58,24 @@ final class LibraryExporter: ObservableObject {
                     imagesFolder: { store.imagesFolderURL(for: $0) },
                     loadTapes: { store.loadTapes(for: $0) },
                     isIncomplete: { !store.unreadableLayers(for: $0).isEmpty },
+                    cancellation: cancellation,
                     progress: { fraction, title in
                         DispatchQueue.main.async {
+                            guard self?.cancellation?.isCancelled == false else { return }
                             self?.job?.progress = fraction
                             self?.job?.detail = title
                         }
                     })
+                if cancellation.isCancelled {
+                    try? FileManager.default.removeItem(at: export.url.deletingLastPathComponent())
+                    throw CancellationError()
+                }
                 let url = format == .zip ? try NoteExporter.zip(export.url) : export.url
                 let notice = Self.notice(skipped: export.skipped, withoutBackground: export.withoutBackground,
                                          incomplete: export.incomplete)
                 self?.finish([url], started: started, notice: notice)
+            } catch is CancellationError {
+                self?.cancelled()
             } catch {
                 self?.fail(error)
             }
@@ -66,6 +86,8 @@ final class LibraryExporter: ObservableObject {
     func shareNote(_ note: NoteMeta, store: LibraryStore) {
         guard job == nil else { return }
         job = Job(title: "Preparing “\(note.title)”", detail: "", progress: 0)
+        let cancellation = ExportCancellation()
+        self.cancellation = cancellation
         let started = Date()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             store.waitForPendingWrites()
@@ -90,8 +112,12 @@ final class LibraryExporter: ObservableObject {
                                              pageImages: pageImages,
                                              imagesFolder: imagesFolder,
                                              tapes: tapes,
-                                             pageCount: note.hasPDF ? note.pageCount : nil) { fraction in
-                        DispatchQueue.main.async { self?.job?.progress = fraction }
+                                             pageCount: note.hasPDF ? note.pageCount : nil,
+                                             cancellation: cancellation) { fraction in
+                        DispatchQueue.main.async {
+                            guard self?.cancellation?.isCancelled == false else { return }
+                            self?.job?.progress = fraction
+                        }
                     }
                 }
                 let url: URL
@@ -106,6 +132,8 @@ final class LibraryExporter: ObservableObject {
                 let notice = Self.notice(skipped: [], withoutBackground: withoutBackground,
                                          incomplete: incomplete ? [note.title] : [])
                 self?.finish([url], started: started, notice: notice)
+            } catch is CancellationError {
+                self?.cancelled()
             } catch {
                 self?.fail(error)
             }
@@ -116,9 +144,25 @@ final class LibraryExporter: ObservableObject {
         // Give a context menu time to finish closing before presenting.
         let wait = max(0, 0.45 - Date().timeIntervalSince(started))
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
-            self?.job = nil
-            self?.notice = notice
+            guard let self else { return }
+            let wasCancelled = self.cancellation?.isCancelled == true
+            self.job = nil
+            self.cancellation = nil
+            // Cancelled just as it finished: nothing to share after all.
+            guard !wasCancelled else {
+                for url in urls { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+                return
+            }
+            self.notice = notice
             SharePresenter.present(urls)
+        }
+    }
+
+    /// The export was cancelled: the exporter already removed its files.
+    private func cancelled() {
+        DispatchQueue.main.async { [weak self] in
+            self?.job = nil
+            self?.cancellation = nil
         }
     }
 
@@ -145,6 +189,7 @@ final class LibraryExporter: ObservableObject {
     private func fail(_ error: Error) {
         DispatchQueue.main.async { [weak self] in
             self?.job = nil
+            self?.cancellation = nil
             self?.errorMessage = error.localizedDescription
         }
     }
@@ -177,9 +222,11 @@ enum SharePresenter {
     }
 }
 
-/// Progress card shown while an export runs.
+/// Progress card shown while an export runs, with a Cancel button when
+/// `onCancel` is given.
 struct ExportProgressCard: View {
     let job: LibraryExporter.Job
+    var onCancel: (() -> Void)?
 
     var body: some View {
         VStack(spacing: 12) {
@@ -194,6 +241,10 @@ struct ExportProgressCard: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .frame(width: 240)
+            if let onCancel {
+                Button("Cancel", role: .cancel, action: onCancel)
+                    .font(.subheadline.weight(.medium))
+            }
         }
         .padding(24)
         .background(RoundedRectangle(cornerRadius: 18).fill(.regularMaterial))
