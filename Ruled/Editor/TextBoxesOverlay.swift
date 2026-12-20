@@ -248,13 +248,25 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
     // Only the box being edited (and its toolbar/handles) takes touches; all
     // other boxes are activated by the canvas tap above.
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        guard !isHidden, alpha > 0.01, let id = activeID,
-              let view = views[id], !view.isHidden else { return nil }
-        let local = convert(point, to: view)
-        if let chrome = view.chromeHitTest(local, with: event) { return chrome }
-        // Text under covering tape is hidden; the touch goes through to peel it.
-        if isUnderCoveringTape(point) { return nil }
-        return view.hitTest(local, with: event)
+        guard !isHidden, alpha > 0.01 else { return nil }
+        if let id = activeID, let view = views[id], !view.isHidden {
+            let local = convert(point, to: view)
+            if let chrome = view.chromeHitTest(local, with: event) { return chrome }
+            if view.point(inside: local, with: event) {
+                // Text under covering tape is hidden; the touch goes through to peel it.
+                return isUnderCoveringTape(point) ? nil : view.hitTest(local, with: event)
+            }
+        }
+        // With finger drawing on and an inking tool selected, every touch on the
+        // canvas is ink, so the canvas tap can't open a box. Boxes then take
+        // touches directly again (tap to edit), as they did before.
+        guard host.model.fingerDrawing, toolOwnsCanvasTouches else { return nil }
+        for case let view as TextBoxView in subviews.reversed() where !view.isHidden && view.boxID != activeID {
+            let local = convert(point, to: view)
+            guard view.point(inside: local, with: event) else { continue }
+            return isUnderCoveringTape(point) ? nil : view.hitTest(local, with: event)
+        }
+        return nil
     }
 
     /// True while the host is replacing the boxes (undo/redo, page edits):
