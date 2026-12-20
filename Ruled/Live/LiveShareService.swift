@@ -129,6 +129,8 @@ enum LiveState: String {
 @MainActor
 final class LiveShareService: ObservableObject {
     static let shared = LiveShareService()
+    /// Public companion repo URL shown to users installing Ruled Live on macOS or Windows.
+    static let companionRepoURL = URL(string: "https://github.com/HUZAIFAR/ruled-ipad-notes")!
     /// The simulator looks for test receivers only, so tests never touch the real one.
     #if targetEnvironment(simulator)
     static let serviceType = "_ruledlive-dev._tcp"

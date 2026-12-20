@@ -32,7 +32,14 @@ import argparse
 import collections
 import ctypes
 import datetime
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 import hashlib
 import hmac
 import ipaddress
@@ -57,11 +64,16 @@ import unicodedata
 import urllib.parse
 import uuid
 
+IS_WINDOWS = os.name == "nt"
 SERVICE_TYPE = "_ruledlive._tcp"
 TEST_SERVICE_TYPE = "_ruledlive-dev._tcp"  # only the simulator build looks for this one
 PROTOCOL = 2  # 2: TLS and security codes
 DEFAULT_DIR = "~/RuledLive"
-DEFAULT_STATE = "~/Library/Application Support/RuledLive/state"
+DEFAULT_STATE = (
+    os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~/AppData/Local"), "RuledLive", "state")
+    if IS_WINDOWS
+    else "~/Library/Application Support/RuledLive/state"
+)
 
 MAX_HEADER = 64 * 1024
 MAX_HEADER_BEFORE_KEY = 4 * 1024
@@ -260,6 +272,8 @@ def write_atomic(path, data):
 
 
 def computer_name():
+    if IS_WINDOWS:
+        return os.environ.get("COMPUTERNAME") or socket.gethostname().split(".")[0]
     try:
         result = subprocess.run(["/usr/sbin/scutil", "--get", "ComputerName"],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -968,7 +982,19 @@ end run""" % DIALOG_SECONDS
 
 
 def show_code(device_name, address, code):
-    """Shows the code on this Mac. Arguments go after "--", never into the script."""
+    """Shows the pairing security code on macOS (osascript dialog) or Windows (MessageBoxW)."""
+    if IS_WINDOWS:
+        message = (
+            "“%s” wants to connect to Ruled Live on this computer.\n\n"
+            "Security code:    %s\n\n"
+            "Type it on the iPad to connect. If you didn’t just tap Connect on your iPad, "
+            "close this: nothing can connect without the code. (Request from %s)"
+        ) % (device_name, code, address)
+        try:
+            ctypes.windll.user32.MessageBoxW(0, message, "Ruled Live", 0x40 | 0x00001000)
+        except Exception as error:
+            log("Security code for %s (%s): %s (dialog error: %s)" % (device_name, address, code, error))
+        return
     try:
         subprocess.run(["/usr/bin/osascript", "-e", CODE_DIALOG, "--", device_name, address, code],
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -977,22 +1003,49 @@ def show_code(device_name, address, code):
         log("Couldn't show the security code: %s" % error)
 
 
+def _find_openssl():
+    if not IS_WINDOWS and os.path.exists("/usr/bin/openssl"):
+        return "/usr/bin/openssl"
+    found = shutil.which("openssl")
+    if found:
+        return found
+    if IS_WINDOWS:
+        candidates = [
+            r"C:\Program Files\Git\usr\bin\openssl.exe",
+            r"C:\Program Files\OpenSSL-Win64\bin\openssl.exe",
+            r"C:\Program Files (x86)\OpenSSL-Win32\bin\openssl.exe",
+        ]
+        for path in candidates:
+            if os.path.exists(path):
+                return path
+    return None
+
+
 def tls_context(state_dir):
-    """This Mac's TLS identity, made once with the system's openssl. The iPad pins it."""
+    """This computer's TLS identity, made once with openssl. The iPad pins it."""
     folder = os.path.join(state_dir, "tls")
     cert = os.path.join(folder, "cert.pem")
     key = os.path.join(folder, "key.pem")
     if not (os.path.exists(cert) and os.path.exists(key)):
         os.makedirs(folder, exist_ok=True)
-        os.chmod(folder, 0o700)
+        try:
+            os.chmod(folder, 0o700)
+        except OSError:
+            pass
+        openssl = _find_openssl()
+        if not openssl:
+            raise RuntimeError("openssl not found. On Windows, install Git for Windows or OpenSSL and rerun.")
         result = subprocess.run(
-            ["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-sha256", "-nodes", "-days", "3650",
+            [openssl, "req", "-x509", "-newkey", "rsa:2048", "-sha256", "-nodes", "-days", "3650",
              "-subj", "/CN=Ruled Live", "-keyout", key + ".new", "-out", cert + ".new"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             universal_newlines=True, timeout=60)
         if result.returncode != 0:
             raise RuntimeError("couldn't make a TLS certificate: " + result.stderr.strip()[-300:])
-        os.chmod(key + ".new", 0o600)
+        try:
+            os.chmod(key + ".new", 0o600)
+        except OSError:
+            pass
         os.replace(key + ".new", key)
         os.replace(cert + ".new", cert)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -1380,7 +1433,43 @@ class Advertiser:
         return record
 
     def start(self):
-        return self._register() or self._register_with_tool()
+        return self._register() or self._register_zeroconf() or self._register_with_tool()
+
+    def _register_zeroconf(self):
+        """Cross-platform mDNS announcement (used on Windows when `zeroconf` is installed)."""
+        try:
+            from zeroconf import ServiceInfo, Zeroconf
+        except ImportError:
+            return False
+        try:
+            zc = Zeroconf()
+            host_ip = self._local_ip()
+            name = "%s.%s.local." % (self.instance_name or computer_name(), self.service_type)
+            info = ServiceInfo(
+                self.service_type + ".local.",
+                name,
+                addresses=[socket.inet_aton(host_ip)],
+                port=self.port,
+                properties={k: str(v).encode("utf-8") for k, v in self.txt.items()},
+                server=(computer_name().replace(" ", "-") + ".local."),
+            )
+            zc.register_service(info)
+            self._zeroconf = (zc, info)
+            return True
+        except Exception as error:
+            log("zeroconf registration failed: %s" % error)
+            return False
+
+    @staticmethod
+    def _local_ip():
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("8.8.8.8", 80))
+            return sock.getsockname()[0]
+        except OSError:
+            return "127.0.0.1"
+        finally:
+            sock.close()
 
     def _register(self):
         """In-process registration: it ends by itself whenever this process ends."""
@@ -1406,10 +1495,23 @@ class Advertiser:
         return True
 
     def _register_with_tool(self):
+        if IS_WINDOWS:
+            dns_sd = shutil.which("dns-sd.exe") or shutil.which("dns-sd")
+            if not dns_sd:
+                log("Install `pip install zeroconf` (or Apple Bonjour) on Windows so the iPad can discover this PC automatically.")
+                return False
+            name = self.instance_name or computer_name()
+            items = ["%s=%s" % item for item in self.txt.items()]
+            try:
+                self._child = subprocess.Popen(
+                    [dns_sd, "-R", name, self.service_type, "local", str(self.port)] + items,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True
+            except OSError as error:
+                log("Couldn't announce this PC on the network (%s)" % error)
+                return False
         name = self.instance_name or computer_name()
         items = ["%s=%s" % item for item in self.txt.items()]
-        # The shell stops dns-sd as soon as this process exits, however it exits
-        # (Ctrl-C included: the shell ignores it and waits for its input to close).
         script = 'trap "" INT QUIT; "$@" >/dev/null 2>&1 & child=$!; read _ignored; kill "$child" 2>/dev/null'
         try:
             self._child = subprocess.Popen(
@@ -1418,10 +1520,18 @@ class Advertiser:
                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return True
         except OSError as error:
-            log("Couldn't announce this Mac on the network (%s), so the iPad won't find it" % error)
+            log("Couldn't announce this computer on the network (%s), so the iPad won't find it" % error)
             return False
 
     def stop(self):
+        if getattr(self, "_zeroconf", None) is not None:
+            zc, info = self._zeroconf
+            try:
+                zc.unregister_service(info)
+                zc.close()
+            except Exception:
+                pass
+            self._zeroconf = None
         if self._ref is not None:
             deallocate = self._library.DNSServiceRefDeallocate
             deallocate.argtypes = [ctypes.c_void_p]
@@ -1429,7 +1539,10 @@ class Advertiser:
             self._ref = None
         if self._child is not None:
             try:
-                self._child.stdin.close()
+                if self._child.stdin:
+                    self._child.stdin.close()
+                else:
+                    self._child.terminate()
                 self._child.wait(timeout=3)
             except (OSError, subprocess.SubprocessError):
                 self._child.kill()
@@ -1471,7 +1584,10 @@ def move_old_state(root, state_dir):
 def single_instance(state_dir):
     handle = open(os.path.join(state_dir, "receiver.lock"), "a")
     try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if fcntl is not None:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        elif msvcrt is not None:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
     except OSError:
         handle.close()
         return None

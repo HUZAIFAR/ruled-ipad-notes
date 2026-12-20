@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Ruled sends the note you’re writing to your Mac, so Claude Code there can read it.</string>
+	<string>Ruled sends the note you’re writing to your computer (Mac or Windows), so your AI coding session there can read it.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_ruledlive._tcp</string>

@@ -24,7 +24,7 @@ struct LiveButton: View {
             LivePanel()
                 .presentationCompactAdaptation(.popover)
         }
-        .accessibilityLabel("Live to Mac")
+        .accessibilityLabel("Live to Computer")
         .accessibilityValue(accessibilityStatus)
     }
 
@@ -63,9 +63,9 @@ struct LivePanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 3) {
-                Text("Live to Mac")
+                Text("Live to Computer")
                     .font(.headline)
-                Text("Share this note with a Claude Code, Antigravity, or Codex session on your Mac as you write.")
+                Text("Share this note with Claude Code, Antigravity, or Codex on your Mac or Windows PC as you write.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -217,7 +217,7 @@ struct LivePanel: View {
             Divider().padding(.leading, 14)
             HStack(spacing: 10) {
                 ProgressView()
-                Text("Loading sessions from your Mac…")
+                Text("Loading sessions from your computer…")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -239,7 +239,7 @@ struct LivePanel: View {
         case .loaded:
             if total == 0 {
                 Divider().padding(.leading, 14)
-                Text("No recent \(selectedProvider.label) sessions from the last 30 days on this Mac. Start one, then reopen this panel.")
+                Text("No recent \(selectedProvider.label) sessions from the last 30 days on this computer. Start one, then reopen this panel.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -456,19 +456,23 @@ struct LivePanel: View {
 
     private var macList: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Connect your Mac")
+            Text("Connect your computer")
                 .font(.subheadline.weight(.semibold))
             if live.macs.isEmpty {
                 HStack(spacing: 10) {
                     ProgressView()
-                    Text("Looking for Macs running Ruled Live…")
+                    Text("Looking for computers running Ruled Live…")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
-                Text("Start Ruled Live on your Mac. The iPad and the Mac need to be on the same Wi‑Fi. Until then, notes stay on this iPad.")
+                Text("Install and start the Ruled Live companion on your Mac or Windows PC on the same Wi‑Fi. Until then, notes stay on this iPad.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                Link(destination: LiveShareService.companionRepoURL) {
+                    Label("Get Ruled Live for Mac & Windows", systemImage: "arrow.down.circle")
+                        .font(.footnote.weight(.semibold))
+                }
             } else {
                 ForEach(live.macs) { mac in
                     HStack(spacing: 12) {
