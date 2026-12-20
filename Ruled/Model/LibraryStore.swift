@@ -131,12 +131,12 @@ final class LibraryStore: ObservableObject {
         do {
             let data = try Data(contentsOf: indexURL)
             index = try JSONDecoder().decode(LibraryIndex.self, from: data)
-            loadedCleanly = index.unreadableEntryCount == 0
-            if index.unreadableEntryCount > 0 {
+            loadedCleanly = index.droppedEntryCount == 0
+            if index.droppedEntryCount > 0 {
                 // The entries are kept verbatim and written back on save; a copy
                 // of the file as it was is kept too.
                 let backup = backUpLibraryFile()
-                NSLog("Ruled: \(index.unreadableEntryCount) library entries could not be read; kept them as they are and saved a copy to \(backup ?? "nowhere")")
+                NSLog("Ruled: \(index.droppedEntryCount) library entries could not be read; kept \(index.unreadableEntryCount) as they are and saved a copy to \(backup ?? "nowhere")")
             }
         } catch {
             // Never write over a library we couldn't read: keep a uniquely named
@@ -1594,7 +1594,7 @@ final class LibraryStore: ObservableObject {
     /// Deletes files left behind for notes that are no longer in the library
     /// (a delete interrupted by a kill, a late save from an old build). Runs
     /// once, off the main thread, and only after library.json was read in
-    /// full. Only names that are exactly `<note id>.<ext>` (or a `<note id>`
+    /// full and no copy of an unreadable library.json is around. Only names that are exactly `<note id>.<ext>` (or a `<note id>`
     /// folder) in the library's own folders are touched, never the
     /// `.unreadable-*` copies; a file is removed only if, right then, its
     /// note is neither listed nor being created. Image files no longer used
@@ -1602,6 +1602,14 @@ final class LibraryStore: ObservableObject {
     private func removeOrphanedFiles() {
         guard loadedCleanly, !libraryLoadFailed else { return }
         let fm = FileManager.default
+        // A library.json that couldn't be read once (older builds then saved
+        // an empty one over it) may be the only record of notes still on
+        // disk: while any such copy is around, nothing is an orphan.
+        let rootNames = (try? fm.contentsOfDirectory(atPath: rootURL.path)) ?? []
+        guard !rootNames.contains(where: { $0.hasPrefix("library-unreadable-") }) else {
+            NSLog("Ruled: not removing unlisted note files: an earlier library.json couldn't be read")
+            return
+        }
         let files: [(folder: URL, ext: String)] = [(notesURL, "drawing"), (pdfsURL, "pdf"), (stickiesURL, "json"),
                                                    (textBoxesURL, "json"), (tapesURL, "json"), (thumbnailsURL, "png")]
         func isOrphan(_ id: UUID) -> Bool {

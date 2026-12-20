@@ -145,6 +145,9 @@ struct LibraryIndex: Codable {
 
     /// How many folder and note entries couldn't be read.
     var unreadableEntryCount: Int { unreadableFolders.count + unreadableNotes.count }
+    /// Entries skipped while reading, nulls and anything not kept included
+    /// (not saved).
+    var droppedEntryCount = 0
 
     private enum CodingKeys: String, CodingKey {
         case folders, notes
@@ -161,6 +164,7 @@ extension LibraryIndex {
         unreadableFolders = folderList.unreadable
         notes = noteList.elements
         unreadableNotes = noteList.unreadable
+        droppedEntryCount = folderList.dropped + noteList.dropped
     }
 
     func encode(to encoder: Encoder) throws {
@@ -234,7 +238,10 @@ struct LossyArray<Element: Decodable>: Decodable {
                     unreadable.append(raw)
                 }
             }
-            if c.currentIndex == before { break } // can't move on; stop rather than spin
+            if c.currentIndex == before { // can't move on; stop rather than spin
+                dropped += c.count.map { max(1, $0 - before - 1) } ?? 1
+                break
+            }
         }
     }
 }
