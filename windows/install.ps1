@@ -1,6 +1,9 @@
 # Installs Ruled Live on Windows and registers it to start at sign-in.
-# Run in PowerShell:
+# Run in PowerShell, from the repository folder:
 #   powershell -ExecutionPolicy Bypass -File windows\install.ps1
+# "-ExecutionPolicy Bypass" lets this one unsigned script run in that one
+# PowerShell process only; it doesn't change this PC's execution policy. There's
+# no need to change the machine or user policy (Set-ExecutionPolicy) for Ruled Live.
 
 $ErrorActionPreference = "Stop"
 
@@ -37,11 +40,15 @@ if (-not $HasOpenSSL) {
     Write-Warning "OpenSSL not found. Install Git for Windows (https://git-scm.com/download/win) so Ruled Live can create its TLS certificate."
 }
 
-# Install zeroconf for automatic local-network discovery from the iPad.
-Write-Host "Installing zeroconf for iPad discovery..."
-& $Python -m pip install --user --quiet zeroconf
+# Install zeroconf for automatic local-network discovery from the iPad, pinned to
+# a release known to work: 0.152.1 (October 2026) is the newest that still
+# supports Python 3.10, has Windows wheels for Python 3.10-3.15, and keeps the
+# ServiceInfo/register_service API Ruled Live uses. Update the pin deliberately.
+$Zeroconf = "zeroconf==0.152.1"
+Write-Host "Installing $Zeroconf for iPad discovery..."
+& $Python -m pip install --user --quiet $Zeroconf
 if ($LASTEXITCODE -ne 0) {
-    Write-Warning "pip install zeroconf failed. Install it manually with: $Python -m pip install --user zeroconf"
+    Write-Warning "pip install $Zeroconf failed (it needs Python 3.10 or newer). Install it with: $Python -m pip install --user $Zeroconf"
 }
 
 $PythonW = Join-Path (Split-Path $Python) "pythonw.exe"

@@ -157,14 +157,29 @@ changed; open another page only if its `pages[].receivedAt` changed. The top-lev
 # Logging (stderr is the log file under launchd)
 
 def _setup_windows_log():
-    """When launched under pythonw.exe on Windows, sys.stderr is None — redirect to a log file."""
+    """When launched under pythonw.exe on Windows, sys.stderr is None — redirect to a log file.
+    It's in %LOCALAPPDATA%, which only this user (and administrators) can read."""
     if sys.stderr is None:
         log_dir = os.path.dirname(DEFAULT_STATE)
         try:
             os.makedirs(log_dir, exist_ok=True)
-            sys.stderr = open(os.path.join(log_dir, "RuledLive.log"), "a", encoding="utf-8", buffering=1)
+            fd = os.open(os.path.join(log_dir, "RuledLive.log"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            sys.stderr = os.fdopen(fd, "a", encoding="utf-8", buffering=1)
         except OSError:
             sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+
+def private_log():
+    """A log file this process writes to (launchd's, or a redirect) is readable by its owner only."""
+    if IS_WINDOWS or sys.stderr is None:
+        return
+    try:
+        fd = sys.stderr.fileno()
+        info = os.fstat(fd)
+        if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_mode & 0o077:
+            os.fchmod(fd, 0o600)
+    except (OSError, ValueError, AttributeError):
+        pass
 
 
 _log_lock = threading.Lock()
@@ -1340,8 +1355,8 @@ def show_code(device_name, address, code):
                 timed(None, message, "Ruled Live", style, 0, DIALOG_SECONDS * 1000)
             else:
                 user32.MessageBoxW(None, message, "Ruled Live", style)
-        except Exception as error:
-            log("Security code for %s (%s): %s (dialog error: %s)" % (device_name, address, code, error))
+        except Exception as error:  # never log the code itself
+            log("Couldn't show the security code (%s); run ruled_live.py --code to see it" % error)
         return
     try:
         subprocess.run(["/usr/bin/osascript", "-e", CODE_DIALOG, "--", device_name, address, code],
@@ -2048,6 +2063,7 @@ def main():
     if instance is None:
         log("Ruled Live is already running for %s" % root)
         return 0
+    private_log()
     trim_log()
     remove_old_db_copies()
     if is_default:
