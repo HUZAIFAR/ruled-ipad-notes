@@ -121,7 +121,7 @@ enum PenGestures {
         // Zoom-normalized excursion threshold: tight enough for intentional zigzags,
         // large enough to ignore pen jitter and normal cursive strokes.
         let minDim = min(box.width, box.height)
-        let minExcursion = min(22.0 / z, max(7.0 / z, 0.24 * minDim))
+        let minExcursion = min(20.0 / z, max(5.0 / z, 0.22 * minDim))
         let major = axisReversals(of: pts, axisX: ax, axisY: ay, minExcursion: minExcursion)
         if !includeMinorAxis { return major }
         let minor = axisReversals(of: pts, axisX: -ay, axisY: ax, minExcursion: minExcursion)
@@ -132,19 +132,21 @@ enum PenGestures {
 
     /// If `candidate` is a scribble-out gesture overlapping existing ink in
     /// `existing`, returns the indices of `existing` strokes to erase.
-    /// Returns `nil` if the stroke is normal writing or hits no ink.
+    /// Uses overlap-gated crossing counts so a quick 3-sweep scratch erases
+    /// effortlessly while normal letters over blank paper, highlights, or
+    /// long lines/brackets stay untouched.
     static func detectScribble(stroke candidate: PKStroke, in existing: [PKStroke], zoomScale: CGFloat = 1.0) -> [Int]? {
         guard !existing.isEmpty else { return nil }
         let z = max(zoomScale, 0.25)
         let pts = downsample(points(of: candidate, minStep: 2.0 / z), maxCount: 240)
-        guard pts.count >= 8 else { return nil }
+        guard pts.count >= 6 else { return nil }
 
         let box = boundingBox(of: pts)
         let maxDim = max(box.width, box.height)
-        guard maxDim * z >= 22 else { return nil }
+        guard maxDim * z >= 16 else { return nil }
 
         let length = pathLength(of: pts)
-        guard length * z >= 95 else { return nil }
+        guard length * z >= 52 else { return nil }
 
         let diag = max(hypot(box.width, box.height), 1)
         let endGap = hypot(pts.last!.x - pts.first!.x, pts.last!.y - pts.first!.y)
@@ -152,26 +154,49 @@ enum PenGestures {
         let reversals = dominantAxisReversals(of: pts, zoomScale: z, includeMinorAxis: true)
         let density = length / diag
 
-        // Tuned conservatively so normal letters ("m", "w", "W", "mm", "3", "8", braces,
-        // cursive words) never trigger erasing, while real back-and-forth scratch-outs still do.
-        let isDenseZigZag = reversals >= 6 && density >= 2.35 && endGap < length * 0.55
-        let isHeavyScrub = reversals >= 5 && density >= 3.85 && endGap < length * 0.45
-        guard isDenseZigZag || isHeavyScrub else { return nil }
+        // Low-effort shape gate: just 3 quick sweeps (→←→) or a loose 4-stroke sawtooth.
+        let isEasyGesture = (reversals >= 2 && density >= 2.25 && endGap < length * 0.58)
+                         || (reversals >= 3 && density >= 1.70 && endGap < length * 0.62)
+        guard isEasyGesture else { return nil }
+
+        let isStrongGesture = maxDim * z >= 20 && length * z >= 70
+                           && reversals >= 4 && density >= 2.20 && endGap < length * 0.58
 
         let pad = 3.0 / z
         let hitBox = box.insetBy(dx: -pad, dy: -pad)
-        let hitThreshold: CGFloat = 4.5 / z
+        let hitThreshold: CGFloat = 5.0 / z
         var hits: [Int] = []
+        var totalCrossings = 0
 
         for (index, stroke) in existing.enumerated() {
             let bounds = stroke.renderBounds
             guard !bounds.isNull, bounds.intersects(hitBox) else { continue }
+            let strokeMaxDim = max(bounds.width, bounds.height)
             let isHighlighter = stroke.ink.inkType == .marker
-            if scribble(pts, intersects: stroke, threshold: hitThreshold, requireCrossing: isHighlighter) {
+            let isLongLine = strokeMaxDim > max(maxDim * 2.8, 90.0 / z)
+
+            let crossings = scribbleCrossingCount(pts, against: stroke)
+            if isHighlighter || isLongLine {
+                // Writing m/w across a highlight, underline, or bracket must never erase it;
+                // deliberate scrubbing over it still removes it easily.
+                if reversals >= 4 && crossings >= 4 {
+                    hits.append(index)
+                    totalCrossings += crossings
+                }
+            } else if crossings >= 1 {
+                hits.append(index)
+                totalCrossings += crossings
+            } else if strokeMaxDim * z <= 28 && scribbleIsNear(pts, to: stroke, threshold: hitThreshold) {
+                // Tiny dots / short strokes nestled completely inside the scrub.
                 hits.append(index)
             }
         }
-        return hits.isEmpty ? nil : hits
+
+        guard !hits.isEmpty else { return nil }
+        if isStrongGesture || totalCrossings >= 3 || (hits.count >= 2 && totalCrossings >= 2) {
+            return hits
+        }
+        return nil
     }
 
     private static func downsample(_ pts: [CGPoint], maxCount: Int) -> [CGPoint] {
@@ -180,31 +205,25 @@ enum PenGestures {
         return (0..<maxCount).map { pts[Int((Double($0) * step).rounded())] }
     }
 
-    private static func scribble(_ scribblePts: [CGPoint], intersects stroke: PKStroke,
-                                 threshold: CGFloat, requireCrossing: Bool = false) -> Bool {
+    private static func scribbleCrossingCount(_ scribblePts: [CGPoint], against stroke: PKStroke) -> Int {
         let sPts = downsample(points(of: stroke, minStep: 4.0), maxCount: 100)
-        guard !sPts.isEmpty else { return false }
-
-        // Check actual segment crossings first (handles tall lines crossed by a horizontal scribble).
-        if sPts.count >= 2 && scribblePts.count >= 2 {
-            var crossings = 0
-            for i in 1..<sPts.count {
-                let a = sPts[i - 1], b = sPts[i]
-                for j in 1..<scribblePts.count {
-                    if segmentsIntersect(a, b, scribblePts[j - 1], scribblePts[j]) {
-                        crossings += 1
-                        if !requireCrossing || crossings >= 2 {
-                            return true
-                        }
-                    }
+        guard sPts.count >= 2, scribblePts.count >= 2 else { return 0 }
+        var crossings = 0
+        for i in 1..<sPts.count {
+            let a = sPts[i - 1], b = sPts[i]
+            for j in 1..<scribblePts.count {
+                if segmentsIntersect(a, b, scribblePts[j - 1], scribblePts[j]) {
+                    crossings += 1
+                    if crossings >= 8 { return crossings }
                 }
             }
         }
+        return crossings
+    }
 
-        // For highlighter strokes, require >=2 actual crossings so writing over highlights doesn't wipe them.
-        if requireCrossing { return false }
-
-        // Proximity fallback only with tight threshold so dots / small letters inside the scratch get erased.
+    private static func scribbleIsNear(_ scribblePts: [CGPoint], to stroke: PKStroke, threshold: CGFloat) -> Bool {
+        let sPts = downsample(points(of: stroke, minStep: 4.0), maxCount: 100)
+        guard !sPts.isEmpty, scribblePts.count >= 2 else { return false }
         for p in sPts {
             for j in 1..<scribblePts.count {
                 if distanceFromPoint(p, toSegment: scribblePts[j - 1], scribblePts[j]) <= threshold {
