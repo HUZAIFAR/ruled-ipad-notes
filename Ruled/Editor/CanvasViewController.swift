@@ -440,9 +440,10 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             }
         }
 
-        // 2. Scribble to Erase
-        if model.scribbleToErase,
-           let hits = PenGestures.detectScribble(stroke: candidate, in: oldStrokes) {
+        // 2. Scribble to Erase (pen only — highlighting back and forth must never erase ink!)
+        if model.tool == .pen,
+           model.scribbleToErase,
+           let hits = PenGestures.detectScribble(stroke: candidate, in: oldStrokes, zoomScale: zoomScale) {
             let hitSet = Set(hits)
             let kept = oldStrokes.enumerated().filter { !hitSet.contains($0.offset) }.map(\.element)
             let flashRect = candidate.renderBounds.insetBy(dx: -8, dy: -8)
@@ -453,13 +454,16 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             return true
         }
 
-        // 3. Circle to Lasso
-        if model.circleToLasso,
+        // 3. Circle to Lasso (pen only)
+        if model.tool == .pen,
+           model.circleToLasso,
            let match = PenGestures.detectLassoLoop(stroke: candidate, in: oldStrokes) {
             lightHaptic.impactOccurred()
             let savedRing = newDrawing
             isApplyingInternalChange = true
+            noteUndoManager.disableUndoRegistration()
             canvasView.drawing = baseDrawing
+            noteUndoManager.enableUndoRegistration()
             previousDrawing = baseDrawing
             isApplyingInternalChange = false
 
@@ -1295,6 +1299,7 @@ private final class ShapeHoldObserver: NSObject, UIGestureRecognizerDelegate {
 }
 
 private final class PassiveTouchObserver: UIGestureRecognizer {
+    private weak var trackedTouch: UITouch?
     private var lastMovePoint: CGPoint?
     private var stillSince: CFTimeInterval = 0
     private var completedHoldDuration: CFTimeInterval = 0
@@ -1306,7 +1311,8 @@ private final class PassiveTouchObserver: UIGestureRecognizer {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-        guard let touch = touches.first, let view else { return }
+        guard trackedTouch == nil, let touch = touches.first, let view else { return }
+        trackedTouch = touch
         lastMovePoint = touch.location(in: view)
         stillSince = CACurrentMediaTime()
         completedHoldDuration = 0
@@ -1314,8 +1320,8 @@ private final class PassiveTouchObserver: UIGestureRecognizer {
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
-        guard let touch = touches.first, let view else { return }
-        let pt = touch.location(in: view)
+        guard let tracked = trackedTouch, touches.contains(tracked), let view else { return }
+        let pt = tracked.location(in: view)
         if let last = lastMovePoint, hypot(pt.x - last.x, pt.y - last.y) > 5.0 {
             lastMovePoint = pt
             stillSince = CACurrentMediaTime()
@@ -1323,16 +1329,21 @@ private final class PassiveTouchObserver: UIGestureRecognizer {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let tracked = trackedTouch, touches.contains(tracked) else { return }
         completedHoldDuration = max(0, CACurrentMediaTime() - stillSince)
+        trackedTouch = nil
         state = .failed
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let tracked = trackedTouch, touches.contains(tracked) else { return }
         completedHoldDuration = 0
+        trackedTouch = nil
         state = .failed
     }
 
     override func reset() {
+        trackedTouch = nil
         lastMovePoint = nil
         stillSince = 0
     }

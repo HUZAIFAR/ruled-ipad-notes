@@ -75,7 +75,9 @@ enum PenGestures {
         let ax = cos(angle), ay = sin(angle)
 
         let projected = pts.map { ($0.x - meanX) * ax + ($0.y - meanY) * ay }
-        let minExcursion = max(6.0, 0.14 * max(box.width, box.height))
+        // Cap excursion threshold so long horizontal scratch-outs across sentences still register tight zigzags.
+        let minDim = min(box.width, box.height)
+        let minExcursion = min(20.0, max(5.5, 0.22 * minDim))
 
         var reversals = 0
         var direction = 0 // -1 or +1
@@ -117,29 +119,30 @@ enum PenGestures {
     /// If `candidate` is a scribble-out gesture overlapping existing ink in
     /// `existing`, returns the indices of `existing` strokes to erase.
     /// Returns `nil` if the stroke is normal writing or hits no ink.
-    static func detectScribble(stroke candidate: PKStroke, in existing: [PKStroke]) -> [Int]? {
+    static func detectScribble(stroke candidate: PKStroke, in existing: [PKStroke], zoomScale: CGFloat = 1.0) -> [Int]? {
         guard !existing.isEmpty else { return nil }
-        let pts = points(of: candidate, minStep: 2.0)
+        let z = max(zoomScale, 0.25)
+        let pts = downsample(points(of: candidate, minStep: 2.0 / z), maxCount: 160)
         guard pts.count >= 6 else { return nil }
 
         let box = boundingBox(of: pts)
         let maxDim = max(box.width, box.height)
-        guard maxDim >= 16 else { return nil }
+        guard maxDim * z >= 16 else { return nil }
 
         let length = pathLength(of: pts)
-        guard length >= 52 else { return nil }
+        guard length * z >= 52 else { return nil }
 
         let diag = max(hypot(box.width, box.height), 1)
         let endGap = hypot(pts.last!.x - pts.first!.x, pts.last!.y - pts.first!.y)
         let reversals = dominantAxisReversals(of: pts)
 
-        // Require clear back-and-forth scratching rather than letters like "w", "m", "e".
         let isDenseZigZag = reversals >= 4 && length / diag >= 2.15 && endGap < length * 0.55
         let isHeavyScrub = reversals >= 3 && length / diag >= 3.1 && endGap < length * 0.45
         guard isDenseZigZag || isHeavyScrub else { return nil }
 
-        let hitBox = box.insetBy(dx: -8, dy: -8)
-        let hitThreshold: CGFloat = 11
+        let pad = 8.0 / z
+        let hitBox = box.insetBy(dx: -pad, dy: -pad)
+        let hitThreshold: CGFloat = 11.0 / z
         var hits: [Int] = []
 
         for (index, stroke) in existing.enumerated() {
@@ -152,8 +155,14 @@ enum PenGestures {
         return hits.isEmpty ? nil : hits
     }
 
+    private static func downsample(_ pts: [CGPoint], maxCount: Int) -> [CGPoint] {
+        guard pts.count > maxCount, maxCount >= 2 else { return pts }
+        let step = Double(pts.count - 1) / Double(maxCount - 1)
+        return (0..<maxCount).map { pts[Int((Double($0) * step).rounded())] }
+    }
+
     private static func scribble(_ scribblePts: [CGPoint], intersects stroke: PKStroke, threshold: CGFloat) -> Bool {
-        let sPts = points(of: stroke, minStep: 4.0)
+        let sPts = downsample(points(of: stroke, minStep: 4.0), maxCount: 100)
         guard !sPts.isEmpty else { return false }
 
         // Check actual segment crossings first (handles tall lines crossed by a horizontal scribble).
@@ -295,45 +304,35 @@ enum PenGestures {
         // Remaining shapes must be closed loops.
         guard direct <= max(38, 0.30 * maxDim), pts.count >= 8 else { return nil }
 
-        // 2. Circle / Ellipse check via normalized radial deviation.
+        // 2. Polygon simplification (RDP) — check corners BEFORE radial circle check
+        // so hand-drawn squares and rectangles don't snap to circles!
+        let closed = pts + [pts[0]]
+        let epsilon = max(8, 0.08 * maxDim)
+        var simplified = rdpSimplify(closed, epsilon: epsilon)
+        if simplified.count > 1, hypot(simplified.last!.x - simplified.first!.x,
+                                       simplified.last!.y - simplified.first!.y) < epsilon {
+            simplified.removeLast()
+        }
+        // Merge nearly collinear consecutive vertices (fixes mid-edge rectangle starts).
+        simplified = mergeCollinearVertices(simplified)
+
+        // Compute normalized radial deviation and isoperimetric circularity (1.0 = circle, 0.785 = square).
         let cx = box.midX, cy = box.midY
         let rx = max(box.width / 2, 1), ry = max(box.height / 2, 1)
         let radii = pts.map { hypot(($0.x - cx) / rx, ($0.y - cy) / ry) }
         let meanR = radii.reduce(0, +) / CGFloat(radii.count)
         let variance = radii.reduce(0) { $0 + ($1 - meanR) * ($1 - meanR) } / CGFloat(radii.count)
         let stdDev = sqrt(variance)
+        let polyArea = abs(signedPolygonArea(pts))
+        let circularity = (4 * CGFloat.pi * polyArea) / max(length * length, 1)
 
-        // 3. Polygon simplification (RDP) for triangles & rectangles.
-        let closed = pts + [pts[0]]
-        let epsilon = max(10, 0.085 * maxDim)
-        var simplified = rdpSimplify(closed, epsilon: epsilon)
-        if simplified.count > 1, hypot(simplified.last!.x - simplified.first!.x,
-                                       simplified.last!.y - simplified.first!.y) < epsilon {
-            simplified.removeLast()
-        }
-
-        // Prefer circle/ellipse when it is noticeably smooth and rounder than a polygon.
-        if stdDev < 0.175 && min(rx, ry) >= 10 {
-            let aspect = rx / ry
-            let finalRX: CGFloat
-            let finalRY: CGFloat
-            if aspect > 0.78 && aspect < 1.28 {
-                let r = (rx + ry) / 2
-                finalRX = r; finalRY = r
-            } else {
-                finalRX = rx; finalRY = ry
-            }
-            let ellipsePts = makeEllipsePoints(center: CGPoint(x: cx, y: cy), rx: finalRX, ry: finalRY, segments: 64)
-            return makeStroke(from: ellipsePts, ink: stroke.ink, width: width, opacity: opacity)
-        }
-
+        // Triangles & rectangles/quads take priority when corners are crisp and circularity isn't very round.
         if simplified.count == 3 {
             let tri = interpolateClosedPolygon(simplified)
             return makeStroke(from: tri, ink: stroke.ink, width: width, opacity: opacity)
         }
 
-        if simplified.count == 4 {
-            // If angles are near 90° and roughly axis-aligned, snap to crisp rectangle.
+        if simplified.count == 4 && circularity < 0.88 {
             if isNearlyAxisAlignedRect(simplified) {
                 let rectCorners = [
                     CGPoint(x: box.minX, y: box.minY),
@@ -348,13 +347,49 @@ enum PenGestures {
                               width: width, opacity: opacity)
         }
 
-        // Soft fallback to ellipse if moderately round.
-        if stdDev < 0.24 && min(rx, ry) >= 12 {
-            let ellipsePts = makeEllipsePoints(center: CGPoint(x: cx, y: cy), rx: rx, ry: ry, segments: 64)
+        // Smooth circle / ellipse
+        if stdDev < 0.22 && min(rx, ry) >= 10 {
+            let aspect = rx / ry
+            let finalRX: CGFloat
+            let finalRY: CGFloat
+            if aspect > 0.78 && aspect < 1.28 {
+                let r = (rx + ry) / 2
+                finalRX = r; finalRY = r
+            } else {
+                finalRX = rx; finalRY = ry
+            }
+            let ellipsePts = makeEllipsePoints(center: CGPoint(x: cx, y: cy), rx: finalRX, ry: finalRY, segments: 64)
             return makeStroke(from: ellipsePts, ink: stroke.ink, width: width, opacity: opacity)
         }
 
         return nil
+    }
+
+    private static func mergeCollinearVertices(_ verts: [CGPoint], angleTolerance: CGFloat = 0.35) -> [CGPoint] {
+        var current = verts
+        var changed = true
+        while changed && current.count > 3 {
+            changed = false
+            var next: [CGPoint] = []
+            for i in 0..<current.count {
+                let prev = current[(i - 1 + current.count) % current.count]
+                let curr = current[i]
+                let after = current[(i + 1) % current.count]
+                let v1 = CGPoint(x: curr.x - prev.x, y: curr.y - prev.y)
+                let v2 = CGPoint(x: after.x - curr.x, y: after.y - curr.y)
+                let l1 = max(hypot(v1.x, v1.y), 0.001)
+                let l2 = max(hypot(v2.x, v2.y), 0.001)
+                let dot = min(1, max(-1, (v1.x * v2.x + v1.y * v2.y) / (l1 * l2)))
+                let turn = acos(dot)
+                if turn < angleTolerance {
+                    changed = true
+                } else {
+                    next.append(curr)
+                }
+            }
+            current = next
+        }
+        return current
     }
 
     // MARK: - Stroke builders
