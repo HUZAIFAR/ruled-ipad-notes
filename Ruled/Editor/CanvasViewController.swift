@@ -1294,7 +1294,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     }
 
     /// Call when a write of this note failed: everything is written again on
-    /// the next save.
+    /// the next save. (Failed ink writes are noticed here already.)
     func saveDidFail() {
         markUnsaved(.all)
     }
@@ -1328,7 +1328,11 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                               pageCount: model.pageCount,
                               for: noteID,
                               stickies: stickyOverlay.notes,
-                              pdfPageMap: model.pdfPageMap)
+                              pdfPageMap: model.pdfPageMap) { [weak self] saved in
+                // Written again with the next change or save, not in a loop
+                // (the store has already reported the failure).
+                if !saved { self?.unsaved.formUnion([.ink, .stickies]) }
+            }
         } else if layers.contains(.stickies) {
             store.saveStickies(stickyOverlay.notes, for: noteID)
         }
