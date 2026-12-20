@@ -161,6 +161,9 @@ struct NoteCard: View {
 
     private var accessibilityText: String {
         var parts = [note.title, subtitle]
+        if note.hasPDF { parts.append("PDF") }
+        if hasAudio { parts.append("Has audio notes") }
+        if !note.bookmarkedPages.isEmpty { parts.append("Bookmarked") }
         if let sharedWith { parts.append("Shared with \(sharedWith)") }
         return parts.joined(separator: ", ")
     }

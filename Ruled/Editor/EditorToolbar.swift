@@ -164,7 +164,8 @@ struct EditorToolbar: View {
                        alignment: .leading)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Rename note")
+            .accessibilityLabel(model.title)
+            .accessibilityHint("Rename")
         }
     }
 

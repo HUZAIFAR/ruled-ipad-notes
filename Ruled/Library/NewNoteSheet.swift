@@ -75,6 +75,7 @@ struct NewNoteSheet: View {
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(tint.label)
+                            .accessibilityAddTraits(lastColor == tint ? .isSelected : [])
                         }
                     }
 
@@ -87,6 +88,7 @@ struct NewNoteSheet: View {
                                 Button { create(style) } label: { tile(style) }
                                     .buttonStyle(.plain)
                                     .accessibilityLabel("\(style.label) pages")
+                                    .accessibilityAddTraits(style == lastStyle ? .isSelected : [])
                             }
                         }
                     }
