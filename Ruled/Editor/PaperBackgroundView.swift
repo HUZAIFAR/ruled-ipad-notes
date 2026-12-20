@@ -189,6 +189,9 @@ final class PaperBackgroundView: UIView {
             if changed { contentChanges += 1 }
 
             if detailOn {
+                if let shown = slot.detailSpec, shown.source != detailSource(of: content(ofPage: page)) {
+                    slot.clearDetail()
+                }
                 // Keep showing an older detail bitmap until the wanted one is ready.
                 if let want = detailWanted[page], want.key != slot.detailSpec?.key,
                    let image = renderQueue.cache.object(forKey: want.key) {
@@ -339,8 +342,19 @@ final class PaperBackgroundView: UIView {
     /// A detail bitmap: `region` of a page (page-local points) at `scale`.
     struct DetailSpec: Equatable {
         let key: String
+        /// What it shows (see `detailSource(of:)`).
+        let source: String
         let region: CGRect
         let scale: CGFloat
+    }
+
+    /// Identifies what a page's detail bitmap shows, so one made for other
+    /// content (pages inserted or moved, paper style changed) is never reused.
+    private func detailSource(of content: PageContent) -> String {
+        switch content {
+        case .pdf(let pdfPageIndex): return "pdf:\(pdfPageIndex)"
+        case .paper: return "paper:\(style.rawValue):\(paperColor.rawValue):\(paperLineWidth())"
+        }
     }
 
     /// The part of a page on screen, in page-local points.
@@ -569,11 +583,14 @@ final class PaperBackgroundView: UIView {
             guard let detail else { continue }
             guard still else {
                 // Keep what the page shows; decide once the view is still.
-                if let current = slots[page]?.detailSpec { wantedDetail[page] = current }
+                if let current = slots[page]?.detailSpec, current.source == detailSource(of: content) {
+                    wantedDetail[page] = current
+                }
                 nextCheck = min(nextCheck, lastMotion + Self.detailDelay)
                 continue
             }
             if let current = slots[page]?.detailSpec, current.scale == detail,
+               current.source == detailSource(of: content),
                current.region.contains(visibleRegion(ofPage: page).insetBy(dx: 0.5, dy: 0.5)) {
                 wantedDetail[page] = current
                 continue
@@ -587,7 +604,7 @@ final class PaperBackgroundView: UIView {
                       backdrop.renderCost(of: pdfPageIndex) != nil, !heavy || idle,
                       let region = detailRegion(ofPage: page, scale: scale) else { continue }
                 let spec = DetailSpec(key: "\(pdfPageIndex)@\(scale)@\(region.minX),\(region.minY),\(region.width),\(region.height)",
-                                      region: region, scale: scale)
+                                      source: detailSource(of: content), region: region, scale: scale)
                 wantedDetail[page] = spec
                 if !renderQueue.cache.contains(spec.key) {
                     let job = PageRenderQueue.Job(key: spec.key, lane: .full) { [weak backdrop] in
@@ -597,7 +614,7 @@ final class PaperBackgroundView: UIView {
                 }
             } else if case .paper = content, style != .blank, let region = detailRegion(ofPage: page, scale: scale) {
                 let spec = DetailSpec(key: "\(paperKey(scale: scale))@\(region.minX),\(region.minY),\(region.width),\(region.height)",
-                                      region: region, scale: scale)
+                                      source: detailSource(of: content), region: region, scale: scale)
                 wantedDetail[page] = spec
                 if !renderQueue.cache.contains(spec.key) {
                     paperJobs.append(PageRenderQueue.Job(key: spec.key, lane: .preview) {
