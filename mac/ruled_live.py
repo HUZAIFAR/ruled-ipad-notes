@@ -467,7 +467,25 @@ CODEX_INDEX = os.path.expanduser("~/.codex/session_index.jsonl")
 CODEX_DB = os.path.expanduser("~/.codex/state_5.sqlite")
 
 
-def _parse_iso_timestamp(value):
+SESSION_ROWS = 200  # newest rows read from another app's database
+EPOCH_NUMBER = re.compile(r"^\d{9,19}(\.\d+)?$")
+
+
+def _parse_timestamp(value):
+    """A timestamp as an aware datetime: ISO 8601 text, or epoch seconds,
+    milliseconds, microseconds or nanoseconds (as a number or digits)."""
+    if isinstance(value, str) and EPOCH_NUMBER.match(value.strip()):
+        value = float(value.strip())
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        number = float(value)
+        if not number > 0 or number == float("inf"):
+            return None
+        while number > 1e11:  # past the year 5000 in seconds: it's ms, µs or ns
+            number /= 1000.0
+        try:
+            return datetime.datetime.fromtimestamp(number, tz=datetime.timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
     if not isinstance(value, str) or not value.strip():
         return None
     text = value.strip()
@@ -496,53 +514,83 @@ def _project_from_uri(uri):
     return _basename_any_os(path)
 
 
-def _sqlite_ro_uri(path):
-    return pathlib.Path(path).resolve().as_uri() + "?mode=ro"
+class SchemaChanged(Exception):
+    """Another app's database no longer has the tables or columns we read."""
 
 
-def _read_sqlite_rows(db_path, query):
-    """Reads rows from a WAL-mode SQLite DB without ever modifying it.
-    Falls back to a short-lived snapshot copy if read-only WAL/SHM access hits a race."""
-    conn = None
+_logged_once = set()
+
+
+def log_once(key, message):
+    if key not in _logged_once:
+        _logged_once.add(key)
+        log(message)
+
+
+def _is_wal_database(path):
     try:
-        conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=2.0)
-        return conn.execute(query).fetchall()
-    except sqlite3.OperationalError:
-        if conn is not None:
-            try:
-                conn.close()
-            except sqlite3.Error:
-                pass
-            conn = None
-        # Snapshot DB + WAL sidecars into a temp dir so SQLite can read cleanly without touching the live DB.
-        temp_dir = tempfile.mkdtemp(prefix="ruled-db-")
+        with open(path, "rb") as handle:
+            header = handle.read(20)
+    except OSError:
+        return False
+    return header.startswith(b"SQLite format 3\x00") and len(header) == 20 and 2 in (header[18], header[19])
+
+
+def _read_sqlite_rows(db_path, query, params=()):
+    """Rows from another app's SQLite database, which is never written or copied.
+    It's opened read-only. A WAL database closed cleanly has no -wal beside it, and
+    a read-only connection can't make the -shm file it would need, so that one is
+    opened as immutable (anything new is still in its own -wal, never half-written
+    into the main file). A busy database gets a couple of quick retries."""
+    uri = pathlib.Path(db_path).resolve().as_uri() + "?mode=ro"
+    if not os.path.exists(db_path + "-wal") and _is_wal_database(db_path):
+        uri += "&immutable=1"
+    for attempt in range(3):
+        conn = None
         try:
-            base = os.path.basename(db_path)
-            dst = os.path.join(temp_dir, base)
-            shutil.copy2(db_path, dst)
-            for suffix in ("-wal", "-shm"):
-                side = db_path + suffix
-                if os.path.exists(side):
-                    try:
-                        shutil.copy2(side, dst + suffix)
-                    except OSError:
-                        pass
-            conn = sqlite3.connect(dst, timeout=2.0)
-            return conn.execute(query).fetchall()
+            conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+            return conn.execute(query, params).fetchall()
+        except sqlite3.OperationalError as error:
+            text = str(error).lower()
+            if "no such table" in text or "no such column" in text:
+                raise SchemaChanged(str(error))
+            if attempt == 2 or not ("locked" in text or "busy" in text):
+                raise
         finally:
             if conn is not None:
                 try:
                     conn.close()
                 except sqlite3.Error:
                     pass
-                conn = None
-            shutil.rmtree(temp_dir, ignore_errors=True)
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except sqlite3.Error:
-                pass
+        time.sleep(0.15)
+    return []
+
+
+def remove_old_db_copies():
+    """Earlier versions copied Codex and Antigravity databases into ruled-db-*
+    temp folders and could leave them behind; remove ours."""
+    folder = tempfile.gettempdir()
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return
+    for name in names:
+        if not name.startswith("ruled-db-"):
+            continue
+        path = os.path.join(folder, name)
+        try:
+            info = os.lstat(path)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(info.st_mode) or (hasattr(os, "getuid") and info.st_uid != os.getuid()):
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _untitled(dt):
+    """A neutral title for a conversation that has none (never its first message)."""
+    local = dt.astimezone()
+    return "Untitled conversation, %s %d" % (local.strftime("%b"), local.day)
 
 
 def recent_antigravity_sessions(limit=25, days=30):
@@ -554,22 +602,29 @@ def recent_antigravity_sessions(limit=25, days=30):
         rows = _read_sqlite_rows(
             ANTIGRAVITY_DB,
             """
-            SELECT conversation_id, title, preview, last_modified_time, workspace_uris
+            SELECT conversation_id, title, last_modified_time, workspace_uris
             FROM conversation_summaries
             WHERE COALESCE(killed, 0) = 0
               AND (parent_conversation_id IS NULL OR parent_conversation_id = '')
+            ORDER BY last_modified_time DESC
+            LIMIT ?
             """,
+            (SESSION_ROWS,),
         )
+    except SchemaChanged as error:
+        log_once("antigravity-schema", "Antigravity's session list changed shape (%s), so its "
+                                       "sessions aren't listed. Update Ruled Live." % error)
+        return []
     except (sqlite3.Error, OSError, ValueError) as error:
         _noise.log("Couldn't read Antigravity sessions: %s" % error)
         return []
 
     parsed_rows = []
-    for conv_id, title, preview, last_mod, workspace_uris in rows:
+    for conv_id, title, last_mod, workspace_uris in rows:
         session_id = canonical_uuid(conv_id)
         if session_id is None:
             continue
-        dt = _parse_iso_timestamp(last_mod)
+        dt = _parse_timestamp(last_mod)
         if dt is None or dt.timestamp() < cutoff:
             continue
         project = ""
@@ -580,11 +635,9 @@ def recent_antigravity_sessions(limit=25, days=30):
                     project = _project_from_uri(uris[0])
             except (ValueError, RecursionError):
                 pass
-        raw_title = (title or "").strip() if isinstance(title, str) else ""
-        raw_preview = (preview or "").strip() if isinstance(preview, str) else ""
-        display = clean_title(raw_title or raw_preview or "")
-        if display == "Untitled" and project:
-            display = project
+        # Only a real title: the first message (`preview`) is private and never shown.
+        raw_title = title.strip() if isinstance(title, str) else ""
+        display = clean_title(raw_title) if raw_title else _untitled(dt)
         parsed_rows.append((dt.timestamp(), {
             "id": session_id,
             "provider": "antigravity",
@@ -618,7 +671,7 @@ def recent_codex_sessions(limit=25, days=30):
                     continue
                 if isinstance(item.get("thread_name"), str) and item["thread_name"].strip():
                     titles[sid] = item["thread_name"].strip()
-                dt = _parse_iso_timestamp(item.get("updated_at"))
+                dt = _parse_timestamp(item.get("updated_at"))
                 if dt is not None:
                     fallback_times[sid] = dt
     except OSError:
@@ -626,36 +679,41 @@ def recent_codex_sessions(limit=25, days=30):
 
     records = {}
     excluded = set()
+    complete = True  # the database listed every thread, so the index can fill gaps
     if os.path.exists(CODEX_DB):
         try:
-            for conv_id, raw_title, cwd, updated_at, archived in _read_sqlite_rows(
-                CODEX_DB, "SELECT id, title, cwd, updated_at, COALESCE(archived, 0) FROM threads"
-            ):
-                sid = canonical_uuid(conv_id)
-                if sid is None:
-                    continue
-                if archived or _is_temp_path(cwd):
-                    excluded.add(sid)
-                    continue
-                ts = 0.0
-                if isinstance(updated_at, (int, float)):
-                    ts = float(updated_at)
-                    if ts > 1e12:
-                        ts /= 1000.0
-                elif isinstance(updated_at, str):
-                    dt = _parse_iso_timestamp(updated_at)
-                    ts = dt.timestamp() if dt else 0.0
-                if not ts or ts < cutoff:
-                    excluded.add(sid)
-                    continue
-                project = _basename_any_os(cwd)
-                title_line = raw_title.strip().splitlines()[0] if isinstance(raw_title, str) and raw_title.strip() else ""
-                best_title = titles.get(sid) or title_line
-                records[sid] = (ts, best_title, project)
+            rows = _read_sqlite_rows(
+                CODEX_DB,
+                "SELECT id, title, cwd, updated_at, COALESCE(archived, 0) FROM threads "
+                "ORDER BY updated_at DESC LIMIT ?",
+                (SESSION_ROWS,),
+            )
+        except SchemaChanged as error:
+            log_once("codex-schema", "Codex's session list changed shape (%s), so its "
+                                     "sessions aren't listed. Update Ruled Live." % error)
+            return []
         except (sqlite3.Error, OSError, ValueError) as error:
             _noise.log("Couldn't read Codex sessions: %s" % error)
+            rows = []
+        complete = len(rows) < SESSION_ROWS
+        for conv_id, raw_title, cwd, updated_at, archived in rows:
+            sid = canonical_uuid(conv_id)
+            if sid is None:
+                continue
+            if archived or _is_temp_path(cwd):
+                excluded.add(sid)
+                continue
+            dt = _parse_timestamp(updated_at)
+            ts = dt.timestamp() if dt else 0.0
+            if not ts or ts < cutoff:
+                excluded.add(sid)
+                continue
+            project = _basename_any_os(cwd)
+            title_line = raw_title.strip().splitlines()[0] if isinstance(raw_title, str) and raw_title.strip() else ""
+            best_title = titles.get(sid) or title_line
+            records[sid] = (ts, best_title, project)
 
-    for sid, name in titles.items():
+    for sid, name in titles.items() if complete else ():
         if sid in records or sid in excluded:
             continue
         dt = fallback_times.get(sid)
@@ -1800,6 +1858,7 @@ def main():
         log("Ruled Live is already running for %s" % root)
         return 0
     trim_log()
+    remove_old_db_copies()
     if is_default:
         move_old_state(root, state_dir)
 
