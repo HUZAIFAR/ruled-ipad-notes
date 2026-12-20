@@ -25,6 +25,11 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     @Published private(set) var unplayableIDs: Set<UUID> = []
     /// The index entry of the recording in progress (written when recording starts).
     @Published private(set) var activeRecordingID: UUID?
+    /// Playback paused by the user, an interruption or unplugged headphones.
+    @Published private(set) var isPlaybackPaused = false
+    /// Shown in the editor until tapped when a recording stopped on its own
+    /// (phone call, Siri, audio services reset, encoder failure).
+    @Published private(set) var notice: String?
     let clock = AudioNotesClock()
     private var recordingElapsed: TimeInterval {
         get { clock.recordingElapsed }
@@ -36,7 +41,23 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     }
 
     /// Whether the editor shows the audio status pill.
-    var showsStatusPill: Bool { isRecording }
+    var showsStatusPill: Bool { isRecording || notice != nil }
+
+    func clearNotice() {
+        notice = nil
+    }
+
+    /// Finalizes a recording the user didn't stop and tells them it ended.
+    private func stopRecordingUnexpectedly(_ reason: String) {
+        guard isRecording else { return }
+        let fileName = activeFileName
+        stopRecording()
+        if let title = recordings.first(where: { $0.fileName == fileName })?.title {
+            notice = "\(reason) “\(title)” was saved."
+        } else {
+            notice = reason
+        }
+    }
 
     private var recorder: AVAudioRecorder?
     private var activeFileName: String?
@@ -67,30 +88,38 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
                        name: UIApplication.willTerminateNotification, object: nil)
     }
 
+    /// A call, Siri or another app took the audio session: the system has
+    /// already paused the recorder, so finish the file cleanly (it stays
+    /// playable) and say so; pause playback where it is.
     @objc private func handleInterruption(_ note: Notification) {
         guard let info = note.userInfo,
               let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
               let type = AVAudioSession.InterruptionType(rawValue: raw),
               type == .began else { return }
-        DispatchQueue.main.async {
-            if self.isRecording { self.stopRecording() }
-            if self.playingID != nil { self.stopPlayback() }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.stopRecordingUnexpectedly("Recording stopped by a call or another app.")
+            if self.playingID != nil { self.pausePlayback() }
         }
     }
 
+    /// Headphones unplugged: recording carries on with the built-in mic;
+    /// playback pauses instead of suddenly playing out loud.
     @objc private func handleRouteChange(_ note: Notification) {
         guard let info = note.userInfo,
               let raw = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
               AVAudioSession.RouteChangeReason(rawValue: raw) == .oldDeviceUnavailable else { return }
-        DispatchQueue.main.async {
-            if self.playingID != nil { self.stopPlayback() }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.playingID != nil else { return }
+            self.pausePlayback()
         }
     }
 
     @objc private func handleMediaReset(_ note: Notification) {
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
             self.isRequestingPermission = false
-            if self.isRecording { self.stopRecording() }
+            self.stopRecordingUnexpectedly("Recording stopped because the audio system restarted.")
             if self.playingID != nil { self.stopPlayback() }
         }
     }
@@ -299,6 +328,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
             }
             recorder = rec
             activeFileName = fileName
+            notice = nil
             let entry = AudioRecording(title: nextRecordingTitle(), fileName: fileName, created: Date(), duration: 0)
             recordings.insert(entry, at: 0)
             activeRecordingID = entry.id
@@ -331,12 +361,14 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         recordingElapsed = 0
     }
 
+    /// Plays a recording, or pauses/resumes the one already loaded.
     func togglePlayback(_ recording: AudioRecording) {
         isRequestingPermission = false
         if playingID == recording.id {
-            stopPlayback()
+            if isPlaybackPaused { resumePlayback() } else { pausePlayback() }
             return
         }
+        if playingID != nil { stopPlayback() }
         // Never end a recording as a side effect of tapping Play.
         guard !isRecording else { return }
         errorMessage = nil
@@ -356,6 +388,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
             }
             player = p
             playingID = recording.id
+            isPlaybackPaused = false
             playbackDuration = max(p.duration, recording.duration)
             playbackTime = 0
             startTimer()
@@ -370,10 +403,31 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         playbackTime = player.currentTime
     }
 
+    func pausePlayback() {
+        guard let player, playingID != nil, !isPlaybackPaused else { return }
+        player.pause()
+        playbackTime = player.currentTime
+        isPlaybackPaused = true
+        if !isRecording { stopTimer() }
+    }
+
+    func resumePlayback() {
+        guard let player, playingID != nil, isPlaybackPaused, !isRecording else { return }
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        guard player.play() else {
+            errorMessage = "Couldn’t play this recording."
+            return
+        }
+        isPlaybackPaused = false
+        startTimer()
+    }
+
     func stopPlayback() {
         player?.stop()
         player = nil
         playingID = nil
+        isPlaybackPaused = false
         playbackTime = 0
         playbackDuration = 0
         if !isRecording {
@@ -399,31 +453,30 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     }
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        DispatchQueue.main.async { self.stopPlayback() }
+        DispatchQueue.main.async { [weak self, weak player] in
+            guard let self, player === self.player else { return }
+            self.stopPlayback()
+        }
     }
 
     func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
             self.stopPlayback()
             self.errorMessage = "Couldn’t play this recording."
         }
     }
 
     func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
-        DispatchQueue.main.async {
-            if self.isRecording {
-                self.stopRecording()
-            }
-            if !flag {
-                self.errorMessage = "Recording ended unexpectedly."
-            }
+        DispatchQueue.main.async { [weak self] in
+            // After a user stop, isRecording is already false and this is a no-op.
+            self?.stopRecordingUnexpectedly(flag ? "Recording stopped." : "Recording ended unexpectedly.")
         }
     }
 
     func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: Error?) {
-        DispatchQueue.main.async {
-            if self.isRecording { self.stopRecording() }
-            self.errorMessage = "Recording encountered an encoding error."
+        DispatchQueue.main.async { [weak self] in
+            self?.stopRecordingUnexpectedly("Recording stopped: the audio couldn’t be encoded.")
         }
     }
 
@@ -523,23 +576,33 @@ struct AudioStatusPill: View {
     let onTap: () -> Void
 
     var body: some View {
-        Button(action: onTap) {
+        Button {
+            if !audio.isRecording { audio.clearNotice() }
+            onTap()
+        } label: {
             HStack(spacing: 6) {
-                Circle().fill(Color.white).frame(width: 8, height: 8)
-                Text("Recording audio")
-                    .font(.system(size: 13.5, weight: .semibold))
-                RecordingElapsedText(clock: audio.clock)
-                    .font(.system(size: 13.5, weight: .semibold).monospacedDigit())
-                Text("· Tap to view")
-                    .font(.system(size: 13.5, weight: .semibold))
+                if audio.isRecording {
+                    Circle().fill(Color.white).frame(width: 8, height: 8)
+                    Text("Recording audio")
+                    RecordingElapsedText(clock: audio.clock)
+                        .monospacedDigit()
+                    Text("· Tap to view")
+                } else if let notice = audio.notice {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                    Text(notice)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
             }
+            .font(.system(size: 13.5, weight: .semibold))
             .foregroundStyle(.white)
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .background(Capsule().fill(Color.red))
+            .background(Capsule().fill(audio.isRecording ? Color.red : Color.orange))
             .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
         }
         .buttonStyle(.plain)
+        .accessibilityHint(audio.isRecording ? "Opens audio notes" : "Dismisses this message and opens audio notes")
     }
 }
 
@@ -581,6 +644,13 @@ struct AudioNotesPanel: View {
                 }
             }
 
+            if let notice = audio.notice {
+                Text(notice)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             if let error = audio.errorMessage {
                 Text(error)
                     .font(.footnote)
@@ -604,12 +674,14 @@ struct AudioNotesPanel: View {
                             let unplayable = audio.unplayableIDs.contains(rec.id)
                             VStack(spacing: 6) {
                                 HStack(spacing: 10) {
+                                    let showPause = playing && !audio.isPlaybackPaused
                                     Button { audio.togglePlayback(rec) } label: {
-                                        Image(systemName: playing ? "stop.circle.fill" : "play.circle.fill")
+                                        Image(systemName: showPause ? "pause.circle.fill" : "play.circle.fill")
                                             .font(.system(size: 26))
                                             .foregroundStyle(Color.accentColor)
                                     }
                                     .buttonStyle(.plain)
+                                    .accessibilityLabel(showPause ? "Pause \(rec.title)" : "Play \(rec.title)")
                                     .disabled(audio.isRecording || inProgress || unplayable)
 
                                     VStack(alignment: .leading, spacing: 2) {
