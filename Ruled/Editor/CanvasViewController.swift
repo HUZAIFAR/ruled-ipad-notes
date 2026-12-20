@@ -1,8 +1,10 @@
 import Combine
+import ImageIO
 import PencilKit
 import PhotosUI
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
+import UniformTypeIdentifiers
 
 /// One PencilKit canvas for the whole note. It scrolls and zooms itself; the
 /// lined paper or PDF pages are drawn by `PaperBackgroundView` behind the ink,
@@ -920,7 +922,12 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         present(picker, animated: true)
     }
 
-    func insertImage(_ image: UIImage) {
+    /// Longest side, in pixels, of an inserted picture: plenty for a note, and
+    /// a 48 MP photo would otherwise take about 190 MB once decoded.
+    static let maxImagePixels: CGFloat = 2048
+
+    func insertImage(_ picked: UIImage) {
+        let image = Self.boundedImage(picked)
         if model.annotationsHidden { model.annotationsHidden = false }
         if model.imagesHidden { model.imagesHidden = false }
         let id = UUID()
@@ -1277,16 +1284,17 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         let newBoxes = duplicated(textOverlay.boxes, page: \.pageIndex,
                                   copy: { var d = $0; d.id = UUID(); d.pageIndex = index + 1; return d },
                                   shift: { var d = $0; d.pageIndex += 1; return d })
+        let sourcePictures = imagesDisplay.items.contains { $0.pageIndex == index } ? imagesDisplay.cachedImages : [:]
         let newImages = duplicated(imagesDisplay.items, page: \.pageIndex,
                                    copy: { img in
                                        let dupID = UUID()
                                        let dupFile = "\(dupID.uuidString).png"
                                        sessionImageFiles.insert(dupFile)
-                                       if let cached = imagesDisplay.cachedImages[img.id] {
-                                           imagesDisplay.cacheImage(cached, for: dupID)
-                                           model.store.writePageImageData(cached, fileName: dupFile, for: model.noteID)
-                                       } else {
-                                           model.store.copyPageImage(from: img.fileName, to: dupFile, for: model.noteID)
+                                       // A byte copy on the store's queue (after any pending write of
+                                       // the original); the picture is shown until the copy lands.
+                                       model.store.copyPageImage(from: img.fileName, to: dupFile, for: model.noteID)
+                                       if let picture = sourcePictures[img.id] {
+                                           imagesDisplay.cacheImage(picture, for: dupID)
                                        }
                                        var d = img; d.id = dupID; d.fileName = dupFile; d.pageIndex = index + 1
                                        return d
@@ -1586,13 +1594,59 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 extension CanvasViewController: PHPickerViewControllerDelegate {
     func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
         picker.dismiss(animated: true)
-        guard let provider = results.first?.itemProvider,
-              provider.canLoadObject(ofClass: UIImage.self) else { return }
-        provider.loadObject(ofClass: UIImage.self) { [weak self] obj, _ in
-            guard let image = obj as? UIImage else { return }
+        guard let provider = results.first?.itemProvider else { return }
+        let type = UTType.image.identifier
+        guard provider.hasItemConformingToTypeIdentifier(type) else { return }
+        // The photo is read at most 2048 px on its longest side straight from
+        // its file (upright), so the full-size photo is never decoded.
+        let deliver: (UIImage?) -> Void = { [weak self] image in
             DispatchQueue.main.async {
-                self?.insertImage(image)
+                guard let self else { return }
+                if let image {
+                    self.insertImage(image)
+                } else {
+                    self.model.showToast("Couldn't add that image")
+                }
             }
+        }
+        provider.loadFileRepresentation(forTypeIdentifier: type) { url, _ in
+            // The file only exists during this call.
+            if let url, let image = Self.downsampledImage(CGImageSourceCreateWithURL(url as CFURL, nil)) {
+                deliver(image)
+                return
+            }
+            provider.loadDataRepresentation(forTypeIdentifier: type) { data, _ in
+                deliver(Self.downsampledImage(data.flatMap { CGImageSourceCreateWithData($0 as CFData, nil) }))
+            }
+        }
+    }
+
+    /// The image in `source`, upright and at most `maxImagePixels` on its
+    /// longest side, decoded without ever holding the full-size bitmap.
+    static func downsampledImage(_ source: CGImageSource?) -> UIImage? {
+        guard let source else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true, // applies the EXIF orientation
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxImagePixels,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: cgImage)
+    }
+
+    /// `image` redrawn upright at most `maxImagePixels` on its longest side,
+    /// for images that didn't come through `downsampledImage`.
+    static func boundedImage(_ image: UIImage) -> UIImage {
+        let pixels = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
+        let longest = max(pixels.width, pixels.height)
+        guard longest > maxImagePixels || image.imageOrientation != .up, longest > 0 else { return image }
+        let factor = min(1, maxImagePixels / longest)
+        let size = CGSize(width: (pixels.width * factor).rounded(), height: (pixels.height * factor).rounded())
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: size))
         }
     }
 }
