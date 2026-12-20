@@ -42,6 +42,34 @@ final class StickyNotesOverlay: UIView {
         super.init(frame: .zero)
         backgroundColor = .clear
         autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        OverlayKeyboard.startTracking()
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(keyboardWillChange(_:)),
+                       name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
+        nc.addObserver(self, selector: #selector(keyboardWillHide(_:)),
+                       name: UIResponder.keyboardWillHideNotification, object: nil)
+    }
+
+    // MARK: Keyboard avoidance
+
+    @objc private func keyboardWillChange(_ note: Notification) {
+        DispatchQueue.main.async { [weak self] in self?.revealEditingNote() }
+    }
+
+    @objc private func keyboardWillHide(_ note: Notification) {
+        guard window != nil else { return }
+        OverlayKeyboard.settle(canvasView)  // no-op unless we scrolled past the end
+    }
+
+    /// Scrolls the canvas so the note being edited (or, for a tall note, the
+    /// line with the caret) isn't under the keyboard.
+    private func revealEditingNote() {
+        guard window != nil, let view = views.values.first(where: { $0.isEditingText }) else { return }
+        let covered = OverlayKeyboard.obstruction(in: self)
+        guard covered > 0 else { return }
+        let available = bounds.height - covered - 48
+        let target = view.frame.height <= available ? view.frame : view.caretRect(in: self)
+        OverlayKeyboard.reveal(target, in: self, canvas: canvasView)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -267,6 +295,7 @@ final class StickyNotesOverlay: UIView {
     // MARK: Text-editing sessions (one undo step per session)
 
     private func beginTextSession() {
+        DispatchQueue.main.async { [weak self] in self?.revealEditingNote() }
         guard !isApplyingExternalState, textSessionBefore == nil else { return }
         textSessionBefore = notes
     }
@@ -291,6 +320,9 @@ final class StickyNotesOverlay: UIView {
 
     private func updateText(_ id: UUID, title: String, text: String) {
         guard !isApplyingExternalState, let i = notes.firstIndex(where: { $0.id == id }) else { return }
+        if let view = views[id], OverlayKeyboard.obstruction(in: self) > 0 {
+            OverlayKeyboard.reveal(view.caretRect(in: self), in: self, canvas: canvasView)
+        }
         notes[i].title = title
         notes[i].text = text
         notes[i].modified = Date()
@@ -643,6 +675,15 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
     }
     var currentTitle: String { titleField.text ?? "" }
     var currentBody: String { bodyView.text ?? "" }
+
+    /// The caret's line in `container` coordinates (the whole note if unknown).
+    func caretRect(in container: UIView) -> CGRect {
+        let input: (UIView & UITextInput)? = titleField.isFirstResponder ? titleField : bodyView
+        guard let input, let end = input.selectedTextRange?.end else { return convert(bounds, to: container) }
+        let caret = input.caretRect(for: end)
+        guard caret.origin.x.isFinite, caret.origin.y.isFinite else { return convert(bounds, to: container) }
+        return input.convert(caret.insetBy(dx: 0, dy: -4), to: container)
+    }
 
     // MARK: Actions
 

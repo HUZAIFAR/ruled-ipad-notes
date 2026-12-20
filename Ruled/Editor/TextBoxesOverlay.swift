@@ -70,6 +70,35 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         super.init(frame: .zero)
         backgroundColor = .clear
         autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        OverlayKeyboard.startTracking()
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(keyboardWillChange(_:)),
+                       name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
+        nc.addObserver(self, selector: #selector(keyboardWillHide(_:)),
+                       name: UIResponder.keyboardWillHideNotification, object: nil)
+    }
+
+    // MARK: Keyboard avoidance
+
+    @objc private func keyboardWillChange(_ note: Notification) {
+        // OverlayKeyboard's own observer was registered first, so its frame is current.
+        DispatchQueue.main.async { [weak self] in self?.revealEditingBox() }
+    }
+
+    @objc private func keyboardWillHide(_ note: Notification) {
+        guard window != nil else { return }
+        OverlayKeyboard.settle(canvasView)  // no-op unless we scrolled past the end
+    }
+
+    /// Scrolls the canvas so the box being edited (or, for a tall box, the
+    /// line with the caret) isn't under the keyboard.
+    private func revealEditingBox() {
+        guard window != nil, let id = activeID, let view = views[id], view.isEditingText else { return }
+        let covered = OverlayKeyboard.obstruction(in: self)
+        guard covered > 0 else { return }
+        let available = bounds.height - covered - 48
+        let target = view.frame.height <= available ? view.frame : view.caretRect(in: self)
+        OverlayKeyboard.reveal(target, in: self, canvas: canvasView)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -350,6 +379,7 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
     }
 
     private func activate(_ id: UUID) {
+        DispatchQueue.main.async { [weak self] in self?.revealEditingBox() }
         if activeID != id {
             endSession()
             beginSession(before: boxes, actionName: "Edit Text Box")
@@ -375,6 +405,9 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         guard !isApplyingExternalState,
               let i = boxes.firstIndex(where: { $0.id == id }), boxes[i].text != text else { return }
         boxes[i].text = text
+        if let view = views[id], OverlayKeyboard.obstruction(in: self) > 0 {
+            OverlayKeyboard.reveal(view.caretRect(in: self), in: self, canvas: canvasView)
+        }
         scheduleTextSave()
     }
 
@@ -637,6 +670,14 @@ private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteracti
 
     var isEditingText: Bool { textView.isFirstResponder }
     var currentText: String { textView.text ?? "" }
+
+    /// The caret's line in `container` coordinates (the whole box if unknown).
+    func caretRect(in container: UIView) -> CGRect {
+        guard let end = textView.selectedTextRange?.end else { return convert(bounds, to: container) }
+        let caret = textView.caretRect(for: end)
+        guard caret.origin.x.isFinite, caret.origin.y.isFinite else { return convert(bounds, to: container) }
+        return textView.convert(caret.insetBy(dx: 0, dy: -4), to: container)
+    }
 
     /// The toolbar or a handle at `point`, if the editing chrome is showing.
     func chromeHitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {

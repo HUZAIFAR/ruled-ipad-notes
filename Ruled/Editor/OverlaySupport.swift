@@ -59,3 +59,72 @@ final class OverlayRasterScheduler {
         settledZoom = -1
     }
 }
+
+/// Scrolls the canvas so the text box or sticky note being edited isn't
+/// hidden behind the on-screen keyboard. Works purely through the canvas's
+/// content offset (the canvas has no bottom inset to grow), going past the
+/// normal scroll limit only as far as needed and settling back when the
+/// keyboard goes away.
+enum OverlayKeyboard {
+    /// Latest docked keyboard frame in screen coordinates (`.zero` when hidden,
+    /// floating, undocked or a hardware keyboard's small bar off the bottom).
+    private(set) static var frameInScreen: CGRect = .zero
+    private static var observers: [NSObjectProtocol] = []
+
+    /// Starts tracking keyboard frames (idempotent).
+    static func startTracking() {
+        guard observers.isEmpty else { return }
+        let nc = NotificationCenter.default
+        observers.append(nc.addObserver(forName: UIResponder.keyboardWillChangeFrameNotification,
+                                        object: nil, queue: .main) { note in
+            frameInScreen = dockedFrame(from: note)
+        })
+        observers.append(nc.addObserver(forName: UIResponder.keyboardWillHideNotification,
+                                        object: nil, queue: .main) { _ in
+            frameInScreen = .zero
+        })
+    }
+
+    private static func dockedFrame(from note: Notification) -> CGRect {
+        guard let frame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue,
+              let screen = (note.object as? UIScreen) ?? activeScreen() else { return .zero }
+        // A floating/undocked keyboard doesn't reach the bottom edge; nothing to avoid.
+        guard frame.height > 0, frame.maxY >= screen.bounds.maxY - 1 else { return .zero }
+        return frame
+    }
+
+    private static func activeScreen() -> UIScreen? {
+        UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.screen }
+            .first
+    }
+
+    /// Height of `overlay`'s area covered by the keyboard.
+    static func obstruction(in overlay: UIView) -> CGFloat {
+        guard frameInScreen.height > 0, let screen = overlay.window?.screen else { return 0 }
+        let local = overlay.convert(frameInScreen, from: screen.coordinateSpace)
+        return max(0, overlay.bounds.maxY - max(local.minY, overlay.bounds.minY))
+    }
+
+    /// Scrolls `canvas` so `rect` (in `overlay` coordinates, which share the
+    /// canvas's frame) sits above the keyboard with a small margin.
+    static func reveal(_ rect: CGRect, in overlay: UIView, canvas: UIScrollView, margin: CGFloat = 24) {
+        let covered = obstruction(in: overlay)
+        guard covered > 0, rect.height.isFinite, rect.width.isFinite else { return }
+        let visibleBottom = overlay.bounds.maxY - covered
+        var delta = rect.maxY + margin - visibleBottom
+        guard delta > 1 else { return }
+        delta = min(delta, max(0, rect.minY - margin))  // never push the top out of view
+        guard delta > 1 else { return }
+        let maxNormal = max(0, canvas.contentSize.height - canvas.bounds.height + canvas.adjustedContentInset.bottom)
+        let target = min(canvas.contentOffset.y + delta, maxNormal + covered)
+        canvas.setContentOffset(CGPoint(x: canvas.contentOffset.x, y: target), animated: true)
+    }
+
+    /// After the keyboard hides, return from any overscroll `reveal` needed.
+    static func settle(_ canvas: UIScrollView) {
+        let maxNormal = max(0, canvas.contentSize.height - canvas.bounds.height + canvas.adjustedContentInset.bottom)
+        guard canvas.contentOffset.y > maxNormal + 0.5 else { return }
+        canvas.setContentOffset(CGPoint(x: canvas.contentOffset.x, y: maxNormal), animated: true)
+    }
+}
