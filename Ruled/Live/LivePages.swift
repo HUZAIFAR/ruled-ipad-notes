@@ -8,8 +8,11 @@ enum LivePages {
     /// Bump when page images change for the same ink, so every page is sent again.
     static let renderVersion: UInt64 = 1
 
-    /// Fingerprints keyed by page number (1-based).
-    static func fingerprints(of drawing: PKDrawing, pageCount: Int, style: PaperStyle) -> [Int: String] {
+    /// Fingerprints keyed by page number (1-based). Fast-path: skips overlay
+    /// hashing completely when the note has no text boxes or inserted images.
+    static func fingerprints(of drawing: PKDrawing, pageCount: Int, style: PaperStyle,
+                             textBoxes: [PageTextBox] = [],
+                             pageImages: [PageImage] = []) -> [Int: String] {
         guard pageCount > 0 else { return [:] }
         // Hash the drawing in the form it's saved in. Fresh ink carries more
         // precision than the saved copy, and a note that's closed and opened
@@ -32,6 +35,25 @@ enum LivePages {
             let strokeHash = hash(stroke, light: light)
             for page in first...last where bounds.intersects(PageLayout.pageRect(page)) {
                 hashes[page].add(strokeHash)
+            }
+        }
+        if !textBoxes.isEmpty {
+            for box in textBoxes where box.pageIndex >= 0 && box.pageIndex < pageCount {
+                hashes[box.pageIndex].add(box.id.uuidString)
+                hashes[box.pageIndex].add(box.x); hashes[box.pageIndex].add(box.y)
+                hashes[box.pageIndex].add(box.width); hashes[box.pageIndex].add(box.height)
+                hashes[box.pageIndex].add(box.text)
+                hashes[box.pageIndex].add(box.fontSize)
+                hashes[box.pageIndex].add(box.color.rawValue)
+                hashes[box.pageIndex].add(box.background.rawValue)
+                hashes[box.pageIndex].add(UInt64((box.isBold ? 1 : 0) | (box.isItalic ? 2 : 0)))
+            }
+        }
+        if !pageImages.isEmpty {
+            for img in pageImages where img.pageIndex >= 0 && img.pageIndex < pageCount {
+                hashes[img.pageIndex].add(img.id.uuidString)
+                hashes[img.pageIndex].add(img.x); hashes[img.pageIndex].add(img.y)
+                hashes[img.pageIndex].add(img.width); hashes[img.pageIndex].add(img.height)
             }
         }
         var result: [Int: String] = [:]

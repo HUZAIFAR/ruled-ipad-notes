@@ -16,6 +16,10 @@ struct LiveSnapshot {
     let editedAt: Date
     var pdfURL: URL? = nil
     var pdfPageMap: [Int?]? = nil
+    var textBoxes: [PageTextBox] = []
+    var pageImages: [PageImage] = []
+    var cachedImages: [UUID: UIImage] = [:]
+    var overlayVersion: Int = 0
 }
 
 /// Where Live gets the open note from: the editor.
@@ -217,6 +221,7 @@ final class LiveShareService: ObservableObject {
         let editedAt: Date
         let pageCount: Int
         let style: PaperStyle
+        let overlayVersion: Int
     }
     private var retryDelay: TimeInterval = 2
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
@@ -503,14 +508,17 @@ final class LiveShareService: ObservableObject {
             }
             let stored = hello.fields["pages"] as? [String: String] ?? [:]
             let drawing = snapshot.drawing, pageCount = snapshot.pageCount, style = snapshot.style
+            let textBoxes = snapshot.textBoxes, pageImages = snapshot.pageImages
             let key = FingerprintKey(noteID: snapshot.noteID, editedAt: snapshot.editedAt,
-                                     pageCount: pageCount, style: style)
+                                     pageCount: pageCount, style: style,
+                                     overlayVersion: snapshot.overlayVersion)
             let fingerprints: [Int: String]
             if let cached = fingerprintCache, cached.key == key {
                 fingerprints = cached.fingerprints
             } else {
                 fingerprints = await Task.detached(priority: .userInitiated) {
-                    LivePages.fingerprints(of: drawing, pageCount: pageCount, style: style)
+                    LivePages.fingerprints(of: drawing, pageCount: pageCount, style: style,
+                                           textBoxes: textBoxes, pageImages: pageImages)
                 }.value
                 fingerprintCache = (key, fingerprints)
             }
@@ -553,11 +561,16 @@ final class LiveShareService: ObservableObject {
         let drawing = snapshot.drawing, style = snapshot.style
         let paperColor = snapshot.paperColor
         let pdfURL = snapshot.pdfURL
+        let textBoxes = snapshot.textBoxes
+        let pageImages = snapshot.pageImages
+        let cachedImages = snapshot.cachedImages
         let idx = page - 1
         let pdfPageIndex: Int? = (pdfURL != nil && snapshot.pdfPageMap != nil && idx >= 0 && idx < snapshot.pdfPageMap!.count) ? snapshot.pdfPageMap![idx] : nil
         let png = await Task.detached(priority: .userInitiated) {
             NoteExporter.pagePNG(idx, of: drawing, style: style, paperColor: paperColor,
-                                 pdfURL: pdfURL, pdfPageIndex: pdfPageIndex)
+                                 pdfURL: pdfURL, pdfPageIndex: pdfPageIndex,
+                                 textBoxes: textBoxes, pageImages: pageImages,
+                                 cachedImages: cachedImages)
         }.value
         let reply = try await connection.request(["type": "page", "index": page, "fingerprint": fingerprint],
                                                  payload: png, timeout: 20)

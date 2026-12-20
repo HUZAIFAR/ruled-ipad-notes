@@ -209,9 +209,13 @@ enum NoteExporter {
     }
 
     /// One page as a PNG, exactly as the PNG export draws it (used by Live).
+    /// When `textBoxes` and `pageImages` are empty, takes the zero-overhead fast path.
     static func pagePNG(_ index: Int, of drawing: PKDrawing, style: PaperStyle,
                         paperColor: PaperColor = .white,
                         pdfURL: URL? = nil, pdfPageIndex: Int? = nil,
+                        textBoxes: [PageTextBox] = [],
+                        pageImages: [PageImage] = [],
+                        cachedImages: [UUID: UIImage] = [:],
                         scale: CGFloat = pngScale) -> Data {
         let format = UIGraphicsImageRendererFormat()
         format.scale = scale
@@ -220,10 +224,35 @@ enum NoteExporter {
         let renderer = UIGraphicsImageRenderer(size: PageLayout.pageSize, format: format)
         let rect = PageLayout.pageRect(index)
         let inked: Set<Int> = drawing.strokes.contains { $0.renderBounds.intersects(rect) } ? [index] : []
+        let pageTexts = textBoxes.isEmpty ? [] : textBoxes.filter { $0.pageIndex == index }
+        let pageImgs = pageImages.isEmpty ? [] : pageImages.filter { $0.pageIndex == index }
         return renderer.pngData { ctx in
-            drawPage(index, of: drawing, style: style, paperColor: paperColor,
-                     pdfURL: pdfURL, pdfPageIndex: pdfPageIndex,
-                     stickies: [], inked: inked, in: ctx.cgContext, inkScale: scale)
+            if let pdfURL, let pdfPageIndex {
+                ctx.cgContext.setFillColor(paperColor.uiColor.cgColor)
+                ctx.cgContext.fill(CGRect(origin: .zero, size: PageLayout.pageSize))
+                PDFBackdrop.drawDirect(pageIndex: pdfPageIndex, from: pdfURL, in: ctx.cgContext)
+            } else {
+                PaperRenderer.drawPaper(in: ctx.cgContext, style: style, color: paperColor)
+            }
+            if !pageImgs.isEmpty {
+                UIGraphicsPushContext(ctx.cgContext)
+                for img in pageImgs {
+                    if let ui = cachedImages[img.id] {
+                        ui.draw(in: CGRect(x: img.x, y: img.y, width: img.width, height: img.height))
+                    }
+                }
+                UIGraphicsPopContext()
+            }
+            if inked.contains(index) {
+                var ink: UIImage?
+                UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+                    ink = drawing.image(from: rect, scale: scale)
+                }
+                ink?.draw(in: CGRect(origin: .zero, size: PageLayout.pageSize))
+            }
+            for box in pageTexts {
+                box.drawInExportContext(ctx.cgContext)
+            }
         }
     }
 

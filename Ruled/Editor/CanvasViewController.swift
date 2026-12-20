@@ -33,6 +33,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private var saveWork: DispatchWorkItem?
     private var lastPencilTap = Date.distantPast
     private var lastEdit = Date()
+    private var overlayVersion = 0
 
     /// Previous stroke snapshot used to detect single-stroke natural pen gestures
     /// (Scribble to Erase, Circle to Lasso, Hold to Snap Shape).
@@ -106,8 +107,10 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             guard let self else { return }
             self.imagesDisplay.setItems(items)
             self.model.imageCount = items.count
+            self.overlayVersion &+= 1
             self.model.store.savePageImages(items, for: self.model.noteID)
             self.scheduleSave()
+            LiveShareService.shared.noteDidChange()
         }
         imagesEditOverlay.onDelete = { [weak self] removed in
             guard let self else { return }
@@ -120,8 +123,10 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         textOverlay.setBoxes(model.initialTextBoxes)
         textOverlay.onChange = { [weak self] items in
             guard let self else { return }
+            self.overlayVersion &+= 1
             self.model.store.saveTextBoxes(items, for: self.model.noteID)
             self.scheduleSave()
+            LiveShareService.shared.noteDidChange()
         }
         view.addSubview(textOverlay)
 
@@ -615,10 +620,12 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         imagesDisplay.setItems(list)
         imagesEditOverlay.setItems(list)
         model.imageCount = list.count
+        overlayVersion &+= 1
         model.store.savePageImages(list, for: model.noteID)
         model.arrangingImages = true
         model.showToast("Drag to place image")
         scheduleSave()
+        LiveShareService.shared.noteDidChange()
     }
 
     func addTextBox() {
@@ -1152,7 +1159,11 @@ extension CanvasViewController: LiveNoteSource {
                             currentPage: max(1, min(model.currentPage, model.pageCount)),
                             editedAt: lastEdit,
                             pdfURL: model.pdfURL,
-                            pdfPageMap: model.pdfPageMap)
+                            pdfPageMap: model.pdfPageMap,
+                            textBoxes: textOverlay.boxes,
+                            pageImages: imagesDisplay.items,
+                            cachedImages: imagesDisplay.items.isEmpty ? [:] : imagesDisplay.cachedImages,
+                            overlayVersion: overlayVersion)
     }
 }
 

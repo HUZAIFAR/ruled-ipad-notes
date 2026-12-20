@@ -9,6 +9,7 @@ final class PageImagesDisplayView: UIView {
 
     private(set) var items: [PageImage] = []
     private var cache: [UUID: UIImage] = [:]
+    var cachedImages: [UUID: UIImage] { cache }
 
     var areHidden = false {
         didSet { isHidden = areHidden }
