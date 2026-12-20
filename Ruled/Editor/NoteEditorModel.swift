@@ -213,7 +213,8 @@ final class NoteEditorModel: ObservableObject {
         eraserMode = EraserMode(rawValue: defaults.string(forKey: Keys.eraserMode) ?? "") ?? .pixel
         eraserSizeIndex = min(defaults.object(forKey: Keys.eraserSize) as? Int ?? 1, EraserSize.all.count - 1)
         scribbleToErase = defaults.object(forKey: Keys.scribbleToErase) as? Bool ?? true
-        circleToLasso = defaults.object(forKey: Keys.circleToLasso) as? Bool ?? true
+        // Off by default so circling answers/formulas never interrupts writing; toggleable in ••• › Pen Gestures.
+        circleToLasso = defaults.object(forKey: Keys.circleToLasso) as? Bool ?? false
         shapeSnapping = defaults.object(forKey: Keys.shapeSnapping) as? Bool ?? true
         #if targetEnvironment(simulator)
         let fingerDefault = true // the simulator has no Pencil
