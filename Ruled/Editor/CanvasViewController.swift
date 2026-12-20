@@ -1385,6 +1385,43 @@ private final class PassiveTouchObserver: UIGestureRecognizer {
 // MARK: - Catching a coasting scroll
 
 private final class CatchingCanvasView: PKCanvasView {
+    // MARK: Accessibility
+    //
+    // PencilKit builds an accessibility element per stroke: any accessibility
+    // client (VoiceOver, Voice Control, Switch Control, the Accessibility
+    // Inspector) makes it walk every stroke of the note, over and over, on the
+    // main thread; a long note then pins the CPU and stops responding. The
+    // canvas is exposed as one element that takes touches directly instead, so
+    // that tree is never built. Drawing is unaffected.
+
+    override var isAccessibilityElement: Bool {
+        get { true }
+        set {}
+    }
+
+    override var accessibilityLabel: String? {
+        get { "Handwriting canvas" }
+        set {}
+    }
+
+    override var accessibilityTraits: UIAccessibilityTraits {
+        get { .allowsDirectInteraction }
+        set {}
+    }
+
+    override var accessibilityElements: [Any]? {
+        get { nil }
+        set {}
+    }
+
+    override func accessibilityElementCount() -> Int { 0 }
+
+    override func accessibilityElement(at index: Int) -> Any? { nil }
+
+    override func index(ofAccessibilityElement element: Any) -> Int { NSNotFound }
+
+    // MARK: Scrolling
+
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         if event?.type == .touches, isDecelerating {
             stopCoasting()
