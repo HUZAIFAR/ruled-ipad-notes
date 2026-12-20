@@ -20,6 +20,11 @@ final class LibraryExporter: ObservableObject {
 
     @Published private(set) var job: Job?
     @Published var errorMessage: String?
+    /// Set after an export that went through but not completely (notes left
+    /// out, exported without their PDF background, or with a part that
+    /// couldn't be read), for the UI to show once the share sheet is up.
+    /// The UI clears it to nil once shown.
+    @Published var notice: String?
 
     /// Exports a folder (or the whole library when `folderID` is nil) as PDFs.
     func shareFolder(_ folderID: UUID?, format: FolderFormat, store: LibraryStore) {
@@ -31,7 +36,7 @@ final class LibraryExporter: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             store.waitForPendingWrites() // make sure the latest ink is on disk
             do {
-                let folder = try NoteExporter.exportFolder(
+                let export = try NoteExporter.exportFolder(
                     folderID, named: name, index: index,
                     loadDrawing: { store.loadDrawing(for: $0) },
                     pdfURL: { store.pdfURL(for: $0) },
@@ -40,14 +45,17 @@ final class LibraryExporter: ObservableObject {
                     loadPageImages: { store.loadPageImages(for: $0) },
                     imagesFolder: { store.imagesFolderURL(for: $0) },
                     loadTapes: { store.loadTapes(for: $0) },
+                    isIncomplete: { !store.unreadableLayers(for: $0).isEmpty },
                     progress: { fraction, title in
                         DispatchQueue.main.async {
                             self?.job?.progress = fraction
                             self?.job?.detail = title
                         }
                     })
-                let url = format == .zip ? try NoteExporter.zip(folder) : folder
-                self?.finish([url], started: started)
+                let url = format == .zip ? try NoteExporter.zip(export.url) : export.url
+                let notice = Self.notice(skipped: export.skipped, withoutBackground: export.withoutBackground,
+                                         incomplete: export.incomplete)
+                self?.finish([url], started: started, notice: notice)
             } catch {
                 self?.fail(error)
             }
@@ -69,34 +77,69 @@ final class LibraryExporter: ObservableObject {
                 let pageImages = store.loadPageImages(for: note.id)
                 let imagesFolder = store.imagesFolderURL(for: note.id)
                 let tapes = store.loadTapes(for: note.id)
-                let url = try NoteExporter.makePDF(drawing: drawing,
-                                                   title: note.title,
-                                                   style: note.paperStyle,
-                                                   paperColor: note.paperColor,
-                                                   pdfURL: pdf,
-                                                   pdfPageMap: note.pdfPageMap,
-                                                   stickies: stickies,
-                                                   textBoxes: textBoxes,
-                                                   pageImages: pageImages,
-                                                   imagesFolder: imagesFolder,
-                                                   tapes: tapes,
-                                                   pageCount: note.hasPDF ? note.pageCount : nil) { fraction in
-                    DispatchQueue.main.async { self?.job?.progress = fraction }
+                let incomplete = !store.unreadableLayers(for: note.id).isEmpty
+                func make(background: URL?) throws -> URL {
+                    try NoteExporter.makePDF(drawing: drawing,
+                                             title: note.title,
+                                             style: note.paperStyle,
+                                             paperColor: note.paperColor,
+                                             pdfURL: background,
+                                             pdfPageMap: note.pdfPageMap,
+                                             stickies: stickies,
+                                             textBoxes: textBoxes,
+                                             pageImages: pageImages,
+                                             imagesFolder: imagesFolder,
+                                             tapes: tapes,
+                                             pageCount: note.hasPDF ? note.pageCount : nil) { fraction in
+                        DispatchQueue.main.async { self?.job?.progress = fraction }
+                    }
                 }
-                self?.finish([url], started: started)
+                let url: URL
+                var withoutBackground: [String] = []
+                do {
+                    url = try make(background: pdf)
+                } catch is NoteExporter.BackgroundUnavailable {
+                    // Still share the writing, on plain paper.
+                    url = try make(background: nil)
+                    withoutBackground = [note.title]
+                }
+                let notice = Self.notice(skipped: [], withoutBackground: withoutBackground,
+                                         incomplete: incomplete ? [note.title] : [])
+                self?.finish([url], started: started, notice: notice)
             } catch {
                 self?.fail(error)
             }
         }
     }
 
-    private func finish(_ urls: [URL], started: Date) {
+    private func finish(_ urls: [URL], started: Date, notice: String? = nil) {
         // Give a context menu time to finish closing before presenting.
         let wait = max(0, 0.45 - Date().timeIntervalSince(started))
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
             self?.job = nil
+            self?.notice = notice
             SharePresenter.present(urls)
         }
+    }
+
+    /// What to tell the user about an export that went through incompletely, if anything.
+    static func notice(skipped: [String], withoutBackground: [String], incomplete: [String]) -> String? {
+        func list(_ titles: [String]) -> String {
+            let quoted = titles.prefix(5).map { "“\($0)”" }
+            let more = titles.count > 5 ? " and \(titles.count - 5) more" : ""
+            return quoted.joined(separator: ", ") + more
+        }
+        var parts: [String] = []
+        if !skipped.isEmpty {
+            parts.append("Couldn’t export \(list(skipped)).")
+        }
+        if !withoutBackground.isEmpty {
+            parts.append("Exported \(list(withoutBackground)) without the PDF background, which couldn’t be opened.")
+        }
+        if !incomplete.isEmpty {
+            parts.append("Part of \(list(incomplete)) couldn’t be read and is missing from the export.")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
     }
 
     private func fail(_ error: Error) {

@@ -14,6 +14,24 @@ enum NoteExporter {
         var errorDescription: String? { message }
     }
 
+    /// The note's PDF background couldn't be opened (missing, locked or
+    /// damaged). Callers can export the note again without it.
+    struct BackgroundUnavailable: LocalizedError {
+        var errorDescription: String? { "Couldn’t open the PDF background for export." }
+    }
+
+    /// The result of exporting a folder.
+    struct FolderExport {
+        /// The top folder.
+        let url: URL
+        /// Notes exported on plain paper because their PDF background couldn't be opened.
+        var withoutBackground: [String] = []
+        /// Notes exported with a part missing because it couldn't be read.
+        var incomplete: [String] = []
+        /// Notes left out because they couldn't be written.
+        var skipped: [String] = []
+    }
+
     /// Every page up to the last one containing any layer (ink, stickies, text
     /// boxes, images, or study tape). Always at least one page.
     static func exportPageCount(for drawing: PKDrawing,
@@ -74,7 +92,7 @@ enum NoteExporter {
         if let pdfURL {
             guard let doc = CGPDFDocument(pdfURL as CFURL), doc.isUnlocked, doc.numberOfPages > 0 else {
                 try? FileManager.default.removeItem(at: folder)
-                throw ExportError(message: "Couldn’t open the PDF background for export.")
+                throw BackgroundUnavailable()
             }
             pdfDoc = doc
         } else {
@@ -129,7 +147,7 @@ enum NoteExporter {
         let pdfDoc: CGPDFDocument?
         if let pdfURL {
             guard let doc = CGPDFDocument(pdfURL as CFURL), doc.isUnlocked, doc.numberOfPages > 0 else {
-                throw ExportError(message: "Couldn’t open the PDF background for export.")
+                throw BackgroundUnavailable()
             }
             pdfDoc = doc
         } else {
@@ -173,7 +191,13 @@ enum NoteExporter {
 
     /// Rebuilds a library folder on disk as real folders with one PDF per note,
     /// subfolders included. `folderID == nil` exports the whole library.
-    /// Returns the top folder's URL.
+    ///
+    /// One bad note never sinks the rest: a note whose PDF background can't be
+    /// opened is exported on plain paper, and a note that can't be written is
+    /// left out; both are listed in the result so the caller can say so.
+    /// `isIncomplete` is asked after a note's parts are loaded, to list notes
+    /// with a part that couldn't be read. Throws only when nothing could be
+    /// exported at all.
     static func exportFolder(_ folderID: UUID?, named name: String, index: LibraryIndex,
                              loadDrawing: (UUID) -> PKDrawing,
                              pdfURL: (UUID) -> URL? = { _ in nil },
@@ -182,7 +206,8 @@ enum NoteExporter {
                              loadPageImages: (UUID) -> [PageImage] = { _ in [] },
                              imagesFolder: (UUID) -> URL? = { _ in nil },
                              loadTapes: (UUID) -> [TapeStrip] = { _ in [] },
-                             progress: (_ fraction: Double, _ noteTitle: String) -> Void) throws -> URL {
+                             isIncomplete: (UUID) -> Bool = { _ in false },
+                             progress: (_ fraction: Double, _ noteTitle: String) -> Void) throws -> FolderExport {
         let root = try freshExportFolder().appendingPathComponent(fileName(name), isDirectory: true)
         let fm = FileManager.default
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
@@ -208,8 +233,10 @@ enum NoteExporter {
         }
         try plan(folderID, into: root)
 
+        var result = FolderExport(url: root)
+        var firstError: Error?
         for (i, job) in jobs.enumerated() {
-            try autoreleasepool {
+            autoreleasepool {
                 let id = job.note.id
                 let drawing = loadDrawing(id)
                 let pdf = job.note.hasPDF ? pdfURL(id) : nil
@@ -218,25 +245,41 @@ enum NoteExporter {
                 let imgs = loadPageImages(id)
                 let imgFolder = imagesFolder(id)
                 let tapes = loadTapes(id)
-                try writePDF(drawing: drawing,
-                             title: job.note.title,
-                             style: job.note.paperStyle,
-                             paperColor: job.note.paperColor,
-                             pdfURL: pdf,
-                             pdfPageMap: job.note.pdfPageMap,
-                             stickies: stickies,
-                             textBoxes: textBoxes,
-                             pageImages: imgs,
-                             imagesFolder: imgFolder,
-                             tapes: tapes,
-                             pageCount: job.note.hasPDF ? job.note.pageCount : nil,
-                             to: job.url) { pageFraction in
-                    progress((Double(i) + pageFraction) / Double(jobs.count), job.note.title)
+                if isIncomplete(id) { result.incomplete.append(job.note.title) }
+                func write(background: URL?) throws {
+                    try writePDF(drawing: drawing,
+                                 title: job.note.title,
+                                 style: job.note.paperStyle,
+                                 paperColor: job.note.paperColor,
+                                 pdfURL: background,
+                                 pdfPageMap: job.note.pdfPageMap,
+                                 stickies: stickies,
+                                 textBoxes: textBoxes,
+                                 pageImages: imgs,
+                                 imagesFolder: imgFolder,
+                                 tapes: tapes,
+                                 pageCount: job.note.hasPDF ? job.note.pageCount : nil,
+                                 to: job.url) { pageFraction in
+                        progress((Double(i) + pageFraction) / Double(jobs.count), job.note.title)
+                    }
+                }
+                do {
+                    do {
+                        try write(background: pdf)
+                    } catch is BackgroundUnavailable {
+                        try write(background: nil)
+                        result.withoutBackground.append(job.note.title)
+                    }
+                } catch {
+                    try? fm.removeItem(at: job.url) // no half-written PDF in the export
+                    result.skipped.append(job.note.title)
+                    firstError = firstError ?? error
                 }
             }
         }
+        if let firstError, !jobs.isEmpty, result.skipped.count == jobs.count { throw firstError }
         progress(1, "")
-        return root
+        return result
     }
 
     static func zip(_ folder: URL) throws -> URL {
@@ -384,23 +427,29 @@ enum NoteExporter {
         return folder
     }
 
-    /// "Untitled", "Untitled 2", … unique within one folder, ignoring case
-    /// (Macs and most drives treat "Notes" and "notes" as the same name).
+    /// "Untitled", "Untitled 2", … unique within one folder, ignoring case and
+    /// Unicode normalization (Macs and most drives treat "Notes" and "notes",
+    /// or a precomposed "é" and "e" plus an accent, as the same name, so one
+    /// note's PDF would overwrite the other's).
     private static func uniqueName(_ base: String, ext: String?, used: inout Set<String>) -> String {
         func full(_ stem: String) -> String { ext.map { "\(stem).\($0)" } ?? stem }
+        func key(_ name: String) -> String {
+            name.precomposedStringWithCanonicalMapping.folding(options: [.caseInsensitive], locale: nil)
+        }
         var candidate = full(base)
         var n = 2
-        while used.contains(candidate.lowercased()) {
+        while used.contains(key(candidate)) {
             candidate = full("\(base) \(n)")
             n += 1
         }
-        used.insert(candidate.lowercased())
+        used.insert(key(candidate))
         return candidate
     }
 
     static func fileName(_ title: String) -> String {
         let illegal = CharacterSet(charactersIn: "/\\:?%*|\"<>").union(.controlCharacters)
-        let cleaned = title.components(separatedBy: illegal).joined(separator: "-")
+        let cleaned = title.precomposedStringWithCanonicalMapping
+            .components(separatedBy: illegal).joined(separator: "-")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmed = cleaned.hasPrefix(".") ? "_" + cleaned.dropFirst() : cleaned
         guard !trimmed.isEmpty else { return "Untitled" }
