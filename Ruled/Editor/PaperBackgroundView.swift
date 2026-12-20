@@ -39,8 +39,9 @@ final class PaperBackgroundView: UIView {
     private var slots: [Int: PageSlot] = [:]
     private var spareSlots: [PageSlot] = []
 
-    /// When the scroll offset or zoom last changed.
+    /// When the scroll offset, zoom or viewport size last changed.
     private var lastMotion: CFTimeInterval = 0
+    private var lastViewportSize: CGSize = .zero
     /// The detail bitmap wanted for each visible page (note page index).
     private var detailWanted: [Int: DetailSpec] = [:]
 
@@ -104,8 +105,9 @@ final class PaperBackgroundView: UIView {
     func update(contentOrigin: CGPoint, zoomScale: CGFloat, pageCount: Int,
                 style: PaperStyle, paperColor: PaperColor = .white,
                 pdfBackdrop: PDFBackdrop? = nil, pdfPageMap: [Int?]? = nil) {
-        if contentOrigin != self.contentOrigin || zoomScale != self.zoomScale {
+        if contentOrigin != self.contentOrigin || zoomScale != self.zoomScale || bounds.size != lastViewportSize {
             lastMotion = CACurrentMediaTime()
+            lastViewportSize = bounds.size
         }
         self.contentOrigin = contentOrigin
         self.zoomScale = zoomScale
@@ -187,7 +189,13 @@ final class PaperBackgroundView: UIView {
                 changed = slot.show(paper ?? nil, key: nil, background: paperColor.uiColor.cgColor)
             }
             if changed { contentChanges += 1 }
+        }
+        planRenders(visible: visible)
 
+        // Detail after planning, so a plan that picks a detail bitmap already
+        // in the cache shows it at once.
+        for page in visible {
+            guard let slot = slots[page] else { continue }
             if detailOn {
                 if let shown = slot.detailSpec, shown.source != detailSource(of: content(ofPage: page)) {
                     slot.clearDetail()
@@ -203,7 +211,6 @@ final class PaperBackgroundView: UIView {
                 slot.clearDetail()
             }
         }
-        planRenders(visible: visible)
     }
 
     /// Layers for one page: two translucent edges peeking out below and to
@@ -490,6 +497,7 @@ final class PaperBackgroundView: UIView {
         let idle = now - lastMotion >= Self.heavyDelay
         let contents = visible.map { range in range.map { content(ofPage: $0) } } ?? []
         let signature: [AnyHashable] = [visible?.lowerBound ?? -1, visible?.upperBound ?? -1, bucket,
+                                        bounds.width, bounds.height,
                                         detail ?? 0, still, idle, style, paperColor, paperLineWidth(),
                                         pdfBackdrop.map(ObjectIdentifier.init),
                                         contents.map { content -> Int in
@@ -652,7 +660,7 @@ final class PaperBackgroundView: UIView {
             guard let self, self.replanAt == time else { return }
             self.replanAt = .infinity
             self.planSignature = []
-            self.planRenders(visible: self.visiblePages())
+            self.layoutPages()
         }
     }
 }
