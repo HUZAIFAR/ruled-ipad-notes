@@ -147,9 +147,17 @@ final class LiveShareService: ObservableObject {
 
     struct Mac: Identifiable, Equatable {
         let id: String
+        /// From the Bonjour advert, which anyone on the network can send: shown
+        /// only for Macs not connected yet.
         let name: String
-        let endpoint: NWEndpoint
+        /// Every advert with this id: the same Mac on each network interface, or
+        /// something else claiming its id. Connecting tries each in turn until one
+        /// shows the pinned certificate.
+        let endpoints: [NWEndpoint]
     }
+
+    /// Adverts tried per Mac, so a flood of fake ones can't stall a send for long.
+    private static let maxEndpoints = 4
 
     struct PairedMac: Codable, Equatable {
         let id: String
@@ -213,6 +221,10 @@ final class LiveShareService: ObservableObject {
     private var activeSessionsTaskID: UUID?
     /// The certificate the Mac showed when asked for its code; checking the code must reach the same Mac.
     private var pairingCertificate: String?
+    /// The advert that answered when asked for the code, tried first for the code itself.
+    private var pairingEndpoint: NWEndpoint?
+    /// The advert each Mac was last reached through (pinned), tried first next time.
+    private var goodEndpoints: [String: NWEndpoint] = [:]
     private var debounceTask: Task<Void, Never>?
     private var heartbeat: Timer?
     /// A sync of the open note waiting to run, and the state to report.
@@ -398,13 +410,13 @@ final class LiveShareService: ObservableObject {
         let taskID = UUID()
         activeSessionsTaskID = taskID
         sessionsTask = Task { [weak self] in
-            let connection = LiveConnection(to: mac.endpoint, pin: pin)
-            defer { connection.close() }
             do {
-                try await connection.open(timeout: 6)
+                guard let self else { return }
+                let connection = try await self.openPinned(mac, pin: pin, timeout: 6)
+                defer { connection.close() }
                 let reply = try await connection.request(
                     ["type": "sessions", "protocol": Self.protocolVersion, "token": token], timeout: 10)
-                if let self, self.paired?.id == targetMacID, !Task.isCancelled {
+                if self.paired?.id == targetMacID, !Task.isCancelled {
                     switch reply.type {
                     case "sessions":
                         let list = (reply.fields["sessions"] as? [[String: Any]] ?? []).compactMap(ClaudeSession.init(fields:))
@@ -530,10 +542,11 @@ final class LiveShareService: ObservableObject {
                 pagesLeft = 0
             }
         }
-        let connection = LiveConnection(to: mac.endpoint, pin: pin)
-        defer { connection.close() }
+        var opened: LiveConnection?
+        defer { opened?.close() }
         do {
-            try await connection.open(timeout: 6)
+            let connection = try await openPinned(mac, pin: pin, timeout: 6)
+            opened = connection
             guard self.paired?.id == targetMacID, !Task.isCancelled else { return }
             let hello = try await connection.request([
                 "type": "hello", "protocol": Self.protocolVersion, "token": token,
@@ -544,7 +557,8 @@ final class LiveShareService: ObservableObject {
             guard self.paired?.id == targetMacID, !Task.isCancelled else { return }
             switch hello.type {
             case "ready":
-                break
+                // The name the Mac gives over the pinned connection, not the advert's.
+                adoptName(hello.string("receiverName"), for: targetMacID)
             case "unauthorized":
                 forget(message: "\(paired.name) needs its security code again. Connect again.")
                 return
@@ -604,6 +618,47 @@ final class LiveShareService: ObservableObject {
                 if job.state == .writing { retryLater() }
             }
         }
+    }
+
+    /// A connection to `mac` that has shown the pinned certificate. Tries each of
+    /// its adverts (the one that worked last, or `preferred`, first), so a fake
+    /// advert claiming the Mac's id can't hide the real one. When none works, the
+    /// error is "not that Mac" only if every advert that answered had the wrong
+    /// certificate; otherwise it's why the others couldn't be reached.
+    private func openPinned(_ mac: Mac, pin: String, timeout: TimeInterval,
+                            preferred: NWEndpoint? = nil) async throws -> LiveConnection {
+        var order = mac.endpoints
+        for first in [goodEndpoints[mac.id], preferred].compactMap({ $0 }) {
+            if let index = order.firstIndex(of: first) { order.insert(order.remove(at: index), at: 0) }
+        }
+        var failure: Error = LiveError.closed
+        var reachedOther = false
+        for endpoint in order.prefix(Self.maxEndpoints) {
+            let connection = LiveConnection(to: endpoint, pin: pin)
+            do {
+                try await connection.open(timeout: timeout)
+                goodEndpoints[mac.id] = endpoint
+                return connection
+            } catch {
+                connection.close()
+                if Task.isCancelled { throw error }
+                if case .notThatMac? = error as? LiveError {
+                    if !reachedOther { failure = error }
+                } else {
+                    failure = error
+                    reachedOther = true
+                }
+            }
+        }
+        throw failure
+    }
+
+    /// Takes the paired Mac's name from what it says over a pinned connection.
+    private func adoptName(_ name: String?, for macID: String) {
+        guard let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
+              paired?.id == macID, paired?.name != name else { return }
+        paired?.name = String(name.prefix(60))
+        savePaired()
     }
 
     private func sendPage(_ page: Int, of snapshot: LiveSnapshot, fingerprint: String,
@@ -799,7 +854,9 @@ final class LiveShareService: ObservableObject {
     }
 
     private func browseResultsChanged(_ results: Set<NWBrowser.Result>) {
-        var found: [Mac] = []
+        // The same Mac shows up once per network interface, and anything on the
+        // network can advertise its id too: keep every advert, in a stable order.
+        var adverts: [String: [(name: String, endpoint: NWEndpoint)]] = [:]
         for result in results {
             guard case let .service(name, _, _, _) = result.endpoint else { continue }
             var id = name, display = name
@@ -807,20 +864,19 @@ final class LiveShareService: ObservableObject {
                 if let value = txt["id"], !value.isEmpty { id = value }
                 if let value = txt["name"], !value.isEmpty { display = value }
             }
-            // The same Mac can show up once per network interface.
-            if !found.contains(where: { $0.id == id }) {
-                found.append(Mac(id: id, name: display, endpoint: result.endpoint))
-            }
+            adverts[id, default: []].append((display, result.endpoint))
+        }
+        var found: [Mac] = adverts.map { id, list in
+            let sorted = list.sorted { "\($0.endpoint)" < "\($1.endpoint)" }
+            return Mac(id: id, name: sorted[0].name, endpoints: sorted.map(\.endpoint))
         }
         found.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         let wasMissing = pairedMacMissing
         macs = found
         if !found.isEmpty { localNetworkDenied = false }
-        guard let paired, let mac = found.first(where: { $0.id == paired.id }) else { return }
-        if mac.name != paired.name {
-            self.paired?.name = mac.name
-            savePaired()
-        }
+        // The paired Mac keeps the name it gave over a pinned connection: an advert's
+        // name could come from anyone.
+        guard let paired, found.contains(where: { $0.id == paired.id }) else { return }
         if panelOpen, sessionList != .loaded { refreshSessions() }
         // The Mac just came back: send what it missed. Only on coming back, and
         // without resetting retryDelay, so a Mac that keeps failing still backs off.
@@ -836,13 +892,29 @@ final class LiveShareService: ObservableObject {
         pairingTask?.cancel()
         pairingError = nil
         pairingCertificate = nil
+        pairingEndpoint = nil
         pairing = .asking(mac)
         let request = pairRequest(code: nil)
         pairingTask = Task { [weak self] in
-            let connection = LiveConnection(to: mac.endpoint, pin: nil)
-            defer { connection.close() }
+            var opened: LiveConnection?
+            defer { opened?.close() }
             do {
-                try await connection.open(timeout: 8)
+                // First contact: nothing is pinned yet, so take the first advert that answers.
+                var lastError: Error = LiveError.closed
+                for endpoint in mac.endpoints.prefix(Self.maxEndpoints) {
+                    let connection = LiveConnection(to: endpoint, pin: nil)
+                    do {
+                        try await connection.open(timeout: 8)
+                        opened = connection
+                        self?.pairingEndpoint = endpoint
+                        break
+                    } catch {
+                        connection.close()
+                        lastError = error
+                        if Task.isCancelled { break }
+                    }
+                }
+                guard let connection = opened else { throw lastError }
                 let reply = try await connection.request(request, timeout: 10)
                 guard let self, !Task.isCancelled else { return }
                 self.pairingCertificate = connection.certificate
@@ -870,12 +942,12 @@ final class LiveShareService: ObservableObject {
         pairing = .checking(mac)
         let request = pairRequest(code: code)
         pairingTask = Task { [weak self] in
-            let connection = LiveConnection(to: mac.endpoint, pin: pin)
-            defer { connection.close() }
             do {
-                try await connection.open(timeout: 8)
+                guard let self else { return }
+                let connection = try await self.openPinned(mac, pin: pin, timeout: 8, preferred: self.pairingEndpoint)
+                defer { connection.close() }
                 let reply = try await connection.request(request, timeout: 15)
-                guard let self, !Task.isCancelled else { return }
+                guard !Task.isCancelled else { return }
                 switch reply.type {
                 case "paired":
                     guard let token = reply.string("token"), token.count == 64 else { throw LiveError.badReply }
@@ -903,10 +975,11 @@ final class LiveShareService: ObservableObject {
         guard case let .enterCode(mac, _) = pairing, let pin = pairingCertificate else { return }
         pairingTask?.cancel()
         let request = pairRequest(code: nil)
-        pairingTask = Task {
-            let connection = LiveConnection(to: mac.endpoint, pin: pin)
+        pairingTask = Task { [weak self] in
+            guard let self,
+                  let connection = try? await self.openPinned(mac, pin: pin, timeout: 8,
+                                                              preferred: self.pairingEndpoint) else { return }
             defer { connection.close() }
-            try? await connection.open(timeout: 8)
             _ = try? await connection.request(request, timeout: 10)
         }
     }
