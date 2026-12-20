@@ -40,6 +40,9 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     /// gesture is enabled (nil otherwise): a change that adds exactly one is a
     /// stroke just drawn, the only stroke a gesture may act on.
     private var knownStrokeCount: Int?
+    /// Pen gestures stay off until then after the toolbar's undo or redo:
+    /// PencilKit may report the ink it put back after the call returns.
+    private var gesturesPausedUntil: CFTimeInterval = 0
     /// Holds the real drawing safely while `model.annotationsHidden` is true.
     private var hiddenDrawing: PKDrawing?
     private var wasAnnotationsHidden = false
@@ -458,7 +461,11 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             knownStrokeCount = strokes.count
             if addedOne, let candidate = strokes.last {
                 newStrokeBounds = candidate.renderBounds
-                if handleNaturalGesture(candidate, strokes: strokes, holdDuration: holdDuration) {
+                // Never act on ink that undo or redo put back.
+                let canAct = !noteUndoManager.isUndoing && !noteUndoManager.isRedoing
+                    && CACurrentMediaTime() >= gesturesPausedUntil
+                    && Self.wasJustDrawn(candidate, heldFor: holdDuration)
+                if canAct, handleNaturalGesture(candidate, strokes: strokes, holdDuration: holdDuration) {
                     return
                 }
             }
@@ -501,29 +508,35 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         let existing = strokes.dropLast()
 
         // 1. Hold-to-Snap Shape (highest priority when the user deliberately held still)
-        if model.shapeSnapping && holdDuration >= ShapeHoldObserver.snapThreshold {
-            if let snapped = PenGestures.recognizeShape(from: candidate, zoomScale: zoomScale) {
-                undoPencilKitLastStrokeIfPossible(expectedCount: strokes.count)
-                lightHaptic.impactOccurred()
-                model.showToast("Shape snapped")
-                commitDrawingOnly(PKDrawing(strokes: existing + [snapped]),
-                                  previous: PKDrawing(strokes: existing), actionName: "Snap Shape")
-                return true
-            }
+        // A gesture whose stroke can't be taken off the undo stack is left as ink.
+        if model.shapeSnapping && holdDuration >= ShapeHoldObserver.snapThreshold,
+           let snapped = PenGestures.recognizeShape(from: candidate, zoomScale: zoomScale) {
+            guard let base = popUndoStep(of: candidate, strokeCount: strokes.count) else { return false }
+            lightHaptic.impactOccurred()
+            model.showToast("Shape snapped")
+            commit(PKDrawing(strokes: base.strokes + [snapped]), previous: base, actionName: "Snap Shape")
+            return true
         }
 
         // 2. Scribble to Erase (pen only — highlighting back and forth must never erase ink!)
         if model.tool == .pen,
            model.scribbleToErase,
            let hits = PenGestures.detectScribble(stroke: candidate, in: Array(existing), zoomScale: zoomScale) {
-            undoPencilKitLastStrokeIfPossible(expectedCount: strokes.count)
+            guard let base = popUndoStep(of: candidate, strokeCount: strokes.count) else { return false }
+            let baseStrokes = base.strokes
+            // The indices were found in `existing`; erase only if they still
+            // name the same strokes.
+            guard hits.allSatisfy({ baseStrokes.indices.contains($0) && Self.isSameStroke(baseStrokes[$0], existing[$0]) }) else {
+                putBackPoppedStroke()
+                return false
+            }
             let hitSet = Set(hits)
-            let kept = existing.enumerated().filter { !hitSet.contains($0.offset) }.map(\.element)
+            let kept = baseStrokes.enumerated().filter { !hitSet.contains($0.offset) }.map(\.element)
             let flashRect = candidate.renderBounds.insetBy(dx: -8, dy: -8)
             showErasePuff(at: flashRect)
             lightHaptic.impactOccurred()
             model.showToast("Erased \(hits.count == 1 ? "stroke" : "\(hits.count) strokes")")
-            commitDrawingOnly(PKDrawing(strokes: kept), previous: PKDrawing(strokes: existing), actionName: "Scribble Erase")
+            commit(PKDrawing(strokes: kept), previous: base, actionName: "Scribble Erase")
             return true
         }
 
@@ -531,10 +544,10 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         if model.tool == .pen,
            model.circleToLasso,
            let match = PenGestures.detectLassoLoop(stroke: candidate, in: Array(existing), zoomScale: zoomScale) {
+            guard popUndoStep(of: candidate, strokeCount: strokes.count) != nil else { return false }
+            clearRedoStack() // or Redo would put the ring back as ink
+            refreshKnownStrokeCount(force: true)
             lightHaptic.impactOccurred()
-            undoPencilKitLastStrokeIfPossible(expectedCount: strokes.count)
-            setDrawingQuietly(PKDrawing(strokes: existing))
-
             preservingCircleSelection = true
             model.tool = .box
             selection.selectFromCircleGesture(indices: match.enclosedIndices) { [weak self] in
@@ -550,23 +563,63 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         return false
     }
 
-    /// Pops PencilKit's automatic undo entry for the stroke that just triggered
-    /// a natural pen gesture, avoiding double-undo / orphaned ring undo entries.
-    private func undoPencilKitLastStrokeIfPossible(expectedCount: Int) {
-        guard noteUndoManager.canUndo else { return }
-        let before = canvasView.drawing.strokes.count
-        guard before == expectedCount else { return }
-        isApplyingInternalChange = true
-        noteUndoManager.disableUndoRegistration()
-        noteUndoManager.undo()
-        noteUndoManager.enableUndoRegistration()
-        isApplyingInternalChange = false
+    /// A stroke the user has just finished, rather than one PencilKit's undo
+    /// or redo put back. `heldFor` is how long the Pencil rested before
+    /// lifting, which PencilKit may not record as points.
+    private static func wasJustDrawn(_ stroke: PKStroke, heldFor hold: CFTimeInterval) -> Bool {
+        let path = stroke.path
+        let ended = path.creationDate.addingTimeInterval(path.last?.timeOffset ?? 0)
+        let sinceEnd = Date().timeIntervalSince(ended)
+        return sinceEnd > -1 && sinceEnd < 2 + hold
     }
 
-    private func commitDrawingOnly(_ newDrawing: PKDrawing, previous: PKDrawing, actionName: String) {
+    /// PKStroke has no identity before iOS 27; these together tell strokes apart.
+    private static func isSameStroke(_ a: PKStroke, _ b: PKStroke) -> Bool {
+        a.renderBounds == b.renderBounds
+            && a.path.count == b.path.count
+            && a.path.creationDate == b.path.creationDate
+    }
+
+    /// Takes PencilKit's undo step for `candidate`, the stroke just drawn, off
+    /// the stack, which also takes the stroke off the canvas, and returns the
+    /// drawing without it. If the step on top turns out to be anything else,
+    /// it is redone, so stack and canvas are as before, and nil is returned:
+    /// the stroke then simply stays as ink.
+    private func popUndoStep(of candidate: PKStroke, strokeCount: Int) -> PKDrawing? {
+        guard noteUndoManager.canUndo, noteUndoManager.groupingLevel <= 1,
+              !noteUndoManager.isUndoing, !noteUndoManager.isRedoing else { return nil }
+        let wasInternal = isApplyingInternalChange
         isApplyingInternalChange = true
-        commit(newDrawing, previous: previous, actionName: actionName)
-        isApplyingInternalChange = false
+        defer { isApplyingInternalChange = wasInternal }
+        // Undo registration stays on, so the step can be redone if it was the wrong one.
+        noteUndoManager.undo()
+        let after = canvasView.drawing
+        let strokes = after.strokes
+        if strokes.count == strokeCount - 1, !strokes.contains(where: { Self.isSameStroke($0, candidate) }) {
+            return after
+        }
+        putBackPoppedStroke()
+        return nil
+    }
+
+    /// Redoes the step `popUndoStep` just undid.
+    private func putBackPoppedStroke() {
+        guard noteUndoManager.canRedo else { return }
+        let wasInternal = isApplyingInternalChange
+        isApplyingInternalChange = true
+        noteUndoManager.redo()
+        isApplyingInternalChange = wasInternal
+        refreshKnownStrokeCount(force: true)
+    }
+
+    /// Empties the redo stack: registering any step does, so register one on a
+    /// throwaway target and take it off again.
+    private func clearRedoStack() {
+        guard noteUndoManager.canRedo else { return }
+        let token = NSObject()
+        noteUndoManager.registerUndo(withTarget: token) { _ in }
+        noteUndoManager.removeAllActions(withTarget: token)
+        updateUndoState()
     }
 
     private func showErasePuff(at rect: CGRect) {
@@ -1052,6 +1105,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         selection.clear()
         flushPendingOverlayUndo()
         guard noteUndoManager.canUndo else { return }
+        gesturesPausedUntil = CACurrentMediaTime() + 0.5
         noteUndoManager.undo()
         updateUndoState()
     }
@@ -1060,6 +1114,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         selection.clear()
         flushPendingOverlayUndo()
         guard noteUndoManager.canRedo else { return }
+        gesturesPausedUntil = CACurrentMediaTime() + 0.5
         noteUndoManager.redo()
         updateUndoState()
     }
