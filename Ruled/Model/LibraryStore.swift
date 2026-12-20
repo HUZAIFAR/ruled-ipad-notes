@@ -36,7 +36,9 @@ enum NoteLayer: String, CaseIterable, Hashable {
 ///       Audio/<id>/             optional lecture/voice recordings per note
 ///       Thumbnails/<id>.png     first-page preview for the library grid
 final class LibraryStore: ObservableObject {
-    @Published private(set) var index = LibraryIndex()
+    @Published private(set) var index = LibraryIndex() {
+        didSet { refreshNoteIDs() }
+    }
     /// Bumped whenever a note's thumbnail file is rewritten.
     @Published private(set) var thumbnailVersions: [UUID: Int] = [:]
     /// True when library.json exists but couldn't be read this launch. The
@@ -74,6 +76,7 @@ final class LibraryStore: ObservableObject {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
         load()
+        refreshNoteIDs()
     }
 
     // MARK: Persistence
@@ -612,7 +615,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func writePageImageData(_ image: UIImage, fileName: String, for id: UUID) {
-        guard index.notes.contains(where: { $0.id == id }) else { return }
+        guard noteExists(id) else { return }
         let folder = imagesFolderURL(for: id)
         guard let fileURL = safeChildURL(in: folder, fileName: fileName) else { return }
         enqueue {
@@ -624,7 +627,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func copyPageImage(from sourceName: String, to destName: String, for id: UUID) {
-        guard index.notes.contains(where: { $0.id == id }) else { return }
+        guard noteExists(id) else { return }
         let folder = imagesFolderURL(for: id)
         guard let src = safeChildURL(in: folder, fileName: sourceName),
               let dst = safeChildURL(in: folder, fileName: destName) else { return }
@@ -808,6 +811,17 @@ final class LibraryStore: ObservableObject {
         var copiedAside: Set<String> = []
     }
     private let layerState = OSAllocatedUnfairLock(initialState: LayerState())
+    private let noteIDs = OSAllocatedUnfairLock(initialState: Set<UUID>())
+
+    private func refreshNoteIDs() {
+        let ids = Set(index.notes.map(\.id))
+        noteIDs.withLock { $0 = ids }
+    }
+
+    /// Whether the note is in the library. Safe from any thread.
+    private func noteExists(_ id: UUID) -> Bool {
+        noteIDs.withLock { $0.contains(id) }
+    }
 
     /// Layers of a note whose files exist but couldn't be read this session
     /// (they loaded as empty). Saves to them are refused until the app is
@@ -835,9 +849,11 @@ final class LibraryStore: ObservableObject {
         layerState.withLock { $0.unreadable[id]?[layer] != nil }
     }
 
-    /// Whether `layer` of note `id` may be written: the layer's file wasn't
-    /// unreadable this session.
+    /// Whether `layer` of note `id` may be written: the note is still in the
+    /// library (so a deleted note's files are never recreated) and the
+    /// layer's file wasn't unreadable this session.
     private func mayWrite(_ layer: NoteLayer, of id: UUID) -> Bool {
+        guard noteExists(id) else { return false }
         guard !isUnreadable(layer, of: id) else {
             NSLog("Ruled: not saving a note's \(layer.label): its file couldn't be read this session")
             return false
@@ -939,7 +955,7 @@ final class LibraryStore: ObservableObject {
     }
 
     /// Queues a write of one of a note's list files (an empty list removes
-    /// the file), unless the layer was unreadable.
+    /// the file), unless the note is gone or the layer was unreadable.
     private func saveList<T: Encodable>(_ items: [T], _ layer: NoteLayer, to url: URL, of id: UUID) {
         guard mayWrite(layer, of: id) else { return }
         enqueue { [self] in
