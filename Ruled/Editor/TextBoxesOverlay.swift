@@ -2,7 +2,12 @@ import PencilKit
 import UIKit
 
 /// Passthrough overlay managing typed text boxes locked to page coordinates.
-final class TextBoxesOverlay: UIView {
+///
+/// Only the box being edited takes touches directly. Every other box is
+/// transparent to hit-testing, so Apple Pencil ink and finger scrolling go to
+/// the canvas underneath; a tap recognizer on the canvas activates a box
+/// (finger always, Pencil only when no inking tool is selected).
+final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
     private unowned let host: CanvasViewController
     private var canvasView: PKCanvasView { host.canvasView }
 
@@ -23,7 +28,12 @@ final class TextBoxesOverlay: UIView {
     }
 
     var onChange: (([PageTextBox], _ ended: Bool) -> Void)?
-    private var dismissTap: UITapGestureRecognizer?
+
+    /// Name of the canvas tap that activates/dismisses boxes, so other canvas
+    /// gestures (tape peeling) can wait for it to fail.
+    static let tapGestureName = "ruled.textBoxes.tap"
+    private let boxTap = UITapGestureRecognizer()
+    private var tapTouchType: UITouch.TouchType = .direct
 
     init(host: CanvasViewController) {
         self.host = host
@@ -35,20 +45,94 @@ final class TextBoxesOverlay: UIView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func install(on canvas: PKCanvasView) {
-        let tap = UITapGestureRecognizer(target: self, action: #selector(handleOutsideTap(_:)))
-        tap.cancelsTouchesInView = false
-        tap.delaysTouchesBegan = false
-        canvas.addGestureRecognizer(tap)
-        dismissTap = tap
+        boxTap.addTarget(self, action: #selector(handleCanvasTap(_:)))
+        boxTap.name = Self.tapGestureName
+        boxTap.cancelsTouchesInView = false
+        boxTap.delaysTouchesBegan = false
+        boxTap.delaysTouchesEnded = false
+        boxTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue),
+                                    NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+        boxTap.delegate = self
+        canvas.addGestureRecognizer(boxTap)
     }
 
-    @objc private func handleOutsideTap(_ g: UITapGestureRecognizer) {
-        guard activeID != nil, g.state == .ended else { return }
-        let pt = g.location(in: self)
-        for subview in subviews where !subview.isHidden && subview.alpha > 0.01 {
-            if subview.frame.insetBy(dx: -16, dy: -36).contains(pt) { return }
+    // MARK: Canvas tap (activate / dismiss)
+
+    private enum TapAction {
+        case activate(UUID)
+        case dismiss
+    }
+
+    /// Tools that own the touch on the canvas (ink, tape, laser).
+    private var toolOwnsCanvasTouches: Bool {
+        switch host.model.tool {
+        case .pen, .highlighter, .eraser, .tape, .laser: return true
+        case .box, .space: return false
         }
-        dismissEditing()
+    }
+
+    private func canActivate(with type: UITouch.TouchType) -> Bool {
+        switch type {
+        case .pencil: return !toolOwnsCanvasTouches
+        default: return !(host.model.fingerDrawing && toolOwnsCanvasTouches)
+        }
+    }
+
+    private func tapAction(at point: CGPoint, touchType: UITouch.TouchType) -> TapAction? {
+        if let id = inactiveBox(at: point), canActivate(with: touchType) {
+            return .activate(id)
+        }
+        // Only a finger tap away from the box being edited dismisses it;
+        // Pencil taps are ink.
+        if let id = activeID, touchType != .pencil,
+           let view = views[id], !view.frame.insetBy(dx: -16, dy: -36).contains(point) {
+            return .dismiss
+        }
+        return nil
+    }
+
+    /// The topmost visible box (other than the one being edited) at `point`.
+    private func inactiveBox(at point: CGPoint) -> UUID? {
+        for case let view as TextBoxView in subviews.reversed()
+        where view.boxID != activeID && !view.isHidden && view.frame.contains(point) {
+            return view.boxID
+        }
+        return nil
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard gestureRecognizer === boxTap, !isHidden, !boxes.isEmpty else { return false }
+        if touch.type == .pencil {
+            guard canActivate(with: .pencil), inactiveBox(at: touch.location(in: self)) != nil else { return false }
+        }
+        tapTouchType = touch.type
+        return true
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === boxTap else { return super.gestureRecognizerShouldBegin(gestureRecognizer) }
+        return tapAction(at: gestureRecognizer.location(in: self), touchType: tapTouchType) != nil
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        true
+    }
+
+    @objc private func handleCanvasTap(_ g: UITapGestureRecognizer) {
+        guard g.state == .ended else { return }
+        let point = g.location(in: self)
+        switch tapAction(at: point, touchType: tapTouchType) {
+        case .activate(let id)?:
+            if activeID != nil { dismissEditing() }
+            guard let view = views[id] else { return }  // the tapped box may have been pruned
+            activate(id)
+            view.focusText(at: convert(point, to: view))
+        case .dismiss?:
+            dismissEditing()
+        case nil:
+            break
+        }
     }
 
     /// Typing is saved after a short pause instead of on every keystroke
@@ -81,24 +165,12 @@ final class TextBoxesOverlay: UIView {
     }
 
     // Pure passthrough: NEVER mutate state inside hitTest (hover/accessibility queries trigger it).
+    // Only the box being edited (and its toolbar/handles) takes touches; all
+    // other boxes are activated by the canvas tap above.
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        guard !isHidden, alpha > 0.01 else { return nil }
-        for subview in subviews.reversed() where !subview.isHidden && subview.alpha > 0.01 {
-            let local = convert(point, to: subview)
-            // Inactive text boxes let Pencil touches pass through while in ink/overlay tools,
-            // while still allowing finger/pointer taps to edit them cleanly.
-            if let tv = subview as? TextBoxView, tv.boxID != activeID {
-                let tool = host.model.tool
-                let inInkOrOverlayTool = tool == .pen || tool == .highlighter || tool == .eraser || tool == .tape || tool == .laser
-                if inInkOrOverlayTool && event?.allTouches?.contains(where: { $0.type == .pencil }) == true {
-                    continue
-                }
-            }
-            if let hit = subview.hitTest(local, with: event) {
-                return hit
-            }
-        }
-        return nil
+        guard !isHidden, alpha > 0.01, let id = activeID,
+              let view = views[id], !view.isHidden else { return nil }
+        return view.hitTest(convert(point, to: view), with: event)
     }
 
     /// True while the host is replacing the boxes (undo/redo, page edits):
@@ -266,7 +338,7 @@ final class TextBoxesOverlay: UIView {
     }
 }
 
-private final class TextBoxView: UIView, UITextViewDelegate {
+private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteractionDelegate {
     private var box: PageTextBox
     var boxID: UUID { box.id }
     private var chromeVisible = false
@@ -310,6 +382,9 @@ private final class TextBoxView: UIView, UITextViewDelegate {
         textView.textContainerInset = UIEdgeInsets(top: 6, left: 6, bottom: 14, right: 6)
         textView.delegate = self
         textView.alwaysBounceVertical = false
+        // Handwriting into a box only while it is being edited; otherwise
+        // Pencil strokes over it are ink, not Scribble text.
+        textView.addInteraction(UIScribbleInteraction(delegate: self))
         addSubview(textView)
 
         // Compact floating style bar above the box when editing.
@@ -466,6 +541,19 @@ private final class TextBoxView: UIView, UITextViewDelegate {
 
     func focusText() {
         textView.becomeFirstResponder()
+    }
+
+    /// Starts editing with the caret at `point` (in this view's coordinates).
+    func focusText(at point: CGPoint) {
+        guard textView.becomeFirstResponder() else { return }
+        let local = convert(point, to: textView)
+        if let position = textView.closestPosition(to: local) {
+            textView.selectedTextRange = textView.textRange(from: position, to: position)
+        }
+    }
+
+    func scribbleInteraction(_ interaction: UIScribbleInteraction, shouldBeginAt location: CGPoint) -> Bool {
+        chromeVisible || textView.isFirstResponder
     }
 
     var isEditingText: Bool { textView.isFirstResponder }

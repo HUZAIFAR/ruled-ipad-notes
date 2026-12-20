@@ -279,7 +279,7 @@ final class StickyNotesOverlay: UIView {
 
 // MARK: - Individual Sticky Note View
 
-private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDelegate {
+private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDelegate, UIScribbleInteractionDelegate {
     private var note: StickyNote
 
     var onToggleCollapse: ((UUID) -> Void)?
@@ -333,6 +333,9 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
         titleField.returnKeyType = .done
         titleField.delegate = self
         titleField.addTarget(self, action: #selector(titleChanged), for: .editingChanged)
+        // Scribble (handwriting → text) only while this note is being edited, so
+        // Pencil strokes that start on a note don't turn into stray text.
+        titleField.addInteraction(UIScribbleInteraction(delegate: self))
         headerView.addSubview(titleField)
 
         moreButton.setImage(UIImage(systemName: "ellipsis", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)), for: .normal)
@@ -354,6 +357,7 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
         bodyView.textContainerInset = UIEdgeInsets(top: 8, left: 8, bottom: 18, right: 8)
         bodyView.delegate = self
         bodyView.alwaysBounceVertical = true
+        bodyView.addInteraction(UIScribbleInteraction(delegate: self))
         addSubview(bodyView)
 
         // Bottom-right resize grip
@@ -521,6 +525,10 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
     }
 
     var isEditingText: Bool { bodyView.isFirstResponder || titleField.isFirstResponder }
+
+    func scribbleInteraction(_ interaction: UIScribbleInteraction, shouldBeginAt location: CGPoint) -> Bool {
+        isEditingText
+    }
     var currentTitle: String { titleField.text ?? "" }
     var currentBody: String { bodyView.text ?? "" }
 
