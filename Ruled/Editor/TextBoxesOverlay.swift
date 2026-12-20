@@ -1,0 +1,400 @@
+import PencilKit
+import UIKit
+
+/// Passthrough overlay managing typed text boxes locked to page coordinates.
+final class TextBoxesOverlay: UIView {
+    private unowned let host: CanvasViewController
+    private var canvasView: PKCanvasView { host.canvasView }
+
+    private(set) var boxes: [PageTextBox] = []
+    private var views: [UUID: TextBoxView] = [:]
+    private var activeID: UUID?
+
+    var areHidden = false {
+        didSet {
+            isHidden = areHidden
+            if areHidden { dismissEditing() }
+        }
+    }
+
+    var onChange: (([PageTextBox]) -> Void)?
+
+    init(host: CanvasViewController) {
+        self.host = host
+        super.init(frame: .zero)
+        backgroundColor = .clear
+        autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden, alpha > 0.01 else { return nil }
+        for subview in subviews.reversed() where !subview.isHidden && subview.alpha > 0.01 {
+            let local = convert(point, to: subview)
+            if let hit = subview.hitTest(local, with: event) {
+                return hit
+            }
+        }
+        if activeID != nil {
+            dismissEditing()
+        }
+        return nil
+    }
+
+    func setBoxes(_ newBoxes: [PageTextBox]) {
+        boxes = newBoxes
+        syncViews()
+        layoutBoxes()
+    }
+
+    func addBox(on pageIndex: Int, at pagePoint: CGPoint) -> PageTextBox {
+        var box = PageTextBox(
+            pageIndex: pageIndex,
+            x: pagePoint.x - PageTextBox.defaultSize.width / 2,
+            y: pagePoint.y - PageTextBox.defaultSize.height / 2
+        )
+        box.clampToPage()
+        boxes.append(box)
+        activeID = box.id
+        syncViews()
+        layoutBoxes()
+        if let view = views[box.id] {
+            bringSubviewToFront(view)
+            view.setEditingChrome(true)
+            view.focusText()
+        }
+        onChange?(boxes)
+        return box
+    }
+
+    func dismissEditing() {
+        endEditing(true)
+        activeID = nil
+        // Prune completely empty transparent boxes so accidental taps don't leave invisible ghosts.
+        let before = boxes.count
+        boxes.removeAll { $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.background == .clear }
+        if boxes.count != before {
+            syncViews()
+            onChange?(boxes)
+        }
+        for v in views.values { v.setEditingChrome(false) }
+    }
+
+    func layoutBoxes() {
+        let z = max(host.zoomScale, 0.01)
+        let origin = canvasView.bounds.origin
+        for box in boxes {
+            guard let view = views[box.id] else { continue }
+            let page = PageLayout.pageRect(box.pageIndex)
+            let sx = (page.minX + box.x) * z - origin.x
+            let sy = (page.minY + box.y) * z - origin.y
+            let size = CGSize(width: box.width, height: box.height)
+            let rect = CGRect(x: sx, y: sy, width: size.width * z, height: size.height * z)
+            let offscreen = !rect.intersects(bounds.insetBy(dx: -80, dy: -80)) && activeID != box.id
+            view.isHidden = offscreen
+            if !offscreen {
+                view.applyZoom(z, topLeft: CGPoint(x: sx, y: sy), size: size)
+            }
+        }
+    }
+
+    private func syncViews() {
+        let keep = Set(boxes.map(\.id))
+        for (id, v) in views where !keep.contains(id) {
+            v.removeFromSuperview()
+            views.removeValue(forKey: id)
+        }
+        for box in boxes {
+            if let existing = views[box.id] {
+                existing.configure(with: box, active: activeID == box.id)
+            } else {
+                let v = TextBoxView(box: box)
+                v.onActivate = { [weak self] id in self?.activate(id) }
+                v.onUpdate = { [weak self] updated in self?.update(updated) }
+                v.onMove = { [weak self] id, delta in self?.move(id, deltaScreen: delta) }
+                v.onResize = { [weak self] id, delta in self?.resize(id, deltaScreen: delta) }
+                v.onDelete = { [weak self] id in self?.delete(id) }
+                addSubview(v)
+                views[box.id] = v
+            }
+        }
+    }
+
+    private func activate(_ id: UUID) {
+        activeID = id
+        for (vid, v) in views { v.setEditingChrome(vid == id) }
+        if let v = views[id] { bringSubviewToFront(v) }
+    }
+
+    private func update(_ updated: PageTextBox) {
+        guard let i = boxes.firstIndex(where: { $0.id == updated.id }) else { return }
+        var copy = updated
+        copy.clampToPage()
+        boxes[i] = copy
+        views[copy.id]?.configure(with: copy, active: activeID == copy.id)
+        onChange?(boxes)
+    }
+
+    private func move(_ id: UUID, deltaScreen: CGPoint) {
+        guard let i = boxes.firstIndex(where: { $0.id == id }) else { return }
+        let z = max(host.zoomScale, 0.01)
+        boxes[i].x += deltaScreen.x / z
+        boxes[i].y += deltaScreen.y / z
+        boxes[i].clampToPage()
+        layoutBoxes()
+        onChange?(boxes)
+    }
+
+    private func resize(_ id: UUID, deltaScreen: CGPoint) {
+        guard let i = boxes.firstIndex(where: { $0.id == id }) else { return }
+        let z = max(host.zoomScale, 0.01)
+        boxes[i].width += deltaScreen.x / z
+        boxes[i].height += deltaScreen.y / z
+        boxes[i].clampToPage()
+        layoutBoxes()
+        onChange?(boxes)
+    }
+
+    private func delete(_ id: UUID) {
+        endEditing(true)
+        boxes.removeAll { $0.id == id }
+        views.removeValue(forKey: id)?.removeFromSuperview()
+        if activeID == id { activeID = nil }
+        onChange?(boxes)
+    }
+}
+
+private final class TextBoxView: UIView, UITextViewDelegate {
+    private var box: PageTextBox
+    private var chromeVisible = false
+
+    var onActivate: ((UUID) -> Void)?
+    var onUpdate: ((PageTextBox) -> Void)?
+    var onMove: ((UUID, CGPoint) -> Void)?
+    var onResize: ((UUID, CGPoint) -> Void)?
+    var onDelete: ((UUID) -> Void)?
+
+    private let borderLayer = CAShapeLayer()
+    private let textView = UITextView()
+    private let toolbar = UIView()
+    private let stack = UIStackView()
+    private let dragHandle = UIButton(type: .system)
+    private let resizeHandle = UIView()
+    private let resizeDots = CAShapeLayer()
+
+    init(box: PageTextBox) {
+        self.box = box
+        super.init(frame: CGRect(origin: .zero, size: CGSize(width: box.width, height: box.height)))
+        setup()
+        configure(with: box, active: false)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func setup() {
+        layer.cornerRadius = 6
+        clipsToBounds = false
+
+        borderLayer.fillColor = nil
+        borderLayer.strokeColor = UIColor.systemBlue.withAlphaComponent(0.75).cgColor
+        borderLayer.lineWidth = 1.5
+        borderLayer.lineDashPattern = [5, 4]
+        layer.addSublayer(borderLayer)
+
+        textView.backgroundColor = .clear
+        textView.textContainerInset = UIEdgeInsets(top: 6, left: 6, bottom: 14, right: 6)
+        textView.delegate = self
+        textView.alwaysBounceVertical = false
+        addSubview(textView)
+
+        // Compact floating style bar above the box when editing.
+        toolbar.backgroundColor = UIColor(white: 0.14, alpha: 0.94)
+        toolbar.layer.cornerRadius = 14
+        toolbar.layer.shadowColor = UIColor.black.cgColor
+        toolbar.layer.shadowOpacity = 0.18
+        toolbar.layer.shadowRadius = 6
+        toolbar.layer.shadowOffset = CGSize(width: 0, height: 2)
+        stack.axis = .horizontal
+        stack.spacing = 2
+        stack.alignment = .center
+        toolbar.addSubview(stack)
+        addSubview(toolbar)
+
+        buildToolbarButtons()
+
+        // Drag handle pill on top-left corner when active.
+        dragHandle.setImage(UIImage(systemName: "arrow.up.and.down.and.arrow.left.and.right",
+                                    withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .bold)), for: .normal)
+        dragHandle.tintColor = .white
+        dragHandle.backgroundColor = .systemBlue
+        dragHandle.layer.cornerRadius = 10
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handleDrag(_:)))
+        dragHandle.addGestureRecognizer(pan)
+        addSubview(dragHandle)
+
+        // Bottom-right resize knob
+        resizeDots.fillColor = nil
+        resizeDots.strokeColor = UIColor.systemBlue.cgColor
+        resizeDots.lineWidth = 1.8
+        resizeDots.lineCap = .round
+        resizeHandle.layer.addSublayer(resizeDots)
+        let resizePan = UIPanGestureRecognizer(target: self, action: #selector(handleResize(_:)))
+        resizeHandle.addGestureRecognizer(resizePan)
+        addSubview(resizeHandle)
+    }
+
+    private func buildToolbarButtons() {
+        func iconBtn(_ symbol: String, label: String, tint: UIColor = .white, action: @escaping () -> Void) -> UIButton {
+            let b = UIButton(type: .system)
+            b.setImage(UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)), for: .normal)
+            b.tintColor = tint
+            b.accessibilityLabel = label
+            b.widthAnchor.constraint(equalToConstant: 26).isActive = true
+            b.heightAnchor.constraint(equalToConstant: 26).isActive = true
+            b.addAction(UIAction { _ in action() }, for: .touchUpInside)
+            return b
+        }
+
+        stack.addArrangedSubview(iconBtn("textformat.size.smaller", label: "Smaller font") { [weak self] in
+            guard let self else { return }
+            self.box.fontSize = max(10, self.box.fontSize - 2)
+            self.onUpdate?(self.box)
+        })
+        stack.addArrangedSubview(iconBtn("textformat.size.larger", label: "Larger font") { [weak self] in
+            guard let self else { return }
+            self.box.fontSize = min(64, self.box.fontSize + 2)
+            self.onUpdate?(self.box)
+        })
+        stack.addArrangedSubview(iconBtn("bold", label: "Bold") { [weak self] in
+            guard let self else { return }
+            self.box.isBold.toggle()
+            self.onUpdate?(self.box)
+        })
+        stack.addArrangedSubview(iconBtn("italic", label: "Italic") { [weak self] in
+            guard let self else { return }
+            self.box.isItalic.toggle()
+            self.onUpdate?(self.box)
+        })
+
+        let colorBtn = UIButton(type: .system)
+        colorBtn.setImage(UIImage(systemName: "paintpalette", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)), for: .normal)
+        colorBtn.tintColor = .white
+        colorBtn.showsMenuAsPrimaryAction = true
+        colorBtn.widthAnchor.constraint(equalToConstant: 26).isActive = true
+        colorBtn.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        colorBtn.menu = UIMenu(title: "Text Color", children: TextBoxColor.allCases.map { c in
+            UIAction(title: c.label) { [weak self] _ in
+                guard let self else { return }
+                self.box.color = c
+                self.onUpdate?(self.box)
+            }
+        })
+        stack.addArrangedSubview(colorBtn)
+
+        let bgBtn = UIButton(type: .system)
+        bgBtn.setImage(UIImage(systemName: "square.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)), for: .normal)
+        bgBtn.tintColor = .white
+        bgBtn.showsMenuAsPrimaryAction = true
+        bgBtn.widthAnchor.constraint(equalToConstant: 26).isActive = true
+        bgBtn.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        bgBtn.menu = UIMenu(title: "Background", children: TextBoxBackground.allCases.map { bg in
+            UIAction(title: bg.label) { [weak self] _ in
+                guard let self else { return }
+                self.box.background = bg
+                self.onUpdate?(self.box)
+            }
+        })
+        stack.addArrangedSubview(bgBtn)
+
+        stack.addArrangedSubview(iconBtn("trash", label: "Delete text box", tint: UIColor(red: 1, green: 0.45, blue: 0.42, alpha: 1)) { [weak self] in
+            guard let self else { return }
+            self.onDelete?(self.box.id)
+        })
+    }
+
+    func configure(with box: PageTextBox, active: Bool) {
+        self.box = box
+        backgroundColor = box.background.uiColor
+        textView.font = box.uiFont
+        textView.textColor = box.color.uiColor
+        if !textView.isFirstResponder && textView.text != box.text {
+            textView.text = box.text
+        }
+        setEditingChrome(active)
+    }
+
+    func setEditingChrome(_ visible: Bool) {
+        chromeVisible = visible
+        borderLayer.isHidden = !visible
+        toolbar.isHidden = !visible
+        dragHandle.isHidden = !visible
+        resizeHandle.isHidden = !visible
+    }
+
+    func focusText() {
+        textView.becomeFirstResponder()
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if chromeVisible {
+            for v in [toolbar, dragHandle, resizeHandle] {
+                let local = convert(point, to: v)
+                if let hit = v.hitTest(local, with: event) { return hit }
+            }
+        }
+        return super.hitTest(point, with: event)
+    }
+
+    func applyZoom(_ zoom: CGFloat, topLeft: CGPoint, size: CGSize) {
+        transform = .identity
+        bounds = CGRect(origin: .zero, size: size)
+        textView.frame = bounds
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        borderLayer.frame = bounds
+        borderLayer.path = UIBezierPath(roundedRect: bounds, cornerRadius: 6).cgPath
+        CATransaction.commit()
+
+        let barW: CGFloat = 204
+        let barH: CGFloat = 28
+        toolbar.frame = CGRect(x: max(0, (size.width - barW) / 2), y: -barH - 6, width: barW, height: barH)
+        stack.frame = toolbar.bounds.insetBy(dx: 6, dy: 1)
+
+        dragHandle.frame = CGRect(x: -10, y: -10, width: 20, height: 20)
+        resizeHandle.frame = CGRect(x: size.width - 20, y: size.height - 20, width: 22, height: 22)
+        let p = UIBezierPath()
+        p.move(to: CGPoint(x: 9, y: 18))
+        p.addLine(to: CGPoint(x: 18, y: 9))
+        p.move(to: CGPoint(x: 14, y: 18))
+        p.addLine(to: CGPoint(x: 18, y: 14))
+        resizeDots.path = p.cgPath
+
+        transform = CGAffineTransform(scaleX: zoom, y: zoom)
+        center = CGPoint(x: topLeft.x + size.width * zoom / 2,
+                         y: topLeft.y + size.height * zoom / 2)
+    }
+
+    @objc private func handleDrag(_ g: UIPanGestureRecognizer) {
+        guard let container = superview else { return }
+        let delta = g.translation(in: container)
+        g.setTranslation(.zero, in: container)
+        onMove?(box.id, delta)
+    }
+
+    @objc private func handleResize(_ g: UIPanGestureRecognizer) {
+        guard let container = superview else { return }
+        let delta = g.translation(in: container)
+        g.setTranslation(.zero, in: container)
+        onResize?(box.id, delta)
+    }
+
+    func textViewDidBeginEditing(_ textView: UITextView) {
+        onActivate?(box.id)
+    }
+
+    func textViewDidChange(_ textView: UITextView) {
+        box.text = textView.text ?? ""
+        onUpdate?(box)
+    }
+}

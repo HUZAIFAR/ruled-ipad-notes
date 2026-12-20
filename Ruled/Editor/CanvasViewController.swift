@@ -14,6 +14,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private lazy var selection = BoxSelection(host: self)
     private lazy var space = InsertSpace(host: self)
     private lazy var stickyOverlay = StickyNotesOverlay(host: self)
+    private lazy var textOverlay = TextBoxesOverlay(host: self)
     private lazy var laser = LaserPointer(host: self)
     private let holdObserver = ShapeHoldObserver()
     private let noteUndoManager = UndoManager()
@@ -90,6 +91,16 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         view.addSubview(paperView)
         view.addSubview(canvasView)
 
+        // Typed text boxes sit above ink and below sticky notes.
+        textOverlay.frame = view.bounds
+        textOverlay.setBoxes(model.initialTextBoxes)
+        textOverlay.onChange = { [weak self] items in
+            guard let self else { return }
+            self.model.store.saveTextBoxes(items, for: self.model.noteID)
+            self.scheduleSave()
+        }
+        view.addSubview(textOverlay)
+
         // Collapsible sticky notes sit above the canvas as a passthrough overlay.
         stickyOverlay.frame = view.bounds
         stickyOverlay.setNotes(model.initialStickies)
@@ -136,6 +147,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         stickyOverlay.dismissKeyboard()
+        textOverlay.dismissEditing()
         flushSave()
         LiveShareService.shared.detach(self)
     }
@@ -193,6 +205,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                          pdfBackdrop: pdfBackdrop,
                          pdfPageMap: model.pdfPageMap)
         selection.layout()
+        textOverlay.layoutBoxes()
         stickyOverlay.layoutNotes()
 
         let centerY = canvasView.bounds.midY / max(canvasView.zoomScale, 0.01)
@@ -256,6 +269,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private func applyAnnotationsVisibility() {
         let hide = model.annotationsHidden
         stickyOverlay.areHidden = hide || model.stickiesHidden
+        textOverlay.areHidden = hide
         guard hide != wasAnnotationsHidden else { return }
         wasAnnotationsHidden = hide
 
@@ -507,6 +521,16 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         LiveShareService.shared.noteDidChange()
     }
 
+    func addTextBox() {
+        if model.annotationsHidden { model.annotationsHidden = false }
+        let z = max(zoomScale, 0.01)
+        let centerCanvas = CGPoint(x: canvasView.bounds.midX / z, y: canvasView.bounds.midY / z)
+        let page = min(max(0, PageLayout.pageIndex(atY: centerCanvas.y)), model.pageCount - 1)
+        let pageRect = PageLayout.pageRect(page)
+        let localPoint = CGPoint(x: centerCanvas.x - pageRect.minX, y: centerCanvas.y - pageRect.minY)
+        _ = textOverlay.addBox(on: page, at: localPoint)
+    }
+
     func addStickyNote(color: StickyColor? = nil) {
         if model.annotationsHidden { model.annotationsHidden = false }
         if model.stickiesHidden { model.stickiesHidden = false }
@@ -614,6 +638,13 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             if copy.pageIndex > index { copy.pageIndex += 1 }
             return copy
         }
+        let shiftedBoxes = textOverlay.boxes.map { box -> PageTextBox in
+            var copy = box
+            if copy.pageIndex > index { copy.pageIndex += 1 }
+            return copy
+        }
+        textOverlay.setBoxes(shiftedBoxes)
+        model.store.saveTextBoxes(shiftedBoxes, for: model.noteID)
 
         selection.clear()
         commit(PKDrawing(strokes: strokes),
@@ -657,6 +688,14 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             if copy.pageIndex > index { copy.pageIndex -= 1 }
             return copy
         }
+        let shiftedBoxes = textOverlay.boxes.compactMap { box -> PageTextBox? in
+            if box.pageIndex == index { return nil }
+            var copy = box
+            if copy.pageIndex > index { copy.pageIndex -= 1 }
+            return copy
+        }
+        textOverlay.setBoxes(shiftedBoxes)
+        model.store.saveTextBoxes(shiftedBoxes, for: model.noteID)
 
         // Shift bookmarks
         let shiftedBookmarks = Set(model.bookmarkedPages.compactMap { p -> Int? in
@@ -757,9 +796,11 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         guard model.exportProgress == nil else { return }
         selection.clear()
         stickyOverlay.dismissKeyboard()
+        textOverlay.dismissEditing()
         flushSave()
         let drawing = format == .pdfClean ? PKDrawing() : activeDrawing
         let stickies = format == .pdfClean ? [] : stickyOverlay.notes
+        let textBoxes = format == .pdfClean ? [] : textOverlay.boxes
         let title = model.title
         let style = model.paperStyle
         let paperColor = model.paperColor
@@ -783,6 +824,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                                                      pdfURL: pdfURL,
                                                      pdfPageMap: pdfPageMap,
                                                      stickies: stickies,
+                                                     textBoxes: textBoxes,
                                                      pageCount: model.hasPDF ? pageCount : nil,
                                                      progress: progress)]
                 case .png:
@@ -793,6 +835,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                                                      pdfURL: pdfURL,
                                                      pdfPageMap: pdfPageMap,
                                                      stickies: stickies,
+                                                     textBoxes: textBoxes,
                                                      pageCount: model.hasPDF ? pageCount : nil,
                                                      progress: progress)
                 }

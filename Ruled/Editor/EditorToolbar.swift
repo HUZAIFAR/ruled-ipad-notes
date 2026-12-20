@@ -165,6 +165,9 @@ struct EditorToolbar: View {
             toolButton(.box, icon: model.selectionMode.symbol, label: "Select (\(model.selectionMode.label))")
             toolIcon("checkmark.rectangle", label: "Select all", selected: false) { model.canvas?.selectAll() }
             toolButton(.space, icon: "arrow.up.and.down.text.horizontal", label: "Insert space")
+            toolIcon("textbox", label: "Add text box", selected: false) {
+                model.canvas?.addTextBox()
+            }
             toolIcon("note.text.badge.plus", label: "Add sticky note", selected: false) {
                 model.canvas?.addStickyNote()
             }
