@@ -164,6 +164,7 @@ final class StickyNotesOverlay: UIView {
         let z = max(host.zoomScale, 0.01)
         let origin = canvasView.bounds.origin
         let visible = bounds.insetBy(dx: -80, dy: -80)
+        var visibilityChanged = false
         for note in notes {
             guard let view = views[note.id] else { continue }
             let page = PageLayout.pageRect(note.pageIndex)
@@ -175,10 +176,27 @@ final class StickyNotesOverlay: UIView {
                                      width: unscaledSize.width * z,
                                      height: unscaledSize.height * z)
             let offscreen = !visibleRect.intersects(visible) && activeNoteID != note.id
-            if view.isHidden != offscreen { view.isHidden = offscreen }
+            if view.isHidden != offscreen {
+                view.isHidden = offscreen
+                visibilityChanged = true
+            }
             if offscreen { continue }
 
             view.applyZoom(z, topLeft: CGPoint(x: screenX, y: screenY), size: unscaledSize)
+        }
+        rasterScheduler.layoutDidRun(zoom: z, visibilityChanged: visibilityChanged)
+    }
+
+    private lazy var rasterScheduler = OverlayRasterScheduler { [weak self] in self?.applyRasterScales() }
+
+    /// Sharp text for on-screen notes at the settled zoom; screen scale for the rest.
+    private func applyRasterScales() {
+        let z = max(host.zoomScale, 0.01)
+        let screenScale = max(1, window?.screen.scale ?? traitCollection.displayScale)
+        for view in views.values {
+            view.setRasterScale(view.isHidden
+                ? screenScale
+                : OverlayRaster.scale(zoom: z, screenScale: screenScale, size: view.bounds.size))
         }
     }
 
@@ -217,6 +235,7 @@ final class StickyNotesOverlay: UIView {
                 v.onEndEditing = { [weak self] _ in self?.endTextSessionSoon() }
                 addSubview(v)
                 views[note.id] = v
+                rasterScheduler.invalidate()
             }
         }
         updateVisibility()
@@ -233,6 +252,7 @@ final class StickyNotesOverlay: UIView {
         endTextSession()
         guard let i = notes.firstIndex(where: { $0.id == id }) else { return }
         let before = notes
+        rasterScheduler.invalidate()
         notes[i].isCollapsed.toggle()
         notes[i].clampToPage()
         notes[i].modified = Date()
@@ -312,6 +332,7 @@ final class StickyNotesOverlay: UIView {
 
     private func resize(_ id: UUID, deltaScreen: CGPoint, ended: Bool) {
         guard let i = notes.firstIndex(where: { $0.id == id }) else { return }
+        rasterScheduler.invalidate()  // the size cap depends on the item's size
         if gestureBefore == nil { gestureBefore = notes }
         let z = max(host.zoomScale, 0.01)
         notes[i].width += deltaScreen.x / z
@@ -536,6 +557,27 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
 
     private var lastAppliedSize: CGSize = .zero
     private var lastPlacement: (zoom: CGFloat, topLeft: CGPoint)?
+    private var rasterScale: CGFloat = 0
+
+    func setRasterScale(_ scale: CGFloat) {
+        guard abs(scale - rasterScale) > 0.001 else { return }
+        rasterScale = scale
+        OverlayRaster.apply(scale, to: self)
+    }
+
+    /// New text fragments created while typing start at screen scale; bring
+    /// them up to the note's raster scale once typing pauses.
+    private var rasterRefresh: DispatchWorkItem?
+    private func refreshRasterSoon() {
+        guard rasterScale > (window?.screen.scale ?? 2) + 0.001 else { return }
+        rasterRefresh?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            OverlayRaster.apply(self.rasterScale, to: self)
+        }
+        rasterRefresh = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+    }
 
     func applyZoom(_ zoom: CGFloat, topLeft: CGPoint, size: CGSize) {
         if lastAppliedSize != size {
@@ -637,6 +679,7 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
     }
 
     func textViewDidChange(_ textView: UITextView) {
+        refreshRasterSoon()
         onTextChange?(note.id, titleField.text ?? "", bodyView.text ?? "")
     }
 

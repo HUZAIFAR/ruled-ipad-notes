@@ -287,6 +287,7 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         let z = max(host.zoomScale, 0.01)
         let origin = canvasView.bounds.origin
         let visible = bounds.insetBy(dx: -80, dy: -80)
+        var visibilityChanged = false
         for box in boxes {
             guard let view = views[box.id] else { continue }
             let page = PageLayout.pageRect(box.pageIndex)
@@ -295,10 +296,27 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
             let size = CGSize(width: box.width, height: box.height)
             let rect = CGRect(x: sx, y: sy, width: size.width * z, height: size.height * z)
             let offscreen = !rect.intersects(visible) && activeID != box.id
-            if view.isHidden != offscreen { view.isHidden = offscreen }
-            if !offscreen {
-                view.applyZoom(z, topLeft: CGPoint(x: sx, y: sy), size: size)
+            if view.isHidden != offscreen {
+                view.isHidden = offscreen
+                visibilityChanged = true
             }
+            if !offscreen {
+                view.applyZoom(z, topLeft: CGPoint(x: sx, y: sy), size: size, container: bounds.size)
+            }
+        }
+        rasterScheduler.layoutDidRun(zoom: z, visibilityChanged: visibilityChanged)
+    }
+
+    private lazy var rasterScheduler = OverlayRasterScheduler { [weak self] in self?.applyRasterScales() }
+
+    /// Sharp text for on-screen boxes at the settled zoom; screen scale for the rest.
+    private func applyRasterScales() {
+        let z = max(host.zoomScale, 0.01)
+        let screenScale = max(1, window?.screen.scale ?? traitCollection.displayScale)
+        for view in views.values {
+            view.setRasterScale(view.isHidden
+                ? screenScale
+                : OverlayRaster.scale(zoom: z, screenScale: screenScale, size: view.bounds.size))
         }
     }
 
@@ -326,6 +344,7 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
                 v.onDelete = { [weak self] id in self?.delete(id) }
                 addSubview(v)
                 views[box.id] = v
+                rasterScheduler.invalidate()
             }
         }
     }
@@ -372,6 +391,7 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
 
     private func resize(_ id: UUID, deltaScreen: CGPoint, ended: Bool) {
         guard let i = boxes.firstIndex(where: { $0.id == id }) else { return }
+        rasterScheduler.invalidate()  // the size cap depends on the item's size
         let z = max(host.zoomScale, 0.01)
         boxes[i].width += deltaScreen.x / z
         boxes[i].height += deltaScreen.y / z
@@ -633,16 +653,36 @@ private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteracti
     }
 
     private var lastAppliedSize: CGSize = .zero
-    private var lastPlacement: (zoom: CGFloat, topLeft: CGPoint, containerWidth: CGFloat)?
+    private var lastPlacement: (zoom: CGFloat, topLeft: CGPoint, container: CGSize)?
+    private var rasterScale: CGFloat = 0
 
-    func applyZoom(_ zoom: CGFloat, topLeft: CGPoint, size: CGSize) {
+    func setRasterScale(_ scale: CGFloat) {
+        guard abs(scale - rasterScale) > 0.001 else { return }
+        rasterScale = scale
+        OverlayRaster.apply(scale, to: self)
+    }
+
+    /// New text fragments created while typing start at screen scale; bring
+    /// them up to the box's raster scale once typing pauses.
+    private var rasterRefresh: DispatchWorkItem?
+    private func refreshRasterSoon() {
+        guard rasterScale > (window?.screen.scale ?? 2) + 0.001 else { return }
+        rasterRefresh?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            OverlayRaster.apply(self.rasterScale, to: self)
+        }
+        rasterRefresh = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+    }
+
+    func applyZoom(_ zoom: CGFloat, topLeft: CGPoint, size: CGSize, container: CGSize) {
         let safeZoom = max(zoom, 0.01)
-        let containerWidth = superview?.bounds.width ?? 744
         if lastAppliedSize == size, let last = lastPlacement,
-           last.zoom == zoom, last.topLeft == topLeft, last.containerWidth == containerWidth {
+           last.zoom == zoom, last.topLeft == topLeft, last.container == container {
             return
         }
-        lastPlacement = (zoom, topLeft, containerWidth)
+        lastPlacement = (zoom, topLeft, container)
         if lastAppliedSize != size {
             lastAppliedSize = size
             transform = .identity
@@ -652,8 +692,8 @@ private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteracti
             CATransaction.setDisableActions(true)
             borderLayer.frame = bounds
             borderLayer.path = UIBezierPath(roundedRect: bounds, cornerRadius: 6).cgPath
-            dragHandle.frame = CGRect(x: -10, y: -10, width: 20, height: 20)
-            resizeHandle.frame = CGRect(x: size.width - 20, y: size.height - 20, width: 22, height: 22)
+            dragHandle.bounds = CGRect(x: 0, y: 0, width: 20, height: 20)
+            resizeHandle.bounds = CGRect(x: 0, y: 0, width: 22, height: 22)
             let p = UIBezierPath()
             p.move(to: CGPoint(x: 9, y: 18))
             p.addLine(to: CGPoint(x: 18, y: 9))
@@ -663,15 +703,27 @@ private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteracti
             CATransaction.commit()
         }
 
-        let barW: CGFloat = 216
-        let barH: CGFloat = 30
-        let barY: CGFloat = topLeft.y < (barH + 10) * safeZoom ? size.height + 6 : -barH - 6
-        let rawBarX = (size.width - barW) / 2
-        let minBarX = (8 - topLeft.x) / safeZoom
-        let maxBarX = (containerWidth - 8 - topLeft.x) / safeZoom - barW
-        let barX = maxBarX >= minBarX ? min(max(rawBarX, minBarX), maxBarX) : rawBarX
-        toolbar.frame = CGRect(x: barX, y: barY, width: barW, height: barH)
+        // The toolbar and handles keep a constant on-screen size: they are
+        // counter-scaled against the box's zoom transform and placed in screen
+        // terms, the toolbar above the box (below it near the top) and clamped
+        // inside the visible area.
+        let unscale = CGAffineTransform(scaleX: 1 / safeZoom, y: 1 / safeZoom)
+        let screenBox = CGRect(x: topLeft.x, y: topLeft.y, width: size.width * safeZoom, height: size.height * safeZoom)
+        let barSize = CGSize(width: 216, height: 30)
+        var barY = screenBox.minY - barSize.height - 6
+        if barY < 8 { barY = screenBox.maxY + 6 }
+        barY = min(max(barY, 8), max(8, container.height - 8 - barSize.height))
+        let barX = min(max(screenBox.midX - barSize.width / 2, 8), max(8, container.width - 8 - barSize.width))
+        toolbar.transform = .identity
+        toolbar.bounds = CGRect(origin: .zero, size: barSize)
         stack.frame = toolbar.bounds.insetBy(dx: 6, dy: 2)
+        toolbar.transform = unscale
+        toolbar.center = CGPoint(x: (barX + barSize.width / 2 - topLeft.x) / safeZoom,
+                                 y: (barY + barSize.height / 2 - topLeft.y) / safeZoom)
+        dragHandle.transform = unscale
+        dragHandle.center = .zero
+        resizeHandle.transform = unscale
+        resizeHandle.center = CGPoint(x: size.width - 9 / safeZoom, y: size.height - 9 / safeZoom)
 
         transform = CGAffineTransform(scaleX: zoom, y: zoom)
         center = CGPoint(x: topLeft.x + size.width * zoom / 2,
@@ -697,6 +749,7 @@ private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteracti
     }
 
     func textViewDidChange(_ textView: UITextView) {
+        refreshRasterSoon()
         box.text = textView.text ?? ""
         applyStyleIfNeeded()  // a style change deferred during composition
         onTextChange?(box.id, box.text)
