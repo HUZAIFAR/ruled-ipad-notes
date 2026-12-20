@@ -56,11 +56,15 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         didSet { updateTouchTypes() }
     }
 
-    private(set) var isCommitting = false
-    var isDragging: Bool {
+    var isDragging: Bool { dragBaseDrawing != nil }
+
+    /// The whole drawing while selected strokes are lifted for a move or
+    /// resize; the canvas then holds only the strokes left behind.
+    var dragBaseDrawing: PKDrawing? {
         switch drag {
-        case .move, .resize: return true
-        default: return false
+        case let .move(_, base, _, _, _): return base
+        case let .resize(_, base, _, _, _, _): return base
+        default: return nil
         }
     }
 
@@ -227,15 +231,22 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
     }
 
     private func abandonDrag() {
-        switch drag {
-        case .move: finishMove(dx: 0, dy: 0)
-        case let .resize(_, _, _, _, rect, _): finishResize(scale: 1, anchor: rect.origin)
-        default: break
-        }
+        restoreLiftedInk()
         canvasView.panGestureRecognizer.isEnabled = true
         marquee.isHidden = true
         lassoView.isHidden = true
         drag = .abandoned
+    }
+
+    /// Puts back exactly the drawing from before a move or resize began; the
+    /// selection stays where it was.
+    private func restoreLiftedInk() {
+        guard let base = dragBaseDrawing else { return }
+        drag = nil
+        canvasView.panGestureRecognizer.isEnabled = true
+        host.setDrawingQuietly(base)
+        layout()
+        retireSnapshot()
     }
 
     // MARK: Marquee & Lasso
@@ -373,19 +384,17 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         snapshotRect = liftSnapshot(moving: moving, rect: rect)
         drag = .move(start: start, base: base, rest: rest, moving: moving, rect: rect)
         canvasView.panGestureRecognizer.isEnabled = false
-        isCommitting = true
-        host.noteUndoManager.disableUndoRegistration()
-        canvasView.drawing = PKDrawing(strokes: rest)
-        host.noteUndoManager.enableUndoRegistration()
-        isCommitting = false
+        host.setDrawingQuietly(PKDrawing(strokes: rest))
     }
 
     private func finishMove(dx: CGFloat, dy: CGFloat) {
         guard case let .move(_, base, rest, moving, rect) = drag else { return }
         drag = nil
         canvasView.panGestureRecognizer.isEnabled = true
-        let clampedDX = max(-rect.minX, min(dx, PageLayout.canvasWidth - rect.maxX))
-        let clampedDY = max(-rect.minY, dy)
+        // Keep the selection on the canvas, but never push it when it wasn't
+        // dragged (it may already overhang an edge by its padding).
+        let clampedDX = min(max(dx, min(-rect.minX, 0)), max(PageLayout.canvasWidth - rect.maxX, 0))
+        let clampedDY = max(dy, min(-rect.minY, 0))
         if clampedDX != 0 || clampedDY != 0 {
             keepCircleAction = nil
             menu.setShowsKeepCircle(false)
@@ -396,16 +405,11 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
             s.transform = s.transform.concatenating(shift)
             return s
         }
-        let result = PKDrawing(strokes: rest + moved)
-        isCommitting = true
         if clampedDX == 0 && clampedDY == 0 {
-            host.noteUndoManager.disableUndoRegistration()
-            canvasView.drawing = base
-            host.noteUndoManager.enableUndoRegistration()
+            host.setDrawingQuietly(base)
         } else {
-            host.commit(result, previous: base, actionName: "Move")
+            host.commit(PKDrawing(strokes: rest + moved), previous: base, actionName: "Move")
         }
-        isCommitting = false
 
         let count = rest.count
         selectedIndices = clampedDX == 0 && clampedDY == 0 ? selectedIndices : Array(count..<(count + moved.count))
@@ -423,11 +427,7 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         snapshotRect = snapRect
         drag = .resize(start: start, base: base, rest: rest, moving: moving, rect: rect, snapBase: snapRect)
         canvasView.panGestureRecognizer.isEnabled = false
-        isCommitting = true
-        host.noteUndoManager.disableUndoRegistration()
-        canvasView.drawing = PKDrawing(strokes: rest)
-        host.noteUndoManager.enableUndoRegistration()
-        isCommitting = false
+        host.setDrawingQuietly(PKDrawing(strokes: rest))
     }
 
     private func finishResize(scale: CGFloat, anchor: CGPoint) {
@@ -446,16 +446,11 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
             s.transform = s.transform.concatenating(t)
             return s
         }
-        let result = PKDrawing(strokes: rest + scaled)
-        isCommitting = true
         if abs(scale - 1.0) < 0.01 {
-            host.noteUndoManager.disableUndoRegistration()
-            canvasView.drawing = base
-            host.noteUndoManager.enableUndoRegistration()
+            host.setDrawingQuietly(base)
         } else {
-            host.commit(result, previous: base, actionName: "Resize")
+            host.commit(PKDrawing(strokes: rest + scaled), previous: base, actionName: "Resize")
         }
-        isCommitting = false
 
         let count = rest.count
         selectedIndices = abs(scale - 1.0) < 0.01 ? selectedIndices : Array(count..<(count + scaled.count))
@@ -488,9 +483,7 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
             return s
         }
         guard !copies.isEmpty else { return }
-        isCommitting = true
         host.commit(PKDrawing(strokes: strokes + copies), previous: base, actionName: "Duplicate")
-        isCommitting = false
         let start = strokes.count
         selectedIndices = Array(start..<(start + copies.count))
         selectionRect = rect.offsetBy(dx: dx, dy: dy)
@@ -510,9 +503,7 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
             s.ink = PKInk(s.ink.inkType, color: color.withAlphaComponent(alpha))
             return s
         }
-        isCommitting = true
         host.commit(PKDrawing(strokes: recolored), previous: base, actionName: "Recolor")
-        isCommitting = false
         layout()
     }
 

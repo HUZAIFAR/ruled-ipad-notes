@@ -85,9 +85,20 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
     var zoomScale: CGFloat { canvasView.zoomScale }
 
-    /// Always returns the real ink drawing, even when annotations are hidden.
+    /// The note's whole ink, even while it is hidden or while selected
+    /// strokes are lifted off the canvas for a move or resize.
     var activeDrawing: PKDrawing {
-        hiddenDrawing ?? canvasView.drawing
+        hiddenDrawing ?? selection.dragBaseDrawing ?? canvasView.drawing
+    }
+
+    /// Shows `drawing` on the canvas without an undo step, a save or pen
+    /// gesture checks: for ink lifted while it is moved, and put back after.
+    func setDrawingQuietly(_ drawing: PKDrawing) {
+        isApplyingInternalChange = true
+        noteUndoManager.disableUndoRegistration()
+        canvasView.drawing = drawing
+        noteUndoManager.enableUndoRegistration()
+        isApplyingInternalChange = false
     }
 
     var currentStickies: [StickyNote] {
@@ -429,15 +440,11 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
         guard !isLoading, !isApplyingInternalChange else { return }
-        if !selection.isCommitting && !selection.isDragging {
-            selection.clear()
-        }
+        selection.clear() // stroke indices may have changed
 
         // Handle natural pen gestures when a single new ink stroke completes.
         if !model.annotationsHidden,
            !model.inkHidden,
-           !selection.isCommitting,
-           !selection.isDragging,
            (model.tool == .pen || model.tool == .highlighter),
            tryHandleNaturalGesture(on: canvasView.drawing) {
             return
@@ -614,6 +621,10 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     /// Applies `edit` as one undoable step; `undo` holds the same parts as
     /// they were before. Undo applies `undo` and registers `edit` as the redo.
     func commit(_ edit: NoteEdit, undo: NoteEdit, actionName: String) {
+        if edit.drawing != nil, noteUndoManager.isUndoing || noteUndoManager.isRedoing {
+            selection.cancelActiveDrag()
+            selection.clear() // its stroke indices belong to the ink being replaced
+        }
         registerUndo(edit, undo: undo, actionName: actionName)
         apply(edit)
     }
@@ -1318,7 +1329,6 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         stickyOverlay.flushPendingChanges()
         textOverlay.flushPendingChanges()
         flushPendingOverlayUndo()
-        if selection.isDragging { selection.cancelActiveDrag() }
         saveWork?.cancel()
         saveWork = nil
         let layers = unsaved
