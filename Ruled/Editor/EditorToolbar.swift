@@ -44,7 +44,7 @@ struct EditorToolbar: View {
         HStack(spacing: 0) {
             leading(titleWidth: titleWidth)
             Spacer(minLength: 10)
-            tools(tight: true)
+            tools(tight: true, toggles: false)
             Spacer(minLength: 10)
             actions(pages: .buttons, tight: true)
         }
@@ -96,7 +96,7 @@ struct EditorToolbar: View {
             .padding(.leading, cornerPadding(rowTop: 0))
             .frame(height: 46)
             HStack(spacing: 4) {
-                history
+                history()
                 Spacer(minLength: 0)
                 actions(history: false, pages: .none)
             }
@@ -174,16 +174,19 @@ struct EditorToolbar: View {
 
     /// Minimalist primary tool strip: Pen, Highlighter, Eraser, Lasso/Box.
     /// All secondary tools live neatly inside the ••• menu.
-    private func tools(tight: Bool = false) -> some View {
+    /// `toggles: false` leaves the inline Ruler and Scribble to Erase toggles
+    /// out (both are also in the ••• menu), so the single-row toolbar still
+    /// fits an iPad mini or 11-inch iPad in landscape.
+    private func tools(tight: Bool = false, toggles: Bool = true) -> some View {
         HStack(spacing: toolSpacing(tight)) {
-            toolButton(.pen, icon: "pencil.tip", label: "Pen")
-            toolButton(.highlighter, icon: "highlighter", label: "Highlighter")
-            toolButton(.eraser, icon: "eraser", label: "Eraser")
-            toolButton(.box, icon: model.selectionMode.symbol, label: "Select (\(model.selectionMode.label))")
+            toolButton(.pen, icon: "pencil.tip", label: "Pen", tight: tight)
+            toolButton(.highlighter, icon: "highlighter", label: "Highlighter", tight: tight)
+            toolButton(.eraser, icon: "eraser", label: "Eraser", tight: tight)
+            toolButton(.box, icon: model.selectionMode.symbol, label: "Select (\(model.selectionMode.label))", tight: tight)
 
             divider(tight: tight)
 
-            options(tight: tight)
+            options(tight: tight, toggles: toggles)
         }
     }
 
@@ -191,11 +194,11 @@ struct EditorToolbar: View {
     /// (invisibly) at once, so the section is always as wide as the widest and
     /// the tool buttons, and the rest of the toolbar, never shift or re-wrap
     /// when the tool changes.
-    private func options(tight: Bool) -> some View {
+    private func options(tight: Bool, toggles: Bool = true) -> some View {
         ZStack(alignment: .leading) {
             Group {
-                inkOptions(.pen, tight: tight)
-                inkOptions(.highlighter, tight: tight)
+                inkOptions(.pen, tight: tight, toggles: toggles)
+                inkOptions(.highlighter, tight: tight, toggles: toggles)
                 eraserOptions(tight: tight)
                 selectionOptions(tight: tight)
                 tapeOptions(tight: tight)
@@ -205,9 +208,9 @@ struct EditorToolbar: View {
 
             switch model.tool {
             case .pen:
-                inkOptions(.pen, tight: tight)
+                inkOptions(.pen, tight: tight, toggles: toggles)
             case .highlighter:
-                inkOptions(.highlighter, tight: tight)
+                inkOptions(.highlighter, tight: tight, toggles: toggles)
             case .eraser:
                 eraserOptions(tight: tight)
             case .box:
@@ -222,7 +225,7 @@ struct EditorToolbar: View {
         }
     }
 
-    private func inkOptions(_ tool: EditorTool, tight: Bool) -> some View {
+    private func inkOptions(_ tool: EditorTool, tight: Bool, toggles: Bool = true) -> some View {
         let pen = tool == .pen
         let palette = pen ? PenColor.palette : Highlighter.palette
         let widths = pen ? PenWidth.all : Highlighter.widths
@@ -241,7 +244,7 @@ struct EditorToolbar: View {
                             .fill(ink.color)
                             .frame(width: 22, height: 22)
                     }
-                    .frame(width: 36, height: 44)
+                    .frame(width: tight ? 32 : 36, height: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -260,7 +263,7 @@ struct EditorToolbar: View {
                         .frame(width: width.dot, height: width.dot)
                         .frame(width: 32, height: 32)
                         .background(selection(widthIndex == width.id))
-                        .frame(width: 38, height: 44)
+                        .frame(width: tight ? 34 : 38, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -268,6 +271,7 @@ struct EditorToolbar: View {
                 .accessibilityAddTraits(widthIndex == width.id ? .isSelected : [])
             }
 
+            if toggles {
             divider(tight: tight)
             Button {
                 model.rulerActive.toggle()
@@ -278,7 +282,7 @@ struct EditorToolbar: View {
                     .foregroundStyle(model.rulerActive ? Color.accentColor : Color.secondary.opacity(0.6))
                     .frame(width: 32, height: 32)
                     .background(selection(model.rulerActive))
-                    .frame(width: 38, height: 44)
+                    .frame(width: tight ? 34 : 38, height: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -297,13 +301,14 @@ struct EditorToolbar: View {
                         .foregroundStyle(model.scribbleToErase ? Color.accentColor : Color.secondary.opacity(0.6))
                         .frame(width: 32, height: 32)
                         .background(selection(model.scribbleToErase))
-                        .frame(width: 38, height: 44)
+                        .frame(width: tight ? 34 : 38, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Scribble to Erase")
                 .accessibilityValue(model.scribbleToErase ? "On" : "Off")
                 .accessibilityAddTraits(model.scribbleToErase ? .isSelected : [])
+            }
             }
         }
     }
@@ -339,7 +344,7 @@ struct EditorToolbar: View {
                         .frame(width: size.dot, height: size.dot)
                         .frame(width: 32, height: 32)
                         .background(selection(model.eraserSizeIndex == size.id))
-                        .frame(width: 38, height: 44)
+                        .frame(width: tight ? 34 : 38, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -361,7 +366,7 @@ struct EditorToolbar: View {
                             .fill(choice.color)
                             .frame(width: 20, height: 20)
                     }
-                    .frame(width: 36, height: 44)
+                    .frame(width: tight ? 32 : 36, height: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -404,15 +409,15 @@ struct EditorToolbar: View {
             .minimumScaleFactor(0.8)
     }
 
-    @ViewBuilder private var history: some View {
-        iconButton("arrow.uturn.backward", label: "Undo", disabled: !model.canUndo) { model.canvas?.undo() }
-        iconButton("arrow.uturn.forward", label: "Redo", disabled: !model.canRedo) { model.canvas?.redo() }
+    @ViewBuilder private func history(tight: Bool = false) -> some View {
+        iconButton("arrow.uturn.backward", label: "Undo", disabled: !model.canUndo, tight: tight) { model.canvas?.undo() }
+        iconButton("arrow.uturn.forward", label: "Redo", disabled: !model.canRedo, tight: tight) { model.canvas?.redo() }
     }
 
     /// Minimalist primary actions: Undo/Redo, Eye, Bookmark, First/Page/Last, •••, Live, Share.
     private func actions(history showsHistory: Bool = true, pages: PageControls, tight: Bool = false) -> some View {
         HStack(spacing: tight ? 1 : 4) {
-            if showsHistory { history }
+            if showsHistory { history(tight: tight) }
 
             // Eye toggle: hides every layer, or brings back whichever are hidden.
             let anyHidden = anyLayerHidden
@@ -429,7 +434,7 @@ struct EditorToolbar: View {
                         RoundedRectangle(cornerRadius: 8)
                             .fill(anyHidden ? Color.orange : Color.clear)
                     )
-                    .frame(width: 44, height: 44)
+                    .frame(width: tight ? 36 : 44, height: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -440,24 +445,24 @@ struct EditorToolbar: View {
                 Image(systemName: model.isCurrentPageBookmarked ? "bookmark.fill" : "bookmark")
                     .font(.system(size: 17, weight: .regular))
                     .foregroundStyle(model.isCurrentPageBookmarked ? Color.orange : Color.accentColor)
-                    .frame(width: 44, height: 44)
+                    .frame(width: tight ? 36 : 44, height: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(model.isCurrentPageBookmarked ? "Remove bookmark" : "Bookmark page")
 
             if pages == .buttons {
-                iconButton("arrow.up.to.line", label: "First page", disabled: false) { model.canvas?.goToFirstPage() }
+                iconButton("arrow.up.to.line", label: "First page", disabled: false, tight: tight) { model.canvas?.goToFirstPage() }
                     .padding(.leading, tight ? 1 : 2)
                 pageChip
-                iconButton("arrow.down.to.line", label: "Last page", disabled: false) { model.canvas?.goToLastPage() }
+                iconButton("arrow.down.to.line", label: "Last page", disabled: false, tight: tight) { model.canvas?.goToLastPage() }
             } else if pages == .chip {
                 pageChip
             }
 
-            moreMenu(pages: pages)
+            moreMenu(pages: pages, tight: tight)
 
-            ToolbarLiveButton(isPresented: $showLive)
+            ToolbarLiveButton(isPresented: $showLive, width: tight ? 36 : 44)
 
             Menu {
                 Section("Share whole note") {
@@ -474,7 +479,7 @@ struct EditorToolbar: View {
             } label: {
                 Image(systemName: "square.and.arrow.up")
                     .font(.system(size: 18, weight: .regular))
-                    .frame(width: 44, height: 44)
+                    .frame(width: tight ? 36 : 44, height: 44)
                     .contentShape(Rectangle())
             }
             .background(GeometryReader { geo in
@@ -515,7 +520,7 @@ struct EditorToolbar: View {
 
     // MARK: Secondary Tools & Options Menu (•••)
 
-    private func moreMenu(pages: PageControls) -> some View {
+    private func moreMenu(pages: PageControls, tight: Bool = false) -> some View {
         Menu {
             // Insert
             Section("Insert") {
@@ -674,7 +679,7 @@ struct EditorToolbar: View {
         } label: {
             Image(systemName: "ellipsis.circle")
                 .font(.system(size: 19, weight: .regular))
-                .frame(width: 44, height: 44)
+                .frame(width: tight ? 36 : 44, height: 44)
                 .contentShape(Rectangle())
                 .overlay(alignment: .topTrailing) {
                     if audio.isRecording {
@@ -736,11 +741,12 @@ struct EditorToolbar: View {
             .fill(selected ? Color.accentColor.opacity(0.14) : .clear)
     }
 
-    private func toolButton(_ tool: EditorTool, icon: String, label: String) -> some View {
-        toolIcon(icon, label: label, selected: model.tool == tool) { model.tool = tool }
+    private func toolButton(_ tool: EditorTool, icon: String, label: String, tight: Bool = false) -> some View {
+        toolIcon(icon, label: label, selected: model.tool == tool, tight: tight) { model.tool = tool }
     }
 
-    private func toolIcon(_ icon: String, label: String, selected: Bool, action: @escaping () -> Void) -> some View {
+    private func toolIcon(_ icon: String, label: String, selected: Bool, tight: Bool = false,
+                          action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
                 .font(.system(size: 18, weight: selected ? .semibold : .regular))
@@ -750,7 +756,7 @@ struct EditorToolbar: View {
                     RoundedRectangle(cornerRadius: 10)
                         .fill(selected ? Color.accentColor : Color.clear)
                 )
-                .frame(width: 44, height: 44)
+                .frame(width: tight ? 40 : 44, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -758,11 +764,12 @@ struct EditorToolbar: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    private func iconButton(_ icon: String, label: String, disabled: Bool, action: @escaping () -> Void) -> some View {
+    private func iconButton(_ icon: String, label: String, disabled: Bool, tight: Bool = false,
+                            action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
                 .font(.system(size: 17, weight: .regular))
-                .frame(width: 44, height: 44)
+                .frame(width: tight ? 36 : 44, height: 44)
                 .contentShape(Rectangle())
         }
         .disabled(disabled)
@@ -774,13 +781,14 @@ struct EditorToolbar: View {
 /// survives a change of toolbar layout.
 private struct ToolbarLiveButton: View {
     @Binding var isPresented: Bool
+    var width: CGFloat = 44
     @ObservedObject private var live = LiveShareService.shared
 
     var body: some View {
         Button { isPresented = true } label: {
             Image(systemName: "dot.radiowaves.left.and.right")
                 .font(.system(size: 18, weight: .regular))
-                .frame(width: 44, height: 44)
+                .frame(width: width, height: 44)
                 .contentShape(Rectangle())
                 .overlay(alignment: .topTrailing) {
                     if let color = indicatorColor {
