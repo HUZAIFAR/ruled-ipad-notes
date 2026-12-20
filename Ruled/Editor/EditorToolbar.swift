@@ -363,16 +363,11 @@ struct EditorToolbar: View {
         HStack(spacing: tight ? 1 : 4) {
             if showsHistory { history }
 
-            // Eye toggle: hide or show all annotations cleanly.
-            let anyHidden = model.annotationsHidden || model.inkHidden
+            // Eye toggle: hides every layer, or brings back whichever are hidden.
+            let anyHidden = anyLayerHidden
             Button {
                 withAnimation(.easeInOut(duration: 0.16)) {
-                    if anyHidden {
-                        model.annotationsHidden = false
-                        model.inkHidden = false
-                    } else {
-                        model.annotationsHidden = true
-                    }
+                    if anyHidden { showAllLayers() } else { model.annotationsHidden = true }
                 }
             } label: {
                 Image(systemName: anyHidden ? "eye.slash.fill" : "eye")
@@ -385,7 +380,7 @@ struct EditorToolbar: View {
                     )
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(anyHidden ? "Show writing" : "Hide writing")
+            .accessibilityLabel(anyHidden ? "Show hidden layers" : "Hide writing")
 
             // Bookmark current page
             Button { model.toggleCurrentPageBookmark() } label: {
@@ -434,6 +429,33 @@ struct EditorToolbar: View {
             })
             .accessibilityLabel("Share")
         }
+    }
+
+    // MARK: Layers
+
+    /// True when any of the six layer flags hides something.
+    private var anyLayerHidden: Bool {
+        model.annotationsHidden || model.inkHidden || model.stickiesHidden
+            || model.textBoxesHidden || model.imagesHidden || model.tapesHidden
+    }
+
+    private func showAllLayers() {
+        model.annotationsHidden = false
+        model.inkHidden = false
+        model.stickiesHidden = false
+        model.textBoxesHidden = false
+        model.imagesHidden = false
+        model.tapesHidden = false
+    }
+
+    /// A per-layer toggle. While Hide All is on every layer is hidden anyway, so
+    /// the switch reads on and is locked until Hide All is turned off.
+    private func layerToggle(_ title: String, symbol: String, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: Binding(get: { model.annotationsHidden || isOn.wrappedValue },
+                             set: { isOn.wrappedValue = $0 })) {
+            Label(title, systemImage: symbol)
+        }
+        .disabled(model.annotationsHidden)
     }
 
     // MARK: Secondary Tools & Options Menu (•••)
@@ -487,21 +509,12 @@ struct EditorToolbar: View {
                         Label("Hide All Layers", systemImage: "eye.slash")
                     }
                     Divider()
-                    Toggle(isOn: $model.inkHidden) {
-                        Label("Hide Handwriting", systemImage: "pencil.tip")
-                    }
-                    Toggle(isOn: $model.stickiesHidden) {
-                        Label("Hide Sticky Notes", systemImage: "note.text")
-                    }
-                    Toggle(isOn: $model.textBoxesHidden) {
-                        Label("Hide Text Boxes", systemImage: "textbox")
-                    }
-                    Toggle(isOn: $model.imagesHidden) {
-                        Label("Hide Images", systemImage: "photo")
-                    }
-                    Toggle(isOn: $model.tapesHidden) {
-                        Label("Hide Study Tape", systemImage: "rectangle.fill.on.rectangle.angled.fill")
-                    }
+                    layerToggle("Hide Handwriting", symbol: "pencil.tip", isOn: $model.inkHidden)
+                    layerToggle("Hide Sticky Notes", symbol: "note.text", isOn: $model.stickiesHidden)
+                    layerToggle("Hide Text Boxes", symbol: "textbox", isOn: $model.textBoxesHidden)
+                    layerToggle("Hide Images", symbol: "photo", isOn: $model.imagesHidden)
+                    layerToggle("Hide Study Tape", symbol: "rectangle.fill.on.rectangle.angled.fill",
+                                isOn: $model.tapesHidden)
                 } label: {
                     Label("Layers", systemImage: "square.3.layers.3d")
                 }
