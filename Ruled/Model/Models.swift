@@ -125,9 +125,15 @@ extension NoteMeta {
         paperColor = (try? c.decodeIfPresent(PaperColor.self, forKey: .paperColor)) ?? .white
         sourceID = try? c.decodeIfPresent(String.self, forKey: .sourceID)
         hasPDF = (try? c.decodeIfPresent(Bool.self, forKey: .hasPDF)) ?? false
-        pdfPageMap = try? c.decodeIfPresent([Int?].self, forKey: .pdfPageMap)
+        if let rawMap = try? c.decodeIfPresent([Int?].self, forKey: .pdfPageMap) {
+            pdfPageMap = Array(rawMap.prefix(PageLayout.maxPages)).map { entry in
+                entry.flatMap { $0 >= 0 ? $0 : nil }
+            }
+        } else {
+            pdfPageMap = nil
+        }
         let rawBookmarks = (try? c.decodeIfPresent(Set<Int>.self, forKey: .bookmarkedPages)) ?? []
-        bookmarkedPages = rawBookmarks.filter { $0 >= 0 && $0 < PageLayout.maxPages }
+        bookmarkedPages = rawBookmarks.filter { $0 >= 0 && $0 < pageCount }
     }
 }
 

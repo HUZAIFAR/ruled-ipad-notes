@@ -9,7 +9,8 @@ struct AudioRecording: Codable, Identifiable, Equatable {
     var duration: TimeInterval = 0
 
     var formattedDuration: String {
-        let total = max(0, Int(duration.rounded()))
+        guard duration.isFinite, duration > 0 else { return "0:00" }
+        let total = Int(min(duration, 359_999).rounded())
         let h = total / 3600
         let m = (total % 3600) / 60
         let s = total % 60

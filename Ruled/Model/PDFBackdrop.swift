@@ -28,6 +28,7 @@ final class PDFBackdrop {
     /// when zooming in.
     private let cache = NSCache<NSString, UIImage>()
     private let lock = NSLock()
+    private let inFlightLock = NSLock()
     private let renderQueue = DispatchQueue(label: "ruled.pdf.render", qos: .userInitiated)
     private var inFlight = Set<String>()
 
@@ -63,9 +64,9 @@ final class PDFBackdrop {
         }
 
         // Kick off async render for the desired bucket if not already running.
-        lock.lock()
+        inFlightLock.lock()
         let shouldStart = inFlight.insert(key).inserted
-        lock.unlock()
+        inFlightLock.unlock()
         if shouldStart {
             renderQueue.async { [weak self] in
                 guard let self else { return }
@@ -74,9 +75,9 @@ final class PDFBackdrop {
                     let cost = Int(image.size.width * image.scale * image.size.height * image.scale * 4)
                     self.cache.setObject(image, forKey: key as NSString, cost: cost)
                 }
-                self.lock.lock()
+                self.inFlightLock.lock()
                 self.inFlight.remove(key)
-                self.lock.unlock()
+                self.inFlightLock.unlock()
                 DispatchQueue.main.async(execute: onReady)
             }
         }
@@ -170,7 +171,7 @@ final class PDFBackdrop {
             boxType = .mediaBox
             box = page.getBoxRect(.mediaBox)
         }
-        guard box.width > 0, box.height > 0 else { return }
+        guard box.width.isFinite, box.height.isFinite, box.width > 0, box.height > 0 else { return }
 
         let rotation = ((page.rotationAngle % 360) + 360) % 360
         let rotated = rotation == 90 || rotation == 270

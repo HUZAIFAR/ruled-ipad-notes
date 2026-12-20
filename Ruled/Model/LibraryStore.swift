@@ -512,19 +512,63 @@ final class LibraryStore: ObservableObject {
         }
     }
 
+    private func safeChildURL(in folder: URL, fileName: String) -> URL? {
+        guard !fileName.isEmpty,
+              fileName != ".",
+              fileName != "..",
+              fileName == (fileName as NSString).lastPathComponent,
+              !fileName.contains("/"),
+              !fileName.contains("\\") else { return nil }
+        return folder.appendingPathComponent(fileName)
+    }
+
+    /// Normalizes EXIF imageOrientation and bounds huge camera photos before PNG encoding.
+    private static func normalizedPNGData(from image: UIImage, maxDimension: CGFloat = 2048) -> Data? {
+        let size = image.size
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return nil }
+        let longest = max(size.width, size.height)
+        let needsScale = longest > maxDimension
+        let needsRotate = image.imageOrientation != .up
+        if !needsScale && !needsRotate {
+            return image.pngData()
+        }
+        let scale = needsScale ? maxDimension / longest : 1.0
+        let target = CGSize(width: (size.width * scale).rounded(), height: (size.height * scale).rounded())
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = false
+        let rendered = UIGraphicsImageRenderer(size: target, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+        return rendered.pngData()
+    }
+
     func writePageImageData(_ image: UIImage, fileName: String, for id: UUID) {
+        guard index.notes.contains(where: { $0.id == id }) else { return }
         let folder = imagesFolderURL(for: id)
-        let fileURL = folder.appendingPathComponent(fileName)
+        guard let fileURL = safeChildURL(in: folder, fileName: fileName) else { return }
         ioQueue.async {
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            if let png = image.pngData() {
+            if let png = Self.normalizedPNGData(from: image) {
                 try? png.write(to: fileURL, options: .atomic)
             }
         }
     }
 
+    func copyPageImage(from sourceName: String, to destName: String, for id: UUID) {
+        guard index.notes.contains(where: { $0.id == id }) else { return }
+        let folder = imagesFolderURL(for: id)
+        guard let src = safeChildURL(in: folder, fileName: sourceName),
+              let dst = safeChildURL(in: folder, fileName: destName) else { return }
+        ioQueue.async {
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try? FileManager.default.removeItem(at: dst)
+            try? FileManager.default.copyItem(at: src, to: dst)
+        }
+    }
+
     func deletePageImageFile(_ fileName: String, for id: UUID) {
-        let fileURL = imagesFolderURL(for: id).appendingPathComponent(fileName)
+        guard let fileURL = safeChildURL(in: imagesFolderURL(for: id), fileName: fileName) else { return }
         ioQueue.async {
             try? FileManager.default.removeItem(at: fileURL)
         }
@@ -581,7 +625,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func deleteAudioFile(_ fileName: String, for id: UUID) {
-        let fileURL = audioFolderURL(for: id).appendingPathComponent(fileName)
+        guard let fileURL = safeChildURL(in: audioFolderURL(for: id), fileName: fileName) else { return }
         ioQueue.async {
             try? FileManager.default.removeItem(at: fileURL)
         }
@@ -609,7 +653,7 @@ final class LibraryStore: ObservableObject {
         let firstPageStickies = stickies?.filter { $0.pageIndex == 0 } ?? []
 
         index.notes[i].modified = Date()
-        index.notes[i].pageCount = pageCount
+        index.notes[i].pageCount = min(PageLayout.maxPages, max(1, pageCount))
         if let pdfPageMap { index.notes[i].pdfPageMap = pdfPageMap }
         touchFolder(index.notes[i].folderID)
         persist()

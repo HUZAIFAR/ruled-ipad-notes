@@ -70,7 +70,16 @@ enum NoteExporter {
         let count = min(PageLayout.maxPages, max(layerCount, pageCount ?? 1))
         let inked = inkedPages(drawing)
         let folder = try freshExportFolder()
-        let pdfDoc = pdfURL.flatMap { CGPDFDocument($0 as CFURL) }
+        let pdfDoc: CGPDFDocument?
+        if let pdfURL {
+            guard let doc = CGPDFDocument(pdfURL as CFURL), doc.isUnlocked, doc.numberOfPages > 0 else {
+                try? FileManager.default.removeItem(at: folder)
+                throw ExportError(message: "Couldn’t open the PDF background for export.")
+            }
+            pdfDoc = doc
+        } else {
+            pdfDoc = nil
+        }
         let format = UIGraphicsImageRendererFormat()
         format.scale = pngScale
         format.opaque = true
@@ -117,7 +126,15 @@ enum NoteExporter {
                                          pageImages: pageImages, tapes: tapes)
         let count = min(PageLayout.maxPages, max(layerCount, pageCount ?? 1))
         let inked = inkedPages(drawing)
-        let pdfDoc = pdfURL.flatMap { CGPDFDocument($0 as CFURL) }
+        let pdfDoc: CGPDFDocument?
+        if let pdfURL {
+            guard let doc = CGPDFDocument(pdfURL as CFURL), doc.isUnlocked, doc.numberOfPages > 0 else {
+                throw ExportError(message: "Couldn’t open the PDF background for export.")
+            }
+            pdfDoc = doc
+        } else {
+            pdfDoc = nil
+        }
         let scale = pdfPageWidth / PageLayout.pageSize.width
         let pdfSize = CGSize(width: pdfPageWidth, height: PageLayout.pageSize.height * scale)
 

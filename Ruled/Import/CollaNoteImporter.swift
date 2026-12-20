@@ -81,16 +81,26 @@ final class CollaNoteImporter: ObservableObject {
 
     /// Every `.cnote` at or below `url`. A `.cnote` folder is a note, never
     /// looked inside; folders with no notes anywhere below are left out.
-    private static func plan(_ url: URL, path: [String]) -> [Item] {
+    private static func plan(_ url: URL, path: [String], visited: inout Set<String>, depth: Int = 0) -> [Item] {
+        guard depth < 32 else { return [] }
+        let vals = try? url.resourceValues(forKeys: [.isSymbolicLinkKey])
+        guard vals?.isSymbolicLink != true else { return [] }
+        let canonical = url.standardizedFileURL.path
+        guard visited.insert(canonical).inserted else { return [] }
         if isNote(url) { return [Item(url: url, path: path)] }
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { return [] }
         let folderPath = path + [url.lastPathComponent]
         let children = (try? FileManager.default.contentsOfDirectory(
-            at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+            at: url, includingPropertiesForKeys: [.isSymbolicLinkKey], options: [.skipsHiddenFiles])) ?? []
         return children
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-            .flatMap { plan($0, path: folderPath) }
+            .flatMap { plan($0, path: folderPath, visited: &visited, depth: depth + 1) }
+    }
+
+    private static func plan(_ url: URL, path: [String]) -> [Item] {
+        var visited = Set<String>()
+        return plan(url, path: path, visited: &visited)
     }
 
     private static func isNote(_ url: URL) -> Bool {

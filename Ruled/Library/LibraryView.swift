@@ -583,8 +583,10 @@ private struct MoveSheet: View {
 
     private var rows: [Row] {
         var result = [Row(id: nil, name: "Notes", depth: 0)]
+        var visited = Set<UUID>()
         func walk(_ parent: UUID?, depth: Int) {
             for folder in store.folders(in: parent) {
+                guard visited.insert(folder.id).inserted else { continue }
                 result.append(Row(id: folder.id, name: folder.name, depth: depth))
                 walk(folder.id, depth: depth + 1)
             }

@@ -318,17 +318,19 @@ struct ZipReader {
     }
 
     private func u16(_ at: Int) -> UInt16 {
-        guard at >= 0, at + 2 <= data.count else { return 0 }
+        guard at >= 0, data.count >= 2, at <= data.count - 2 else { return 0 }
         let s = data.startIndex + at
         return UInt16(data[s]) | UInt16(data[s + 1]) << 8
     }
 
     private func u32(_ at: Int) -> UInt32 {
-        UInt32(u16(at)) | UInt32(u16(at + 2)) << 16
+        guard at >= 0, data.count >= 4, at <= data.count - 4 else { return 0 }
+        return UInt32(u16(at)) | UInt32(u16(at + 2)) << 16
     }
 
     private func u64(_ at: Int) -> UInt64 {
-        UInt64(u32(at)) | UInt64(u32(at + 4)) << 32
+        guard at >= 0, data.count >= 8, at <= data.count - 8 else { return 0 }
+        return UInt64(u32(at)) | UInt64(u32(at + 4)) << 32
     }
 
     private mutating func readDirectory() throws {
@@ -349,13 +351,16 @@ struct ZipReader {
             let locator = eocd - 20
             guard locator >= 0, u32(locator) == 0x0706_4b50 else { throw bad }
             let record = Int(clamping: u64(locator + 8))
+            guard record >= 0, record <= data.count, data.count - record >= 56 else { throw bad }
             guard u32(record) == 0x0606_4b50 else { throw bad }
             count = u64(record + 32)
             dirOffset = u64(record + 48)
         }
 
-        var p = Int(clamping: dirOffset)
+        guard dirOffset <= UInt64(data.count) else { throw bad }
+        var p = Int(dirOffset)
         for _ in 0..<min(count, 100_000) {
+            guard p >= 0, p <= data.count, data.count - p >= 46 else { throw bad }
             guard u32(p) == 0x0201_4b50 else { throw bad }
             let method = u16(p + 10)
             var compressed = UInt64(u32(p + 20))
@@ -364,20 +369,34 @@ struct ZipReader {
             let extraLength = Int(u16(p + 30))
             let commentLength = Int(u16(p + 32))
             var offset = UInt64(u32(p + 42))
-            let nameStart = data.startIndex + p + 46
-            guard p + 46 + nameLength <= data.count else { throw bad }
+            let afterHeader = p + 46
+            guard nameLength <= data.count - afterHeader else { throw bad }
+            let nameStart = data.startIndex + afterHeader
             let name = String(decoding: data[nameStart..<nameStart + nameLength], as: UTF8.self)
 
             // ZIP64 extra field: whichever values were 0xFFFFFFFF follow, in order.
-            var e = p + 46 + nameLength
+            var e = afterHeader + nameLength
+            guard extraLength <= data.count - e else { throw bad }
             let extraEnd = e + extraLength
-            while e + 4 <= extraEnd {
+            guard commentLength <= data.count - extraEnd else { throw bad }
+            while e <= extraEnd - 4 {
                 let id = u16(e), length = Int(u16(e + 2))
+                guard length <= extraEnd - (e + 4) else { break }
                 if id == 0x0001 {
                     var q = e + 4
-                    if size == 0xFFFF_FFFF { size = u64(q); q += 8 }
-                    if compressed == 0xFFFF_FFFF { compressed = u64(q); q += 8 }
-                    if offset == 0xFFFF_FFFF { offset = u64(q) }
+                    let fieldEnd = q + length
+                    if size == 0xFFFF_FFFF {
+                        guard q <= fieldEnd - 8 else { throw bad }
+                        size = u64(q); q += 8
+                    }
+                    if compressed == 0xFFFF_FFFF {
+                        guard q <= fieldEnd - 8 else { throw bad }
+                        compressed = u64(q); q += 8
+                    }
+                    if offset == 0xFFFF_FFFF {
+                        guard q <= fieldEnd - 8 else { throw bad }
+                        offset = u64(q)
+                    }
                 }
                 e += 4 + length
             }
@@ -393,17 +412,23 @@ struct ZipReader {
     func data(for name: String) throws -> Data {
         let bad = CollaNoteReader.ReadError(message: "Couldn't read \(name)")
         guard let entry = entries[name] else { throw bad }
-        let local = Int(clamping: entry.localOffset)
-        guard u32(local) == 0x0403_4b50 else { throw bad }
-        let start = local + 30 + Int(u16(local + 26)) + Int(u16(local + 28))
-        let length = Int(clamping: entry.compressedSize)
-        guard start >= 0, length >= 0, start + length <= data.count else { throw bad }
+        guard entry.localOffset <= UInt64(data.count) else { throw bad }
+        let local = Int(entry.localOffset)
+        guard local >= 0, data.count - local >= 30, u32(local) == 0x0403_4b50 else { throw bad }
+        let localNameLen = Int(u16(local + 26))
+        let localExtraLen = Int(u16(local + 28))
+        let headerExtra = 30 + localNameLen + localExtraLen
+        guard headerExtra <= data.count - local else { throw bad }
+        let start = local + headerExtra
+        guard entry.compressedSize <= UInt64(data.count - start) else { throw bad }
+        let length = Int(entry.compressedSize)
         let raw = data.subdata(in: data.startIndex + start..<data.startIndex + start + length)
         switch entry.method {
         case 0:
             return raw
         case 8:
-            return try inflate(raw, size: Int(clamping: entry.size))
+            guard entry.size <= 100 * 1024 * 1024 else { throw bad }
+            return try inflate(raw, size: Int(entry.size))
         default:
             throw bad
         }
@@ -411,12 +436,15 @@ struct ZipReader {
 
     private func inflate(_ raw: Data, size: Int) throws -> Data {
         guard size > 0 else { return Data() }
+        guard size <= 100 * 1024 * 1024, !raw.isEmpty else {
+            throw CollaNoteReader.ReadError(message: "Couldn't unpack a page")
+        }
         var out = Data(count: size)
-        let written = out.withUnsafeMutableBytes { dst in
+        let written: Int = out.withUnsafeMutableBytes { dst in
             raw.withUnsafeBytes { src in
-                compression_decode_buffer(dst.bindMemory(to: UInt8.self).baseAddress!, size,
-                                          src.bindMemory(to: UInt8.self).baseAddress!, raw.count,
-                                          nil, COMPRESSION_ZLIB)
+                guard let dstBase = dst.bindMemory(to: UInt8.self).baseAddress,
+                      let srcBase = src.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return compression_decode_buffer(dstBase, size, srcBase, raw.count, nil, COMPRESSION_ZLIB)
             }
         }
         guard written == size else { throw CollaNoteReader.ReadError(message: "Couldn't unpack a page") }
