@@ -33,7 +33,10 @@ final class InsertSpace: NSObject, UIGestureRecognizerDelegate {
     var onFinish: (() -> Void)?
 
     var isEnabled = false {
-        didSet { press.isEnabled = isEnabled }
+        didSet {
+            press.isEnabled = isEnabled
+            if !isEnabled { cancel() }
+        }
     }
 
     var allowsFinger = false {
@@ -73,21 +76,26 @@ final class InsertSpace: NSObject, UIGestureRecognizerDelegate {
             cancel()
             return
         }
-        let y = g.location(in: canvasView).y / host.zoomScale
+        let z = max(host.zoomScale, 0.01)
+        let y = g.location(in: canvasView).y / z
 
         switch g.state {
         case .began:
             pendingStart = y
             showLine(at: y)
+            setScrolling(false)
         case .changed:
-            if let start = pendingStart, (y - start) * host.zoomScale > 3 {
+            if let start = pendingStart, (y - start) * z > 3 {
                 pendingStart = nil
                 begin(at: start)
             }
-            guard let drag else { return }
-            let dy = max(0, y - drag.start)
-            place(snapshotView, at: drag.rect.offsetBy(dx: 0, dy: dy))
-            showLine(at: drag.start + dy)
+            if let drag {
+                let dy = max(0, y - drag.start)
+                place(snapshotView, at: drag.rect.offsetBy(dx: 0, dy: dy))
+                showLine(at: drag.start + dy)
+            } else {
+                showLine(at: y)
+            }
         case .ended:
             if let drag { finish(drag, dy: max(0, y - drag.start)) }
             cancel()
@@ -103,6 +111,8 @@ final class InsertSpace: NSObject, UIGestureRecognizerDelegate {
         if drag != nil {
             drag = nil
             showRealInk()
+        } else {
+            setScrolling(true)
         }
         pendingStart = nil
         lineView.isHidden = true
@@ -143,9 +153,12 @@ final class InsertSpace: NSObject, UIGestureRecognizerDelegate {
                                        style: host.model.paperStyle,
                                        canAddPage: host.model.pageCount < PageLayout.maxPages) else { return }
         self.drag = nil
-        host.commit(PKDrawing(strokes: result.strokes), previous: before,
-                    pageCount: host.model.pageCount + (result.addsPage ? 1 : 0), actionName: "Insert Space")
-        showRealInk()
+        if result.addsPage {
+            host.commitInsertSpaceOverflow(newDrawing: PKDrawing(strokes: result.strokes), previous: before, after: drag.page)
+        } else {
+            host.commit(PKDrawing(strokes: result.strokes), previous: before, actionName: "Insert Space")
+        }
+        showRealInk(immediate: true)
         onFinish?()
     }
 
@@ -193,7 +206,7 @@ final class InsertSpace: NSObject, UIGestureRecognizerDelegate {
     // MARK: Views
 
     private func showLine(at y: CGFloat) {
-        let z = host.zoomScale
+        let z = max(host.zoomScale, 0.01)
         lineView.isHidden = false
         host.view.bringSubviewToFront(lineView)
         let frame = CGRect(x: PageLayout.sideMargin * z, y: y * z - SpaceLineView.height / 2,
@@ -202,36 +215,40 @@ final class InsertSpace: NSObject, UIGestureRecognizerDelegate {
     }
 
     private func place(_ view: UIView?, at rect: CGRect) {
-        let z = host.zoomScale
+        let z = max(host.zoomScale, 0.01)
         let frame = CGRect(x: rect.minX * z, y: rect.minY * z, width: rect.width * z, height: rect.height * z)
         view?.frame = canvasView.convert(frame, to: host.view)
     }
 
     /// Masks the band of the canvas that holds the ink being pushed.
     private func hideRealInk(in rect: CGRect) {
-        let z = host.zoomScale
+        let z = max(host.zoomScale, 0.01)
         let screen = canvasView.bounds
         let band = CGRect(x: screen.minX, y: rect.minY * z, width: screen.width, height: rect.height * z)
             .intersection(screen)
         guard !band.isNull else { return }
         let mask = CAShapeLayer()
+        mask.frame = screen
         let path = CGMutablePath()
-        path.addRect(screen)
-        path.addRect(band)
+        path.addRect(CGRect(origin: .zero, size: screen.size))
+        path.addRect(band.offsetBy(dx: -screen.minX, dy: -screen.minY))
         mask.path = path
         mask.fillRule = .evenOdd
         canvasView.layer.mask = mask
     }
 
-    /// Back to the canvas's own ink. After a drop PencilKit needs a moment to
-    /// draw it in its new place, so the picture covers for it until then.
-    private func showRealInk() {
+    private func showRealInk(immediate: Bool = false) {
         let snapshot = snapshotView
         snapshotView = nil
         setScrolling(true)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-            snapshot?.removeFromSuperview()
-            if self?.drag == nil { self?.canvasView.layer.mask = nil }
+        if immediate {
+            canvasView.layer.mask = nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { snapshot?.removeFromSuperview() }
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                snapshot?.removeFromSuperview()
+                if self?.drag == nil { self?.canvasView.layer.mask = nil }
+            }
         }
     }
 

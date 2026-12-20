@@ -365,7 +365,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         selection.isEnabled = !model.annotationsHidden && !model.inkHidden && tool == .box
         selection.allowsFinger = finger
         space.isEnabled = !model.annotationsHidden && !model.inkHidden && tool == .space
-        space.allowsFinger = finger
+        // Insert Space works with BOTH Pencil and finger (drawing is off while .space is active).
+        space.allowsFinger = true
         tapeOverlay.setDrawingMode(!model.annotationsHidden && !model.tapesHidden && tool == .tape, allowsFinger: finger, color: model.tapeColor)
         laser.isEnabled = tool == .laser
         laser.allowsFinger = finger
@@ -523,6 +524,14 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                 previousPDFPageMap: [Int?]? = nil,
                 stickies: [StickyNote]? = nil,
                 previousStickies: [StickyNote]? = nil,
+                textBoxes: [PageTextBox]? = nil,
+                previousTextBoxes: [PageTextBox]? = nil,
+                pageImages: [PageImage]? = nil,
+                previousPageImages: [PageImage]? = nil,
+                tapes: [TapeStrip]? = nil,
+                previousTapes: [TapeStrip]? = nil,
+                bookmarks: Set<Int>? = nil,
+                previousBookmarks: Set<Int>? = nil,
                 actionName: String) {
         let oldPages = previousPageCount ?? model.pageCount
         let newPages = pageCount ?? model.pageCount
@@ -530,6 +539,14 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         let newMap = pdfPageMap ?? model.pdfPageMap
         let oldStickies = previousStickies ?? stickyOverlay.notes
         let newStickies = stickies ?? stickyOverlay.notes
+        let oldBoxes = previousTextBoxes ?? textOverlay.boxes
+        let newBoxes = textBoxes ?? textOverlay.boxes
+        let oldImages = previousPageImages ?? imagesDisplay.items
+        let newImages = pageImages ?? imagesDisplay.items
+        let oldTapes = previousTapes ?? tapeOverlay.strips
+        let newTapes = tapes ?? tapeOverlay.strips
+        let oldBookmarks = previousBookmarks ?? model.bookmarkedPages
+        let newBookmarks = bookmarks ?? model.bookmarkedPages
 
         noteUndoManager.registerUndo(withTarget: self) { target in
             target.commit(previous,
@@ -540,6 +557,14 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                           previousPDFPageMap: newMap,
                           stickies: oldStickies,
                           previousStickies: newStickies,
+                          textBoxes: oldBoxes,
+                          previousTextBoxes: newBoxes,
+                          pageImages: oldImages,
+                          previousPageImages: newImages,
+                          tapes: oldTapes,
+                          previousTapes: newTapes,
+                          bookmarks: oldBookmarks,
+                          previousBookmarks: newBookmarks,
                           actionName: actionName)
         }
         noteUndoManager.setActionName(actionName)
@@ -559,16 +584,40 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             model.stickyCount = newStickies.count
             model.store.saveStickies(newStickies, for: model.noteID)
         }
+        if textOverlay.boxes != newBoxes {
+            textOverlay.setBoxes(newBoxes)
+            model.store.saveTextBoxes(newBoxes, for: model.noteID)
+            overlayVersion &+= 1
+        }
+        if imagesDisplay.items != newImages {
+            imagesDisplay.setItems(newImages)
+            imagesEditOverlay.setItems(newImages)
+            model.imageCount = newImages.count
+            model.store.savePageImages(newImages, for: model.noteID)
+            overlayVersion &+= 1
+        }
+        if tapeOverlay.strips != newTapes {
+            tapeOverlay.setStrips(newTapes)
+            model.tapeCount = newTapes.count
+            model.store.saveTapes(newTapes, for: model.noteID)
+        }
+        if model.bookmarkedPages != newBookmarks {
+            model.bookmarkedPages = newBookmarks
+            model.store.setBookmarkedPages(newBookmarks, for: model.noteID)
+        }
 
         isApplyingInternalChange = true
+        noteUndoManager.disableUndoRegistration()
         if model.annotationsHidden || model.inkHidden {
             hiddenDrawing = newDrawing
         } else {
             canvasView.drawing = newDrawing
         }
+        noteUndoManager.enableUndoRegistration()
         previousDrawing = newDrawing
         isApplyingInternalChange = false
 
+        growPagesIfNeeded()
         refreshPaper()
         scheduleSave()
         updateUndoState()
@@ -599,6 +648,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
     func insertImage(_ image: UIImage) {
         if model.annotationsHidden { model.annotationsHidden = false }
+        if model.imagesHidden { model.imagesHidden = false }
         let id = UUID()
         let fileName = "\(id.uuidString).png"
         model.store.writePageImageData(image, fileName: fileName, for: model.noteID)
@@ -636,6 +686,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
     func addTextBox() {
         if model.annotationsHidden { model.annotationsHidden = false }
+        if model.textBoxesHidden { model.textBoxesHidden = false }
         let z = max(zoomScale, 0.01)
         let centerCanvas = CGPoint(x: canvasView.bounds.midX / z, y: canvasView.bounds.midY / z)
         let page = min(max(0, PageLayout.pageIndex(atY: centerCanvas.y)), model.pageCount - 1)
@@ -679,6 +730,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
     func selectAll() {
         if model.annotationsHidden { model.annotationsHidden = false }
+        if model.inkHidden { model.inkHidden = false }
         model.tool = .box
         selection.selectAll()
     }
@@ -727,6 +779,37 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         }
     }
 
+    func commitInsertSpaceOverflow(newDrawing: PKDrawing, previous: PKDrawing, after index: Int) {
+        guard model.pageCount < PageLayout.maxPages else { return }
+        var newMap = model.pdfPageMap
+        if var map = newMap {
+            while map.count < model.pageCount { map.append(nil) }
+            map.insert(nil, at: min(index + 1, map.count))
+            newMap = map
+        }
+        let oldStickies = stickyOverlay.notes
+        let newStickies = oldStickies.map { n -> StickyNote in var c = n; if c.pageIndex > index { c.pageIndex += 1 }; return c }
+        let oldBoxes = textOverlay.boxes
+        let newBoxes = oldBoxes.map { b -> PageTextBox in var c = b; if c.pageIndex > index { c.pageIndex += 1 }; return c }
+        let oldImages = imagesDisplay.items
+        let newImages = oldImages.map { i -> PageImage in var c = i; if c.pageIndex > index { c.pageIndex += 1 }; return c }
+        let oldTapes = tapeOverlay.strips
+        let newTapes = oldTapes.map { t -> TapeStrip in var c = t; if c.pageIndex > index { c.pageIndex += 1 }; return c }
+        let oldBookmarks = model.bookmarkedPages
+        let newBookmarks = Set(oldBookmarks.map { $0 > index ? $0 + 1 : $0 })
+
+        commit(newDrawing,
+               previous: previous,
+               pageCount: model.pageCount + 1,
+               pdfPageMap: newMap, previousPDFPageMap: model.pdfPageMap,
+               stickies: newStickies, previousStickies: oldStickies,
+               textBoxes: newBoxes, previousTextBoxes: oldBoxes,
+               pageImages: newImages, previousPageImages: oldImages,
+               tapes: newTapes, previousTapes: oldTapes,
+               bookmarks: newBookmarks, previousBookmarks: oldBookmarks,
+               actionName: "Insert Space")
+    }
+
     func insertPage(after index: Int) {
         guard model.pageCount < PageLayout.maxPages else { return }
         let old = activeDrawing
@@ -751,37 +834,37 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             if copy.pageIndex > index { copy.pageIndex += 1 }
             return copy
         }
-        let shiftedBoxes = textOverlay.boxes.map { box -> PageTextBox in
+        let oldBoxes = textOverlay.boxes
+        let newBoxes = oldBoxes.map { box -> PageTextBox in
             var copy = box
             if copy.pageIndex > index { copy.pageIndex += 1 }
             return copy
         }
-        let shiftedImages = imagesDisplay.items.map { img -> PageImage in
+        let oldImages = imagesDisplay.items
+        let newImages = oldImages.map { img -> PageImage in
             var copy = img
             if copy.pageIndex > index { copy.pageIndex += 1 }
             return copy
         }
-        imagesDisplay.setItems(shiftedImages)
-        imagesEditOverlay.setItems(shiftedImages)
-        model.store.savePageImages(shiftedImages, for: model.noteID)
-        textOverlay.setBoxes(shiftedBoxes)
-        model.store.saveTextBoxes(shiftedBoxes, for: model.noteID)
-        let shiftedTapes = tapeOverlay.strips.map { t -> TapeStrip in
+        let oldTapes = tapeOverlay.strips
+        let newTapes = oldTapes.map { t -> TapeStrip in
             var copy = t
             if copy.pageIndex > index { copy.pageIndex += 1 }
             return copy
         }
-        tapeOverlay.setStrips(shiftedTapes)
-        model.store.saveTapes(shiftedTapes, for: model.noteID)
+        let oldBookmarks = model.bookmarkedPages
+        let newBookmarks = Set(oldBookmarks.map { $0 > index ? $0 + 1 : $0 })
 
         selection.clear()
         commit(PKDrawing(strokes: strokes),
                previous: old,
                pageCount: model.pageCount + 1,
-               pdfPageMap: newMap,
-               previousPDFPageMap: model.pdfPageMap,
-               stickies: newStickies,
-               previousStickies: oldStickies,
+               pdfPageMap: newMap, previousPDFPageMap: model.pdfPageMap,
+               stickies: newStickies, previousStickies: oldStickies,
+               textBoxes: newBoxes, previousTextBoxes: oldBoxes,
+               pageImages: newImages, previousPageImages: oldImages,
+               tapes: newTapes, previousTapes: oldTapes,
+               bookmarks: newBookmarks, previousBookmarks: oldBookmarks,
                actionName: "Insert Page")
         scrollToPage(index + 1, animated: true)
     }
@@ -810,80 +893,91 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         var newMap = model.pdfPageMap
         if var map = newMap {
             while map.count < model.pageCount { map.append(nil) }
-            let duplicatedPDFPage = map[index]
-            map.insert(duplicatedPDFPage, at: min(index + 1, map.count))
+            map.insert(map[index], at: min(index + 1, map.count))
             newMap = map
         }
 
         let oldStickies = stickyOverlay.notes
         var newStickies: [StickyNote] = []
         for note in oldStickies {
-            if note.pageIndex < index {
+            if note.pageIndex < index { newStickies.append(note) }
+            else if note.pageIndex == index {
                 newStickies.append(note)
-            } else if note.pageIndex == index {
-                newStickies.append(note)
-                var dup = note
-                dup.id = UUID()
-                dup.pageIndex = index + 1
+                var dup = note; dup.id = UUID(); dup.pageIndex = index + 1
                 newStickies.append(dup)
             } else {
-                var shifted = note
-                shifted.pageIndex += 1
+                var shifted = note; shifted.pageIndex += 1
                 newStickies.append(shifted)
             }
         }
 
+        let oldBoxes = textOverlay.boxes
         var newBoxes: [PageTextBox] = []
-        for box in textOverlay.boxes {
+        for box in oldBoxes {
             if box.pageIndex <= index {
                 newBoxes.append(box)
                 if box.pageIndex == index {
-                    var dup = box
-                    dup.id = UUID()
-                    dup.pageIndex = index + 1
+                    var dup = box; dup.id = UUID(); dup.pageIndex = index + 1
                     newBoxes.append(dup)
                 }
             } else {
-                var shifted = box
-                shifted.pageIndex += 1
+                var shifted = box; shifted.pageIndex += 1
                 newBoxes.append(shifted)
             }
         }
-        textOverlay.setBoxes(newBoxes)
-        model.store.saveTextBoxes(newBoxes, for: model.noteID)
 
+        let oldImages = imagesDisplay.items
+        var newImages: [PageImage] = []
+        let folder = model.store.imagesFolderURL(for: model.noteID)
+        for img in oldImages {
+            if img.pageIndex <= index {
+                newImages.append(img)
+                if img.pageIndex == index {
+                    let dupID = UUID()
+                    let dupFile = "\(dupID.uuidString).png"
+                    let src = folder.appendingPathComponent(img.fileName)
+                    let dst = folder.appendingPathComponent(dupFile)
+                    try? FileManager.default.copyItem(at: src, to: dst)
+                    if let cached = imagesDisplay.cachedImages[img.id] {
+                        imagesDisplay.cacheImage(cached, for: dupID)
+                    }
+                    var dup = img; dup.id = dupID; dup.fileName = dupFile; dup.pageIndex = index + 1
+                    newImages.append(dup)
+                }
+            } else {
+                var shifted = img; shifted.pageIndex += 1
+                newImages.append(shifted)
+            }
+        }
+
+        let oldTapes = tapeOverlay.strips
         var newTapes: [TapeStrip] = []
-        for tape in tapeOverlay.strips {
+        for tape in oldTapes {
             if tape.pageIndex <= index {
                 newTapes.append(tape)
                 if tape.pageIndex == index {
-                    var dup = tape
-                    dup.id = UUID()
-                    dup.pageIndex = index + 1
+                    var dup = tape; dup.id = UUID(); dup.pageIndex = index + 1
                     newTapes.append(dup)
                 }
             } else {
-                var shifted = tape
-                shifted.pageIndex += 1
+                var shifted = tape; shifted.pageIndex += 1
                 newTapes.append(shifted)
             }
         }
-        tapeOverlay.setStrips(newTapes)
-        model.tapeCount = newTapes.count
-        model.store.saveTapes(newTapes, for: model.noteID)
 
-        let shiftedBookmarks = Set(model.bookmarkedPages.map { $0 > index ? $0 + 1 : $0 })
-        model.bookmarkedPages = shiftedBookmarks
-        model.store.setBookmarkedPages(shiftedBookmarks, for: model.noteID)
+        let oldBookmarks = model.bookmarkedPages
+        let newBookmarks = Set(oldBookmarks.map { $0 > index ? $0 + 1 : $0 })
 
         selection.clear()
         commit(PKDrawing(strokes: result),
                previous: old,
                pageCount: model.pageCount + 1,
-               pdfPageMap: newMap,
-               previousPDFPageMap: model.pdfPageMap,
-               stickies: newStickies,
-               previousStickies: oldStickies,
+               pdfPageMap: newMap, previousPDFPageMap: model.pdfPageMap,
+               stickies: newStickies, previousStickies: oldStickies,
+               textBoxes: newBoxes, previousTextBoxes: oldBoxes,
+               pageImages: newImages, previousPageImages: oldImages,
+               tapes: newTapes, previousTapes: oldTapes,
+               bookmarks: newBookmarks, previousBookmarks: oldBookmarks,
                actionName: "Duplicate Page")
         scrollToPage(index + 1, animated: true)
     }
@@ -893,6 +987,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     }
 
     func deletePage(_ index: Int) {
+        guard model.pageCount > 1, index >= 0, index < model.pageCount else { return }
         let old = activeDrawing
         let shift = CGAffineTransform(translationX: 0, y: -PageLayout.pageStride)
         var kept: [PKStroke] = []
@@ -918,54 +1013,45 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             if copy.pageIndex > index { copy.pageIndex -= 1 }
             return copy
         }
-        let shiftedBoxes = textOverlay.boxes.compactMap { box -> PageTextBox? in
+        let oldBoxes = textOverlay.boxes
+        let newBoxes = oldBoxes.compactMap { box -> PageTextBox? in
             if box.pageIndex == index { return nil }
             var copy = box
             if copy.pageIndex > index { copy.pageIndex -= 1 }
             return copy
         }
-        let shiftedImages = imagesDisplay.items.compactMap { img -> PageImage? in
-            if img.pageIndex == index {
-                model.store.deletePageImageFile(img.fileName, for: model.noteID)
-                return nil
-            }
+        // Keep deleted image files on disk while the action stays undoable.
+        let oldImages = imagesDisplay.items
+        let newImages = oldImages.compactMap { img -> PageImage? in
+            if img.pageIndex == index { return nil }
             var copy = img
             if copy.pageIndex > index { copy.pageIndex -= 1 }
             return copy
         }
-        imagesDisplay.setItems(shiftedImages)
-        imagesEditOverlay.setItems(shiftedImages)
-        model.imageCount = shiftedImages.count
-        model.store.savePageImages(shiftedImages, for: model.noteID)
-        textOverlay.setBoxes(shiftedBoxes)
-        model.store.saveTextBoxes(shiftedBoxes, for: model.noteID)
-        let shiftedTapes = tapeOverlay.strips.compactMap { t -> TapeStrip? in
+        let oldTapes = tapeOverlay.strips
+        let newTapes = oldTapes.compactMap { t -> TapeStrip? in
             if t.pageIndex == index { return nil }
             var copy = t
             if copy.pageIndex > index { copy.pageIndex -= 1 }
             return copy
         }
-        tapeOverlay.setStrips(shiftedTapes)
-        model.tapeCount = shiftedTapes.count
-        model.store.saveTapes(shiftedTapes, for: model.noteID)
-
-        // Shift bookmarks
-        let shiftedBookmarks = Set(model.bookmarkedPages.compactMap { p -> Int? in
+        let oldBookmarks = model.bookmarkedPages
+        let newBookmarks = Set(oldBookmarks.compactMap { p -> Int? in
             if p == index { return nil }
             return p > index ? p - 1 : p
         })
-        model.bookmarkedPages = shiftedBookmarks
-        model.store.setBookmarkedPages(shiftedBookmarks, for: model.noteID)
 
         let pages = max(1, model.pageCount - 1)
         selection.clear()
         commit(PKDrawing(strokes: kept),
                previous: old,
                pageCount: pages,
-               pdfPageMap: newMap,
-               previousPDFPageMap: model.pdfPageMap,
-               stickies: newStickies,
-               previousStickies: oldStickies,
+               pdfPageMap: newMap, previousPDFPageMap: model.pdfPageMap,
+               stickies: newStickies, previousStickies: oldStickies,
+               textBoxes: newBoxes, previousTextBoxes: oldBoxes,
+               pageImages: newImages, previousPageImages: oldImages,
+               tapes: newTapes, previousTapes: oldTapes,
+               bookmarks: newBookmarks, previousBookmarks: oldBookmarks,
                actionName: "Delete Page")
     }
 

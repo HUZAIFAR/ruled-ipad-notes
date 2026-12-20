@@ -110,7 +110,7 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
     }
 
     private func drawingPoint(_ g: UIGestureRecognizer) -> CGPoint {
-        let z = host.zoomScale
+        let z = max(host.zoomScale, 0.01)
         let raw = g.location(in: canvasView)
         return CGPoint(x: raw.x / z, y: raw.y / z)
     }
@@ -178,8 +178,8 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         case .ended:
             switch drag {
             case .pending:
-                // A tap: tapping off the selection dismisses it.
-                if let rect = selectionRect, rect.contains(point) { break }
+                // A tap: tapping off the selection (or resize handle) dismisses it.
+                if let rect = selectionRect, rect.insetBy(dx: -14, dy: -14).contains(point) { break }
                 clear()
             case let .marquee(start):
                 finishMarquee(from: start, to: point)
@@ -215,6 +215,7 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         case let .resize(_, _, _, _, rect, _): finishResize(scale: 1, anchor: rect.origin)
         default: break
         }
+        canvasView.panGestureRecognizer.isEnabled = true
         marquee.isHidden = true
         lassoView.isHidden = true
         drag = .abandoned
@@ -271,13 +272,16 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
     /// A stroke counts as boxed when it sits mostly inside the box.
     private static func stroke(_ stroke: PKStroke, isInside box: CGRect) -> Bool {
         let bounds = stroke.renderBounds
-        guard bounds.intersects(box) else { return false }
+        guard !bounds.isNull, bounds.intersects(box) else { return false }
         if box.contains(bounds) { return true }
         var inside = 0
         var total = 0
-        for point in stroke.path {
+        let strideStep = max(1, stroke.path.count / 40)
+        var i = 0
+        while i < stroke.path.count {
             total += 1
-            if box.contains(point.location.applying(stroke.transform)) { inside += 1 }
+            if box.contains(stroke.path[i].location.applying(stroke.transform)) { inside += 1 }
+            i += strideStep
         }
         return total > 0 && Double(inside) / Double(total) >= 0.5
     }
@@ -351,6 +355,7 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
 
         snapshotRect = liftSnapshot(moving: moving, rect: rect)
         drag = .move(start: start, base: base, rest: rest, moving: moving, rect: rect)
+        canvasView.panGestureRecognizer.isEnabled = false
         isCommitting = true
         canvasView.drawing = PKDrawing(strokes: rest)
         isCommitting = false
@@ -359,8 +364,11 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
     private func finishMove(dx: CGFloat, dy: CGFloat) {
         guard case let .move(_, base, rest, moving, rect) = drag else { return }
         drag = nil
-        keepCircleAction = nil
-        menu.setShowsKeepCircle(false)
+        canvasView.panGestureRecognizer.isEnabled = true
+        if dx != 0 || dy != 0 {
+            keepCircleAction = nil
+            menu.setShowsKeepCircle(false)
+        }
         let shift = CGAffineTransform(translationX: dx, y: dy)
         let moved = moving.map { stroke -> PKStroke in
             var s = stroke
@@ -391,6 +399,7 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         let snapRect = liftSnapshot(moving: moving, rect: rect)
         snapshotRect = snapRect
         drag = .resize(start: start, base: base, rest: rest, moving: moving, rect: rect, snapBase: snapRect)
+        canvasView.panGestureRecognizer.isEnabled = false
         isCommitting = true
         canvasView.drawing = PKDrawing(strokes: rest)
         isCommitting = false
@@ -399,8 +408,11 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
     private func finishResize(scale: CGFloat, anchor: CGPoint) {
         guard case let .resize(_, base, rest, moving, rect, _) = drag else { return }
         drag = nil
-        keepCircleAction = nil
-        menu.setShowsKeepCircle(false)
+        canvasView.panGestureRecognizer.isEnabled = true
+        if abs(scale - 1.0) >= 0.01 {
+            keepCircleAction = nil
+            menu.setShowsKeepCircle(false)
+        }
         let t = CGAffineTransform(translationX: -anchor.x, y: -anchor.y)
             .concatenating(CGAffineTransform(scaleX: scale, y: scale))
             .concatenating(CGAffineTransform(translationX: anchor.x, y: anchor.y))
@@ -526,7 +538,9 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
                 y = canvasView.bounds.minY + 8
             }
         }
-        let x = min(max(box.midX - size.width / 2, canvasView.bounds.minX + 8), canvasView.bounds.maxX - size.width - 8)
+        let minX = canvasView.bounds.minX + 8
+        let maxX = canvasView.bounds.maxX - size.width - 8
+        let x = maxX >= minX ? min(max(box.midX - size.width / 2, minX), maxX) : minX
         menu.frame = CGRect(origin: CGPoint(x: x, y: y), size: size)
         menu.isHidden = false
         canvasView.bringSubviewToFront(menu)

@@ -59,7 +59,25 @@ struct NoteEditorView: View {
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
-                    if model.arrangingImages {
+                    if model.annotationsHidden || model.inkHidden {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                model.annotationsHidden = false
+                                model.inkHidden = false
+                            }
+                        } label: {
+                            Label(model.annotationsHidden ? "Writing hidden · Show" : "Handwriting hidden · Show",
+                                  systemImage: "eye.slash.fill")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(Capsule().fill(Color.orange))
+                                .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    } else if model.arrangingImages {
                         Button {
                             withAnimation(.easeInOut(duration: 0.16)) {
                                 model.arrangingImages = false
@@ -90,22 +108,6 @@ struct NoteEditorView: View {
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 8)
                                 .background(Capsule().fill(Color.accentColor))
-                                .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
-                        }
-                        .buttonStyle(.plain)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                    } else if model.annotationsHidden {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                model.annotationsHidden = false
-                            }
-                        } label: {
-                            Label("Writing hidden · Show", systemImage: "eye.slash.fill")
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(Capsule().fill(Color.orange))
                                 .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
                         }
                         .buttonStyle(.plain)
