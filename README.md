@@ -34,7 +34,7 @@ A lined-paper handwriting notes app for iPad mini, inspired by Colla-style note 
 - **Insert space**: touch the page where you need room and drag down. Writing that no longer fits goes to a new page after it, so later pages stay as they were. (PencilKit's own finger-hold menu with these two is turned off.)
 - **Share a note** as one **PDF** or **PNG images** (one per page) from the share button in the note, or as a PDF from the library (long-press it).
 - **Share a whole folder** (share button in the folder, or long-press a folder card) as a **folder of PDFs** that keeps its subfolders, or as a single **ZIP file**. At the top level this shares all your notes.
-- **Live to Computer**: share a note with Claude Code, Gemini Antigravity, or Codex on your Mac or Windows PC as you write, or keep it offline. See below.
+- **Live to Computer**: share a note with Claude Code, Gemini Antigravity, or Codex on your Mac or Windows PC as you write (includes PDF pages, cached images, and typed text boxes with a zero-overhead fast path for ink-only notes), or keep it offline. See below.
 - Autosaves about a second after you stop writing, and whenever you leave the note or the app.
 - Fits any window: in a narrow window the note's toolbar takes extra rows and its tools scroll sideways, and it keeps clear of the window controls.
 
