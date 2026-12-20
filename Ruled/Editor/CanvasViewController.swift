@@ -58,9 +58,6 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private var lastTapes: [TapeStrip]
     /// Image files written in this session; their writes may still be queued.
     private var sessionImageFiles: Set<String> = []
-    /// Holds text boxes, tape and stickies, and gives their text views an undo
-    /// manager of their own (see `TextEditingLayer`).
-    private let textLayer = TextEditingLayer()
 
     init(model: NoteEditorModel) {
         self.model = model
@@ -157,12 +154,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         imagesEditOverlay.onDelete = nil
         view.addSubview(imagesEditOverlay)
 
-        textLayer.frame = view.bounds
-        textLayer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        view.addSubview(textLayer)
-
         // Typed text boxes sit above ink and below sticky notes.
-        textOverlay.frame = textLayer.bounds
+        textOverlay.frame = view.bounds
         textOverlay.setBoxes(model.initialTextBoxes)
         textOverlay.onChange = { [weak self] items, ended in
             if ended { self?.textBoxesChanged(items) }
@@ -170,10 +163,10 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         textOverlay.onUndoableChange = { [weak self] before, after, name in
             self?.overlayActionFinished(NoteEdit(textBoxes: after), before: NoteEdit(textBoxes: before), actionName: name)
         }
-        textLayer.addSubview(textOverlay)
+        view.addSubview(textOverlay)
 
         // Study tape strips sit over ink/text so they can cover formulas & answers.
-        tapeOverlay.frame = textLayer.bounds
+        tapeOverlay.frame = view.bounds
         tapeOverlay.setStrips(model.initialTapes)
         tapeOverlay.onChange = { [weak self] strips in
             self?.tapesChanged(strips)
@@ -181,10 +174,10 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         tapeOverlay.onUndoableChange = { [weak self] before, after, name in
             self?.overlayActionFinished(NoteEdit(tapes: after), before: NoteEdit(tapes: before), actionName: name)
         }
-        textLayer.addSubview(tapeOverlay)
+        view.addSubview(tapeOverlay)
 
         // Collapsible sticky notes sit above the canvas as a passthrough overlay.
-        stickyOverlay.frame = textLayer.bounds
+        stickyOverlay.frame = view.bounds
         stickyOverlay.setNotes(model.initialStickies)
         stickyOverlay.onChange = { [weak self] notes, _ in
             self?.stickiesChanged(notes)
@@ -192,7 +185,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         stickyOverlay.onUndoableChange = { [weak self] before, after, name in
             self?.overlayActionFinished(NoteEdit(stickies: after), before: NoteEdit(stickies: before), actionName: name)
         }
-        textLayer.addSubview(stickyOverlay)
+        view.addSubview(stickyOverlay)
 
         let pencil = UIPencilInteraction()
         pencil.delegate = self
@@ -728,12 +721,24 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     /// Applies `edit` as one undoable step; `undo` holds the same parts as
     /// they were before. Undo applies `undo` and registers `edit` as the redo.
     func commit(_ edit: NoteEdit, undo: NoteEdit, actionName: String) {
-        if edit.drawing != nil, noteUndoManager.isUndoing || noteUndoManager.isRedoing {
-            selection.cancelActiveDrag()
-            selection.clear() // its stroke indices belong to the ink being replaced
+        if noteUndoManager.isUndoing || noteUndoManager.isRedoing {
+            if edit.drawing != nil {
+                selection.cancelActiveDrag()
+                selection.clear() // its stroke indices belong to the ink being replaced
+            }
+        } else {
+            commitOpenOverlaySteps()
         }
         registerUndo(edit, undo: undo, actionName: actionName)
         apply(edit)
+    }
+
+    /// Puts what was typed so far in a text box or sticky on the undo stack
+    /// as its own step (editing continues), so steps never overlap: before
+    /// Undo/Redo, and before any step the canvas registers itself.
+    private func commitOpenOverlaySteps() {
+        textOverlay.commitPendingUndoStep()
+        stickyOverlay.commitPendingUndoStep()
     }
 
     /// Registers an edit that is already on screen (an overlay changed it).
@@ -1001,36 +1006,22 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
     func undo() {
         selection.clear()
-        afterTextEditingEnds { [weak self] in
-            guard let self, self.hiddenDrawing == nil, self.noteUndoManager.canUndo else { return }
-            self.gesturesPausedUntil = CACurrentMediaTime() + 0.5
-            self.noteUndoManager.undo()
-            self.updateUndoState()
-        }
+        guard hiddenDrawing == nil else { return }
+        commitOpenOverlaySteps() // typing so far is the step Undo takes back
+        guard noteUndoManager.canUndo else { return }
+        gesturesPausedUntil = CACurrentMediaTime() + 0.5
+        noteUndoManager.undo()
+        updateUndoState()
     }
 
     func redo() {
         selection.clear()
-        afterTextEditingEnds { [weak self] in
-            guard let self, self.hiddenDrawing == nil, self.noteUndoManager.canRedo else { return }
-            self.gesturesPausedUntil = CACurrentMediaTime() + 0.5
-            self.noteUndoManager.redo()
-            self.updateUndoState()
-        }
-    }
-
-    /// Ends typing in a text box or sticky first, so that editing session is
-    /// on the undo stack (as one step) before Undo or Redo acts. A sticky
-    /// reports its session on the next turn of the run loop.
-    private func afterTextEditingEnds(_ work: @escaping () -> Void) {
-        let wasEditing = textLayer.containsFirstResponder
-        textOverlay.dismissEditing()
-        stickyOverlay.dismissKeyboard()
-        if wasEditing {
-            DispatchQueue.main.async(execute: work)
-        } else {
-            work()
-        }
+        guard hiddenDrawing == nil else { return }
+        commitOpenOverlaySteps() // new typing ends what can be redone
+        guard noteUndoManager.canRedo else { return }
+        gesturesPausedUntil = CACurrentMediaTime() + 0.5
+        noteUndoManager.redo()
+        updateUndoState()
     }
 
     func selectAll() {
@@ -1791,45 +1782,6 @@ private final class BackgroundTask {
         guard id != .invalid else { return }
         UIApplication.shared.endBackgroundTask(id)
         id = .invalid
-    }
-}
-
-// MARK: - Text editing layer
-
-/// Holds the overlays with text views (text boxes, stickies) and the tape
-/// between them. Text views look up the responder chain for an undo manager;
-/// without this layer they would find the note's, so the keyboard's Undo while
-/// typing could undo ink, and typing steps would interleave with note steps.
-/// Here they get one of their own for the text being edited, while finished
-/// edits reach the note's undo stack through the overlays' undo reports.
-private final class TextEditingLayer: UIView {
-    private let textUndoManager: UndoManager = {
-        let manager = UndoManager()
-        manager.levelsOfUndo = 50
-        return manager
-    }()
-
-    override var undoManager: UndoManager? { textUndoManager }
-
-    /// Whether a text view in the overlays is being edited.
-    var containsFirstResponder: Bool {
-        func search(_ view: UIView) -> Bool {
-            view.isFirstResponder || view.subviews.contains(where: search)
-        }
-        return search(self)
-    }
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        backgroundColor = .clear
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-    /// Passthrough: only the overlays' own items take touches.
-    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        let hit = super.hitTest(point, with: event)
-        return hit === self ? nil : hit
     }
 }
 
