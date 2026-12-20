@@ -53,6 +53,20 @@ done
 launchctl bootstrap "$domain" "$agent"
 launchctl kickstart -k "$domain/$label"
 
+# Install the ruled-live skill for Claude Code, Antigravity, and Codex so each agent
+# jumps straight to ~/RuledLive/sessions.json and reads only the changed page delta.
+install_skill() {
+    local src="$1" dst="$2" label="$3"
+    if [ -f "$src" ]; then
+        mkdir -p "$dst"
+        cp "$src" "$dst/SKILL.md"
+        echo "Installed ruled-live skill for $label: $dst/SKILL.md"
+    fi
+}
+install_skill "$here/claude-skill/SKILL.md" "$HOME/.claude/skills/ruled-live" "Claude Code"
+install_skill "$here/skills/ruled-live/SKILL.md" "$HOME/.gemini/config/skills/ruled-live" "Antigravity"
+install_skill "$here/skills/ruled-live/SKILL.md" "$HOME/.codex/skills/ruled-live" "Codex"
+
 sleep 2
 if launchctl print "$domain/$label" | grep -q "state = running"; then
     echo "Ruled Live is running and will start at login."

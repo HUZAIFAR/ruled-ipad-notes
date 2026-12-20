@@ -105,16 +105,17 @@ UPDATE = "Update Ruled on the iPad and Ruled Live on the Mac."
 
 README = """# Ruled Live
 
-Pages from the Ruled app on the iPad, sent to this Mac while they are being written.
+Pages from the Ruled app on the iPad, sent to this computer while they are being written.
 
 ## Where to look
 
-In Ruled each note is shared with one Claude Code session on this Mac, or kept
-offline (never sent).
+In Ruled each note is shared with one AI coding session on this computer
+(**Claude Code**, **Antigravity**, or **Codex**), or kept offline (never sent).
 
-- `sessions.json` lists, by Claude session id, the note shared with each session:
-  its `folder`, `note` title, `currentPage`, `ipadState` and `receivedAt`.
-- `sessions/<session title> [<id>]/` is that note (a link into `notes/`):
+- `sessions.json` lists, by session id, the note shared with each session:
+  its `provider`, `title`, `folder`, `note` title, `currentPage`, `pageCount`,
+  `ipadState` and `receivedAt`.
+- `sessions/<session title> [<id>]/` is that note (a link/junction into `notes/`):
   - `current-page.png` is the page on screen. Start here.
   - `page-001.png`, `page-002.png`, ... are every page of the note.
   - `note.json` has the title, `session`, `pageCount`, `currentPage`, `pages` (with
@@ -122,9 +123,15 @@ offline (never sent).
 - `live/` is the note used most recently, whatever its session.
 - `notes/` keeps every note that has been shared, one folder each.
 
+## Fast delta reading
+
+Before opening images on a follow-up check, compare `receivedAt` and
+`pages[].receivedAt` in `note.json` against the last snapshot you read, and open
+only the page PNG(s) that actually changed (usually just `current-page.png`).
+
 ## Is it up to date?
 
-`receivedAt` is when this Mac last heard from the iPad about that note.
+`receivedAt` is when this computer last heard from the iPad about that note.
 
 - `ipadState` "away" (Ruled went to the background) or "closed" (the note was closed):
   the pages are complete as of `receivedAt`.

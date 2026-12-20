@@ -55,6 +55,21 @@ Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Se
 
 Start-ScheduledTask -TaskName $TaskName
 
+# Install the ruled-live skill for Claude Code, Antigravity, and Codex.
+function Install-RuledSkill {
+    param([string]$Src, [string]$Dst, [string]$Label)
+    if (Test-Path $Src) {
+        New-Item -ItemType Directory -Force -Path $Dst | Out-Null
+        Copy-Item -Force $Src (Join-Path $Dst "SKILL.md")
+        Write-Host "Installed ruled-live skill for ${Label}: $Dst\SKILL.md"
+    }
+}
+$ClaudeSkillSrc = Join-Path $PSScriptRoot "..\mac\claude-skill\SKILL.md"
+$SharedSkillSrc = Join-Path $PSScriptRoot "..\mac\skills\ruled-live\SKILL.md"
+Install-RuledSkill -Src $ClaudeSkillSrc -Dst (Join-Path $env:USERPROFILE ".claude\skills\ruled-live") -Label "Claude Code"
+Install-RuledSkill -Src $SharedSkillSrc -Dst (Join-Path $env:USERPROFILE ".gemini\config\skills\ruled-live") -Label "Antigravity"
+Install-RuledSkill -Src $SharedSkillSrc -Dst (Join-Path $env:USERPROFILE ".codex\skills\ruled-live") -Label "Codex"
+
 Write-Host ""
 Write-Host "Ruled Live is installed and running!"
 Write-Host "Logs: $InstallDir\RuledLive.log"

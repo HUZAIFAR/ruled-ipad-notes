@@ -25,15 +25,18 @@ Read `~/RuledLive/sessions.json`. Its `sessions` object is keyed by Claude sessi
 
 Say which note you're reading.
 
-## 2. Read the page
+## 2. Read only the delta (fast path)
 
 `~/RuledLive/<folder>/` holds:
 
-- `note.json`: `title`, `currentPage` (the page on screen), `pageCount`, `pages`,
-  `ipadState`, `receivedAt`.
+- `note.json`: `title`, `currentPage` (the page on screen), `pageCount`, `pages` (with per-page `receivedAt`), `pagesStillArriving`, `ipadState`, and `receivedAt`.
 - `current-page.png`: the page on screen. Start here.
-- `page-001.png`, `page-002.png`, ...: every page, for work that runs across pages or
-  an earlier page they mention.
+- `page-001.png`, `page-002.png`, ...: every page, only for work that runs across pages or an earlier page they mention.
+
+Keep track of the last `receivedAt`, `currentPage`, and per-page timestamps you read in this conversation:
+
+- **First read:** open **only** `current-page.png` (and `note.json` in parallel if needed). Do not open other pages unless needed.
+- **Follow-up read:** check `note.json` first. If `receivedAt` hasn't changed, do **not** re-read any PNG — say nothing new arrived. If it changed, open **only** the page PNG(s) with a newer `pages[].receivedAt` (usually just `current-page.png`), and focus your reply on **what changed (the delta)** since the previous read.
 
 ## 3. Check it's current before judging it
 
