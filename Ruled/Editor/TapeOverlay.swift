@@ -16,9 +16,16 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
     private let drawGesture = UILongPressGestureRecognizer()
     private let deleteGesture = UILongPressGestureRecognizer()
     private var didMoveDuringDraw = false
+    /// True only while THIS overlay has turned the canvas pan off for a finger
+    /// tape stroke, so we never re-enable a pan that BoxSelection, InsertSpace or
+    /// LaserPointer turned off for their own gestures.
+    private var didDisableCanvasPan = false
 
     var areHidden = false {
-        didSet { isHidden = areHidden }
+        didSet {
+            isHidden = areHidden
+            if areHidden { cancelDrawing() }
+        }
     }
 
     var onChange: (([TapeStrip]) -> Void)?
@@ -58,6 +65,7 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
     }
 
     func setDrawingMode(_ enabled: Bool, allowsFinger: Bool, color: TapeColor) {
+        if !enabled { cancelDrawing() }
         isDrawingMode = enabled
         self.allowsFinger = allowsFinger
         activeColor = color
@@ -151,19 +159,43 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
         }
     }
 
+    /// Drops any in-progress strip and gives the canvas its scrolling back.
+    /// Safe to call at any time (tool change, hide, teardown).
+    func cancelDrawing() {
+        restoreCanvasPan()
+        guard previewStrip != nil || didMoveDuringDraw else { return }
+        previewStrip = nil
+        didMoveDuringDraw = false
+        setNeedsDisplay()
+    }
+
+    private func restoreCanvasPan() {
+        guard didDisableCanvasPan else { return }
+        didDisableCanvasPan = false
+        canvasView.panGestureRecognizer.isEnabled = true
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil { cancelDrawing() }
+    }
+
     @objc private func handleDraw(_ g: UILongPressGestureRecognizer) {
-        guard !isHidden else { return }
+        guard !isHidden, isDrawingMode else {
+            cancelDrawing()
+            return
+        }
         if g.numberOfTouches > 1 {
-            canvasView.panGestureRecognizer.isEnabled = true
-            previewStrip = nil
-            didMoveDuringDraw = false
-            setNeedsDisplay()
+            cancelDrawing()
             return
         }
         let (page, pt) = pageAndPoint(from: g)
         switch g.state {
         case .began:
-            if allowsFinger { canvasView.panGestureRecognizer.isEnabled = false }
+            if allowsFinger && canvasView.panGestureRecognizer.isEnabled {
+                canvasView.panGestureRecognizer.isEnabled = false
+                didDisableCanvasPan = true
+            }
             didMoveDuringDraw = false
             previewStrip = TapeStrip(pageIndex: page, x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y,
                                      thickness: 28, color: activeColor, isRevealed: false)
@@ -172,7 +204,7 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
             let rect = PageLayout.pageRect(s.pageIndex)
             let z = max(host.zoomScale, 0.01)
             let raw = g.location(in: canvasView)
-            var x2 = raw.x / z - rect.minX
+            let x2 = raw.x / z - rect.minX
             var y2 = raw.y / z - rect.minY
             if hypot(x2 - s.x1, y2 - s.y1) * z > 8 { didMoveDuringDraw = true }
             // Snap nearly horizontal strips straight so covering lines feels crisp!
@@ -182,7 +214,7 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
             previewStrip = s
             setNeedsDisplay()
         case .ended:
-            canvasView.panGestureRecognizer.isEnabled = true
+            restoreCanvasPan()
             if let s = previewStrip, s.length >= 16 {
                 strips.append(s)
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -192,9 +224,7 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
             didMoveDuringDraw = false
             setNeedsDisplay()
         case .cancelled, .failed:
-            previewStrip = nil
-            didMoveDuringDraw = false
-            setNeedsDisplay()
+            cancelDrawing()
         default:
             break
         }
