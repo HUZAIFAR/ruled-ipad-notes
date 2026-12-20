@@ -137,7 +137,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         guard !isRecording else { return }
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
+            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
             try session.setActive(true)
         } catch {
             errorMessage = error.localizedDescription
