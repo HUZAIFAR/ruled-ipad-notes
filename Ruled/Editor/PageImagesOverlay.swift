@@ -318,13 +318,18 @@ final class PageImagesDisplayView: UIView {
             schedulePendingRefresh(id)
         }
         let pixelMax = max(image.width, image.height)
+        // Asked for more pixels than came back: the source has no more detail,
+        // so never ask again (otherwise every zoomed frame would re-decode).
+        // A pending image holds exactly what the file will hold.
+        let isFull = pixelMax < bucket
         if let existing = cache.object(forKey: id as NSUUID),
            existing.pixelMax >= pixelMax, !(fromDisk && !existing.isFromDisk) {
+            if isFull { existing.isFullResolution = true }
             return
         }
         let entry = DecodedPageImage(image: image,
                                      pixelMax: pixelMax,
-                                     isFullResolution: fromDisk && pixelMax < bucket,
+                                     isFullResolution: isFull,
                                      isFromDisk: fromDisk)
         cache.setObject(entry, forKey: id as NSUUID, cost: image.bytesPerRow * image.height)
         layers[id]?.show(entry)
@@ -386,8 +391,8 @@ final class PageImagesDisplayView: UIView {
 private final class DecodedPageImage {
     let image: CGImage
     let pixelMax: Int
-    /// The file is no larger than this, so a bigger decode can't add detail.
-    let isFullResolution: Bool
+    /// The source is no larger than this, so a bigger decode can't add detail.
+    var isFullResolution: Bool
     let isFromDisk: Bool
 
     init(image: CGImage, pixelMax: Int, isFullResolution: Bool, isFromDisk: Bool) {
