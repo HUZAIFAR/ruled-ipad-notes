@@ -44,6 +44,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
 import pathlib
 import re
@@ -87,8 +88,11 @@ MESSAGE_SECONDS_BEFORE_KEY = 10  # a whole message, from its first byte
 MESSAGE_SECONDS = 60
 IDLE_SECONDS = 60
 DIALOG_SECONDS = 120
-DIALOG_GAP = 20                 # at most one code dialog this often
-CODE_TRIES = 5                  # wrong codes before connecting locks until the next code
+DIALOG_GAP = 60                 # at most one code dialog this often, whoever asks
+DIALOGS_PER_ADDRESS = 3         # code dialogs one address can open in an hour
+ADDRESS_TRIES = 5               # wrong codes from one address before it waits for a new code
+CODE_TRIES = 20                 # wrong codes from anywhere before connecting locks until a new code
+TRACKED_ADDRESSES = 512
 LOG_LIMIT = 5 * 1024 * 1024
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -1212,7 +1216,9 @@ class Devices:
 
 class SecurityCode:
     """The 6-digit code you type on an iPad to connect it to this Mac. A new one
-    every day and after each use; five wrong tries lock connecting until the next."""
+    every day and after each use; CODE_TRIES wrong tries (from any number of
+    devices) lock connecting until the next. Each code has a `generation`, so
+    limits kept in memory reset when another process (--new-code) makes a new one."""
 
     def __init__(self, path):
         self.path = path
@@ -1231,7 +1237,7 @@ class SecurityCode:
 
     def _fresh(self):
         data = {"date": datetime.date.today().isoformat(), "code": "%06d" % secrets.randbelow(10 ** 6),
-                "failures": 0}
+                "failures": 0, "generation": secrets.token_hex(8)}
         write_atomic(self.path, json.dumps(data).encode("utf-8"))
         return data
 
@@ -1239,28 +1245,67 @@ class SecurityCode:
         data = self._load()
         if data is None or data["date"] != datetime.date.today().isoformat():
             data = self._fresh()
+        if not isinstance(data.get("generation"), str):  # written by an older version
+            data["generation"] = hashlib.sha256((data["date"] + data["code"]).encode("ascii")).hexdigest()[:16]
         return data
 
     def current(self):
         with self.lock:
             return self._today()["code"]
 
+    def generation(self):
+        with self.lock:
+            return self._today()["generation"]
+
     def renew(self):
         with self.lock:
             return self._fresh()["code"]
 
     def check(self, attempt):
-        """(right, tries left). A right code is used up, so the next iPad needs a new one."""
+        """("right" | "wrong" | "locked", wrong tries left). A right code is used up,
+        so the next iPad needs a new one."""
         with self.lock:
             data = self._today()
             if data["failures"] >= CODE_TRIES:
-                return False, 0
+                return "locked", 0
             if hmac.compare_digest(attempt.encode("ascii"), data["code"].encode("ascii")):
                 self._fresh()
-                return True, CODE_TRIES
+                return "right", CODE_TRIES
             data["failures"] += 1
             write_atomic(self.path, json.dumps(data).encode("utf-8"))
-            return False, CODE_TRIES - data["failures"]
+            return "wrong", CODE_TRIES - data["failures"]
+
+
+class PairingLimits:
+    """Per-address limits for the current code: wrong codes back off (1, 2, 4, 8 s)
+    and stop after ADDRESS_TRIES, and code dialogs come at most one a minute and
+    DIALOGS_PER_ADDRESS an hour from one address. Kept in memory and reset with
+    every new code, so one device on the network can't lock out everyone else."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.generation = None
+        self.guesses = collections.OrderedDict()  # address -> [wrong codes, monotonic time of next try]
+        self.dialogs = collections.OrderedDict()  # address -> [monotonic times of its dialogs]
+        self.next_dialog = 0.0
+        self.dialog_open = False
+
+    def sync(self, generation):
+        """Call with the lock held: a new code clears every count."""
+        if generation != self.generation:
+            self.generation = generation
+            self.guesses.clear()
+            self.dialogs.clear()
+            self.next_dialog = 0.0
+
+    @staticmethod
+    def entry(table, address, default):
+        """Call with the lock held: the address's entry, most recent last, oldest dropped."""
+        value = table.pop(address, default)
+        table[address] = value
+        while len(table) > TRACKED_ADDRESSES:
+            table.popitem(last=False)
+        return value
 
 
 def pretty_code(code):
@@ -1284,8 +1329,17 @@ def show_code(device_name, address, code):
             "Type it on the iPad to connect. If you didn’t just tap Connect on your iPad, "
             "close this: nothing can connect without the code. (Request from %s)"
         ) % (device_name, code, address)
+        # An ordinary top-most window (not system-modal) that closes by itself.
+        style = 0x40 | 0x10000 | 0x40000  # MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST
         try:
-            ctypes.windll.user32.MessageBoxW(0, message, "Ruled Live", 0x40 | 0x00001000)
+            user32 = ctypes.windll.user32
+            timed = getattr(user32, "MessageBoxTimeoutW", None)  # in user32 since Windows XP
+            if timed is not None:
+                timed.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint,
+                                  ctypes.c_ushort, ctypes.c_uint]
+                timed(None, message, "Ruled Live", style, 0, DIALOG_SECONDS * 1000)
+            else:
+                user32.MessageBoxW(None, message, "Ruled Live", style)
         except Exception as error:
             log("Security code for %s (%s): %s (dialog error: %s)" % (device_name, address, code, error))
         return
@@ -1428,9 +1482,7 @@ class Receiver:
         self.receiver_id = receiver_id
         self.name = name
         self.test_mode = test_mode
-        self.dialog_lock = threading.Lock()
-        self.dialog_open = False
-        self.next_dialog = 0.0
+        self.limits = PairingLimits()
         self.last_state = {}
 
     def handle(self, conn, header, payload):
@@ -1471,18 +1523,44 @@ class Receiver:
         name = clean_name(header.get("deviceName"), 40).lstrip("-. ") or "An iPad"
         attempt = header.get("code")
         if attempt is None:
-            self._show_code(name, conn.address)
-            return {"type": "code-needed", "digits": 6}, False
+            # `shown`: a dialog shows the code now. Older iPads ignore both fields.
+            shown, wait = self._show_code(name, conn.address)
+            return {"type": "code-needed", "digits": 6, "shown": shown, "retryAfter": wait}, False
         if not (isinstance(attempt, str) and CODE.match(attempt)):
-            return {"type": "denied", "reason": "The code has 6 digits.", "triesLeft": CODE_TRIES}, False
-        right, left = self.code.check(attempt)
-        if not right:
+            return {"type": "denied", "reason": "The code has 6 digits.", "triesLeft": ADDRESS_TRIES}, False
+        return self._check_code(conn, device_id, name, attempt)
+
+    def _check_code(self, conn, device_id, name, attempt):
+        locked = ("Too many wrong codes, so connecting is locked until tomorrow’s code. "
+                  "To unlock it now, run ruled_live.py --new-code on the computer.")
+        limits = self.limits
+        with limits.lock:
+            limits.sync(self.code.generation())
+            record = limits.entry(limits.guesses, conn.address, [0, 0.0])
+            now = time.monotonic()
+            if record[0] >= ADDRESS_TRIES:
+                return {"type": "denied", "triesLeft": 0,
+                        "reason": "Too many wrong codes from this iPad. Wait for tomorrow’s code, or run "
+                                  "ruled_live.py --new-code on the computer."}, False
+            if now < record[1]:
+                wait = int(math.ceil(record[1] - now))
+                return {"type": "denied", "triesLeft": ADDRESS_TRIES - record[0],
+                        "reason": "Wait %d second%s, then type the code again." % (wait, "" if wait == 1 else "s")}, False
+            result, left = self.code.check(attempt)
+            if result == "wrong":
+                record[0] += 1
+                record[1] = now + 2 ** (record[0] - 1)
+                left = min(left, ADDRESS_TRIES - record[0])
+        if result == "locked":
+            return {"type": "denied", "triesLeft": 0, "reason": locked}, False
+        if result == "wrong":
             log("Wrong security code from %s (%s), %d tr%s left" % (name, conn.address, left, "y" if left == 1 else "ies"))
             time.sleep(1)  # slows guessing
             if left == 0:
                 return {"type": "denied", "triesLeft": 0,
-                        "reason": "Too many wrong codes, so connecting is locked until tomorrow’s code. "
-                                  "To unlock it now, run ruled_live.py --new-code on the Mac."}, False
+                        "reason": locked if record[0] < ADDRESS_TRIES else
+                        "Too many wrong codes from this iPad. Wait for tomorrow’s code, or run "
+                        "ruled_live.py --new-code on the computer."}, False
             return {"type": "denied", "triesLeft": left,
                     "reason": "That code isn’t right. %d tr%s left." % (left, "y" if left == 1 else "ies")}, False
         token = self.devices.add(device_id, name)
@@ -1491,13 +1569,26 @@ class Receiver:
                 "receiverName": self.name}, False
 
     def _show_code(self, name, address):
-        """Shows the code in a dialog on this Mac: one at a time, and not too often."""
-        now = time.monotonic()
-        with self.dialog_lock:
-            if self.dialog_open or now < self.next_dialog:
-                return
-            self.dialog_open = True
-            self.next_dialog = now + DIALOG_GAP
+        """Shows the code in a dialog on this computer: one at a time, at most one a
+        minute, and at most DIALOGS_PER_ADDRESS an hour for one address. Returns
+        (a dialog shows the code now, seconds until another can be shown)."""
+        limits = self.limits
+        with limits.lock:
+            limits.sync(self.code.generation())
+            if limits.dialog_open:
+                return True, 0  # the code is on screen already
+            now = time.monotonic()
+            times = [t for t in limits.entry(limits.dialogs, address, []) if now - t < 3600]
+            limits.dialogs[address] = times
+            wait = limits.next_dialog - now
+            if len(times) >= DIALOGS_PER_ADDRESS:
+                wait = max(wait, times[0] + 3600 - now)
+            if wait > 0:
+                _noise.log("%s (%s) asked for the security code again too soon; no dialog" % (name, address))
+                return False, int(math.ceil(wait))
+            times.append(now)
+            limits.dialog_open = True
+            limits.next_dialog = now + DIALOG_GAP
         code = pretty_code(self.code.current())
         log("%s (%s) asked to connect; showing the security code" % (name, address))
 
@@ -1511,10 +1602,11 @@ class Receiver:
                 if not self.test_mode:
                     show_code(name, address, code)
             finally:
-                with self.dialog_lock:
-                    self.dialog_open = False
+                with limits.lock:
+                    limits.dialog_open = False
 
         threading.Thread(target=run, daemon=True).start()
+        return True, 0
 
     def hello(self, conn, header):
         note_id = canonical_uuid(header.get("noteId"))
