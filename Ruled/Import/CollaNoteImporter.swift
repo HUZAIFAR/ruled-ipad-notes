@@ -53,7 +53,7 @@ final class CollaNoteImporter: ObservableObject {
                             Self.folder(for: item.path, under: folderID, store: store, made: &summary.folders)
                         }
                         let pages = max(note.pageCount, PageLayout.pagesNeeded(for: note.drawing.bounds) - 1)
-                        store.addImportedNote(title: note.name, drawing: note.drawing, pageCount: pages,
+                        try store.addImportedNote(title: note.name, drawing: note.drawing, pageCount: pages,
                                               style: note.paper, created: note.created, modified: note.modified,
                                               sourceID: note.sourceID, in: parent)
                         if let id = note.sourceID { known.insert(id) }

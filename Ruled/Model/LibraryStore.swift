@@ -48,6 +48,24 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var libraryLoadFailed = false
     /// The copy of the unreadable library.json kept beside it, if one was made.
     @Published private(set) var libraryBackupName: String?
+    /// The most recent save that didn't reach disk (disk full, permissions…),
+    /// for the UI to show. Set on the main thread; the UI clears it to nil
+    /// once shown.
+    @Published var lastSaveError: SaveFailure?
+
+    /// A save that failed.
+    struct SaveFailure: Identifiable, Equatable {
+        let id = UUID()
+        /// The note it belonged to, or nil for library.json itself.
+        let noteID: UUID?
+        /// What wasn't saved, e.g. "handwriting" or "library".
+        let what: String
+        let message: String
+
+        var description: String {
+            "Ruled couldn’t save the \(what): \(message)"
+        }
+    }
 
     let rootURL: URL
     let notesURL: URL
@@ -235,11 +253,14 @@ final class LibraryStore: ObservableObject {
             return
         }
         let snapshot = index
-        enqueue { [indexURL] in
+        enqueue { [self] in
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            guard let data = try? encoder.encode(snapshot) else { return }
-            try? data.write(to: indexURL, options: .atomic)
+            do {
+                try encoder.encode(snapshot).write(to: indexURL, options: .atomic)
+            } catch {
+                reportSaveFailure(of: "library", for: nil, error)
+            }
         }
     }
 
@@ -447,8 +468,19 @@ final class LibraryStore: ObservableObject {
             pairs.append((pdfURL(for: id), pdfURL(for: copy.id)))
         }
         enqueue { [weak self] in
-            for (from, to) in pairs where FileManager.default.fileExists(atPath: from.path) {
-                try? FileManager.default.copyItem(at: from, to: to)
+            let fm = FileManager.default
+            var copied: [URL] = []
+            for (from, to) in pairs where fm.fileExists(atPath: from.path) {
+                do {
+                    try fm.copyItem(at: from, to: to)
+                    copied.append(to)
+                } catch {
+                    // A partial copy is never listed: remove what was copied.
+                    for url in copied { try? fm.removeItem(at: url) }
+                    try? fm.removeItem(at: to)
+                    self?.reportSaveFailure(of: "duplicate", for: id, error)
+                    return
+                }
             }
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -665,10 +697,16 @@ final class LibraryStore: ObservableObject {
         guard noteExists(id) else { return }
         let folder = imagesFolderURL(for: id)
         guard let fileURL = safeChildURL(in: folder, fileName: fileName) else { return }
-        enqueue {
-            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            if let png = Self.normalizedPNGData(from: image) {
-                try? png.write(to: fileURL, options: .atomic)
+        enqueue { [self] in
+            guard let png = Self.normalizedPNGData(from: image) else {
+                NSLog("Ruled: couldn't encode an inserted image")
+                return
+            }
+            do {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try png.write(to: fileURL, options: .atomic)
+            } catch {
+                reportSaveFailure(of: NoteLayer.images.label, for: id, error)
             }
         }
     }
@@ -678,10 +716,15 @@ final class LibraryStore: ObservableObject {
         let folder = imagesFolderURL(for: id)
         guard let src = safeChildURL(in: folder, fileName: sourceName),
               let dst = safeChildURL(in: folder, fileName: destName) else { return }
-        enqueue {
-            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try? FileManager.default.removeItem(at: dst)
-            try? FileManager.default.copyItem(at: src, to: dst)
+        enqueue { [self] in
+            let fm = FileManager.default
+            try? fm.removeItem(at: dst)
+            do {
+                try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+                try fm.copyItem(at: src, to: dst)
+            } catch {
+                reportSaveFailure(of: NoteLayer.images.label, for: id, error)
+            }
         }
     }
 
@@ -729,10 +772,19 @@ final class LibraryStore: ObservableObject {
 
     /// Saves ink (and optionally updated stickies / PDF page map) off the main
     /// thread, updates metadata, and refreshes the library thumbnail.
+    ///
+    /// `completion`, if given, is called on the main thread once the ink and
+    /// stickies writes have finished: `false` when one failed (also published
+    /// as `lastSaveError`), so the caller can keep its unsaved state and try
+    /// again. A deleted note or an unreadable layer counts as nothing to retry.
     func saveDrawing(_ drawing: PKDrawing, pageCount: Int, for id: UUID,
-                     stickies: [StickyNote]? = nil, pdfPageMap: [Int?]? = nil) {
+                     stickies: [StickyNote]? = nil, pdfPageMap: [Int?]? = nil,
+                     completion: ((Bool) -> Void)? = nil) {
         // Never write orphaned files after a note has been deleted.
-        guard let i = index.notes.firstIndex(where: { $0.id == id }) else { return }
+        guard let i = index.notes.firstIndex(where: { $0.id == id }) else {
+            completion?(true)
+            return
+        }
         let meta = index.notes[i]
         let style = meta.paperStyle
         let paperColor = meta.paperColor
@@ -753,11 +805,25 @@ final class LibraryStore: ObservableObject {
         let thumbURL = thumbnailURL(for: id)
         let stickyURL = stickiesURL(for: id)
         enqueue { [self] in
+            var saved = true
             if inkWritable, !isUnreadable(.drawing, of: id) {
-                try? drawing.dataRepresentation().write(to: drawingURL, options: .atomic)
+                do {
+                    try drawing.dataRepresentation().write(to: drawingURL, options: .atomic)
+                } catch {
+                    saved = false
+                    reportSaveFailure(of: NoteLayer.drawing.label, for: id, error)
+                }
             }
             if let stickiesToWrite, !isUnreadable(.stickies, of: id) {
-                writeList(stickiesToWrite, to: stickyURL)
+                do {
+                    try writeList(stickiesToWrite, to: stickyURL)
+                } catch {
+                    saved = false
+                    reportSaveFailure(of: NoteLayer.stickies.label, for: id, error)
+                }
+            }
+            if let completion {
+                DispatchQueue.main.async { completion(saved) }
             }
         }
         // The ink lands before library.json records the page count and PDF
@@ -824,15 +890,24 @@ final class LibraryStore: ObservableObject {
     }
 
     /// Writes an imported note's ink and thumbnail, then lists it, keeping the
-    /// dates it had. Call off the main thread; the listing happens on main.
-    /// Like a merge, the note is listed only once its ink is on disk, so it can
-    /// never be opened (and saved over) while still empty.
+    /// dates it had. Call off the main thread (never on the io queue); the
+    /// listing happens on main. Like a merge, the note is listed only once
+    /// its ink is on disk, so it can never be opened (and saved over) while
+    /// still empty; if the ink can't be written, nothing is listed and the
+    /// error is thrown.
     func addImportedNote(title: String, drawing: PKDrawing, pageCount: Int, style: PaperStyle,
-                         created: Date?, modified: Date?, sourceID: String?, in folderID: UUID?) {
+                         created: Date?, modified: Date?, sourceID: String?, in folderID: UUID?) throws {
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        dispatchPrecondition(condition: .notOnQueue(ioQueue))
         let id = UUID()
         beginWork()
         defer { endWork() }
-        try? drawing.dataRepresentation().write(to: drawingURL(for: id), options: .atomic)
+        do {
+            try drawing.dataRepresentation().write(to: drawingURL(for: id), options: .atomic)
+        } catch {
+            try? FileManager.default.removeItem(at: drawingURL(for: id))
+            throw error
+        }
         if let png = Self.renderThumbnail(for: drawing, style: style).pngData() {
             try? png.write(to: thumbnailURL(for: id), options: .atomic)
         }
@@ -1007,31 +1082,36 @@ final class LibraryStore: ObservableObject {
         guard mayWrite(layer, of: id) else { return }
         enqueue { [self] in
             guard !isUnreadable(layer, of: id) else { return }
-            writeList(items, to: url)
+            do {
+                try writeList(items, to: url)
+            } catch {
+                reportSaveFailure(of: layer.label, for: id, error)
+            }
         }
     }
 
     /// Writes a list file now, or removes it when the list is empty.
-    /// Returns whether it succeeded. Call on the io queue or a worker.
-    @discardableResult
-    private func writeList<T: Encodable>(_ items: [T], to url: URL) -> Bool {
+    /// Call on the io queue or a worker.
+    private func writeList<T: Encodable>(_ items: [T], to url: URL) throws {
         let fm = FileManager.default
-        do {
-            if items.isEmpty {
-                do {
-                    try fm.removeItem(at: url)
-                } catch where Self.isMissingFile(error) {}
-                return true
-            }
-            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try encoder.encode(items).write(to: url, options: .atomic)
-            return true
-        } catch {
-            NSLog("Ruled: couldn't save \(url.lastPathComponent) (\(error))")
-            return false
+        if items.isEmpty {
+            do {
+                try fm.removeItem(at: url)
+            } catch where Self.isMissingFile(error) {}
+            return
         }
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(items).write(to: url, options: .atomic)
+    }
+
+    /// Logs a failed save and publishes it as `lastSaveError` on the main thread.
+    private func reportSaveFailure(of what: String, for noteID: UUID?, _ error: Error?) {
+        let message = error?.localizedDescription ?? "The file couldn’t be written."
+        NSLog("Ruled: couldn't save the \(what)\(noteID == nil ? "" : " of a note") (\(error.map { "\($0)" } ?? "write failed"))")
+        let failure = SaveFailure(noteID: noteID, what: what, message: message)
+        DispatchQueue.main.async { [weak self] in self?.lastSaveError = failure }
     }
 
     // MARK: Helpers
