@@ -492,7 +492,13 @@ struct EditorToolbar: View {
                 Toggle(isOn: $model.rulerActive) {
                     Label("Ruler", systemImage: "ruler")
                 }
-                Toggle(isOn: $model.arrangingImages) {
+                Toggle(isOn: Binding(get: { model.arrangingImages },
+                                     set: { on in
+                    // Arranging is its own mode: leave Tape, Select, Space or
+                    // Laser first so only one exit is ever needed.
+                    if on { model.backToInk() }
+                    model.arrangingImages = on
+                })) {
                     Label("Arrange Images", systemImage: "photo.on.rectangle.angled")
                 }
                 .disabled(model.imageCount == 0)
