@@ -866,6 +866,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         // Saves the tape alone, peeling included: no ink write, and the note
         // isn't marked as modified (it would jump to the top of Recents).
         markUnsaved(.tapes)
+        LiveShareService.shared.noteDidChange() // a peel re-sends the page
     }
 
     /// Images whose file is still there (or still being written). An item
@@ -1504,7 +1505,9 @@ extension CanvasViewController: LiveNoteSource {
                             textBoxes: textOverlay.boxes,
                             pageImages: imagesDisplay.items,
                             cachedImages: imagesDisplay.items.isEmpty ? [:] : imagesDisplay.cachedImages.compactMapValues(\.cgImage),
-                            overlayVersion: overlayVersion)
+                            overlayVersion: overlayVersion,
+                            stickies: model.annotationsHidden || model.stickiesHidden ? [] : stickyOverlay.notes,
+                            tapes: model.annotationsHidden || model.tapesHidden ? [] : tapeOverlay.strips)
     }
 }
 
