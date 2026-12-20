@@ -194,7 +194,7 @@ struct FolderView: View {
     var body: some View {
         let searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let found = store.search(query)
-        let folders = searching ? found.folders : store.folders(in: folderID, sort: sort == .modified ? .name : sort)
+        let folders = searching ? found.folders : store.folders(in: folderID, sort: sort)
         let notes = searching ? found.notes : store.notes(in: folderID, sort: sort)
 
         ScrollView {
