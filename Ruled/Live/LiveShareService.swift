@@ -920,7 +920,7 @@ final class LiveShareService: ObservableObject {
                 self.pairingCertificate = connection.certificate
                 switch reply.type {
                 case "code-needed":
-                    self.pairing = .enterCode(mac, message: nil)
+                    self.pairing = .enterCode(mac, message: self.codeNotShown(reply, mac: mac))
                 case "denied":
                     self.pairing = nil
                     self.pairingError = reply.string("reason") ?? "\(mac.name) refused."
@@ -970,18 +970,42 @@ final class LiveShareService: ObservableObject {
         }
     }
 
-    /// Asks the Mac to show its code again (after the dialog was closed).
+    /// Asks the Mac to show its code again (after the dialog was closed), and says
+    /// so when it can't: connecting is locked, or it showed the code moments ago.
     func showCodeAgain() {
         guard case let .enterCode(mac, _) = pairing, let pin = pairingCertificate else { return }
         pairingTask?.cancel()
         let request = pairRequest(code: nil)
         pairingTask = Task { [weak self] in
-            guard let self,
-                  let connection = try? await self.openPinned(mac, pin: pin, timeout: 8,
-                                                              preferred: self.pairingEndpoint) else { return }
-            defer { connection.close() }
-            _ = try? await connection.request(request, timeout: 10)
+            do {
+                guard let self else { return }
+                let connection = try await self.openPinned(mac, pin: pin, timeout: 8, preferred: self.pairingEndpoint)
+                defer { connection.close() }
+                let reply = try await connection.request(request, timeout: 10)
+                guard !Task.isCancelled, case .enterCode = self.pairing else { return }
+                switch reply.type {
+                case "code-needed":
+                    self.pairing = .enterCode(mac, message: self.codeNotShown(reply, mac: mac))
+                case "denied":
+                    self.pairing = nil
+                    self.pairingError = reply.string("reason") ?? "\(mac.name) refused."
+                default:
+                    self.pairing = .enterCode(mac, message: reply.string("message") ?? "\(mac.name) couldn’t show its code.")
+                }
+            } catch {
+                guard let self, !Task.isCancelled, case .enterCode = self.pairing else { return }
+                self.pairing = .enterCode(mac, message: self.describe(error, mac: mac.name))
+            }
         }
+    }
+
+    /// What to say when the Mac didn't open a code dialog for this request (it
+    /// shows one at most every minute). Older receivers don't say; nil then.
+    private func codeNotShown(_ reply: LiveReply, mac: Mac) -> String? {
+        guard (reply.fields["shown"] as? Bool) == false else { return nil }
+        let wait = max(1, reply.fields["retryAfter"] as? Int ?? 60)
+        let time = wait < 90 ? "\(wait) seconds" : "\((wait + 59) / 60) minutes"
+        return "\(mac.name) showed its code moments ago. Look for it there, or tap Show the Code Again in \(time)."
     }
 
     func cancelPairing() {
