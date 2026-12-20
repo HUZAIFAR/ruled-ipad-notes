@@ -46,24 +46,29 @@ final class TextBoxesOverlay: UIView {
         dismissEditing()
     }
 
+    private var textSaveWork: DispatchWorkItem?
+
+    /// Flushes any debounced text-box edits immediately.
+    func flushPendingChanges() {
+        guard let work = textSaveWork else { return }
+        work.cancel()
+        textSaveWork = nil
+        onChange?(boxes, true)
+    }
+
     // Pure passthrough: NEVER mutate state inside hitTest (hover/accessibility queries trigger it).
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard !isHidden, alpha > 0.01 else { return nil }
         for subview in subviews.reversed() where !subview.isHidden && subview.alpha > 0.01 {
             let local = convert(point, to: subview)
-            // Inactive text boxes only intercept touches when NOT actively writing/erasing/taping with Pencil.
+            // Inactive text boxes let Pencil touches pass through while in ink/overlay tools,
+            // while still allowing finger/pointer taps to edit them cleanly.
             if let tv = subview as? TextBoxView, tv.boxID != activeID {
                 let tool = host.model.tool
                 let inInkOrOverlayTool = tool == .pen || tool == .highlighter || tool == .eraser || tool == .tape || tool == .laser
                 if inInkOrOverlayTool && event?.allTouches?.contains(where: { $0.type == .pencil }) == true {
                     continue
                 }
-                if inInkOrOverlayTool && !host.model.fingerDrawing && event?.type == .touches {
-                    // Allow finger taps to edit inactive text boxes; let Pencil pass through to draw.
-                    if let hit = subview.hitTest(local, with: event) { return hit }
-                    continue
-                }
-                if inInkOrOverlayTool { continue }
             }
             if let hit = subview.hitTest(local, with: event) {
                 return hit
@@ -132,6 +137,7 @@ final class TextBoxesOverlay: UIView {
     private func syncViews() {
         let keep = Set(boxes.map(\.id))
         for (id, v) in views where !keep.contains(id) {
+            if activeID == id { activeID = nil }
             v.removeFromSuperview()
             views.removeValue(forKey: id)
         }
@@ -377,34 +383,39 @@ private final class TextBoxView: UIView, UITextViewDelegate {
         return super.hitTest(point, with: event)
     }
 
+    private var lastAppliedSize: CGSize = .zero
+
     func applyZoom(_ zoom: CGFloat, topLeft: CGPoint, size: CGSize) {
-        transform = .identity
-        bounds = CGRect(origin: .zero, size: size)
-        textView.frame = bounds
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        borderLayer.frame = bounds
-        borderLayer.path = UIBezierPath(roundedRect: bounds, cornerRadius: 6).cgPath
-        CATransaction.commit()
+        let safeZoom = max(zoom, 0.01)
+        if lastAppliedSize != size {
+            lastAppliedSize = size
+            transform = .identity
+            bounds = CGRect(origin: .zero, size: size)
+            textView.frame = bounds
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            borderLayer.frame = bounds
+            borderLayer.path = UIBezierPath(roundedRect: bounds, cornerRadius: 6).cgPath
+            dragHandle.frame = CGRect(x: -10, y: -10, width: 20, height: 20)
+            resizeHandle.frame = CGRect(x: size.width - 20, y: size.height - 20, width: 22, height: 22)
+            let p = UIBezierPath()
+            p.move(to: CGPoint(x: 9, y: 18))
+            p.addLine(to: CGPoint(x: 18, y: 9))
+            p.move(to: CGPoint(x: 14, y: 18))
+            p.addLine(to: CGPoint(x: 18, y: 14))
+            resizeDots.path = p.cgPath
+            CATransaction.commit()
+        }
 
         let barW: CGFloat = 216
         let barH: CGFloat = 30
-        let barY: CGFloat = topLeft.y < 44 ? size.height + 6 : -barH - 6
+        let barY: CGFloat = topLeft.y < (barH + 10) * safeZoom ? size.height + 6 : -barH - 6
         let rawBarX = (size.width - barW) / 2
-        let minBarX = (8 - topLeft.x) / max(zoom, 0.01)
-        let maxBarX = ((superview?.bounds.width ?? 744) - 8 - topLeft.x) / max(zoom, 0.01) - barW
+        let minBarX = (8 - topLeft.x) / safeZoom
+        let maxBarX = ((superview?.bounds.width ?? 744) - 8 - topLeft.x) / safeZoom - barW
         let barX = maxBarX >= minBarX ? min(max(rawBarX, minBarX), maxBarX) : rawBarX
         toolbar.frame = CGRect(x: barX, y: barY, width: barW, height: barH)
         stack.frame = toolbar.bounds.insetBy(dx: 6, dy: 2)
-
-        dragHandle.frame = CGRect(x: -10, y: -10, width: 20, height: 20)
-        resizeHandle.frame = CGRect(x: size.width - 20, y: size.height - 20, width: 22, height: 22)
-        let p = UIBezierPath()
-        p.move(to: CGPoint(x: 9, y: 18))
-        p.addLine(to: CGPoint(x: 18, y: 9))
-        p.move(to: CGPoint(x: 14, y: 18))
-        p.addLine(to: CGPoint(x: 18, y: 14))
-        resizeDots.path = p.cgPath
 
         transform = CGAffineTransform(scaleX: zoom, y: zoom)
         center = CGPoint(x: topLeft.x + size.width * zoom / 2,

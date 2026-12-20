@@ -27,14 +27,23 @@ final class PageImagesDisplayView: UIView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    private var itemsByID: Set<UUID> = []
+    private var missingIDs: Set<UUID> = []
+
     func setItems(_ newItems: [PageImage]) {
         items = newItems
         let keep = Set(newItems.map(\.id))
-        cache = cache.filter { keep.contains($0.key) }
-        for item in newItems where cache[item.id] == nil {
-            let url = folderURL.appendingPathComponent(item.fileName)
-            if let img = UIImage(contentsOfFile: url.path) {
-                cache[item.id] = img
+        if keep != itemsByID {
+            itemsByID = keep
+            cache = cache.filter { keep.contains($0.key) }
+            missingIDs = missingIDs.intersection(keep)
+            for item in newItems where cache[item.id] == nil && !missingIDs.contains(item.id) {
+                let url = folderURL.appendingPathComponent(item.fileName)
+                if let img = UIImage(contentsOfFile: url.path) {
+                    cache[item.id] = img
+                } else {
+                    missingIDs.insert(item.id)
+                }
             }
         }
         setNeedsDisplay()
@@ -42,6 +51,7 @@ final class PageImagesDisplayView: UIView {
 
     func cacheImage(_ image: UIImage, for id: UUID) {
         cache[id] = image
+        missingIDs.remove(id)
         setNeedsDisplay()
     }
 
@@ -154,7 +164,9 @@ final class PageImagesEditOverlay: UIView {
         let proj = ((deltaScreen.x / z) * w + (deltaScreen.y / z) * h) / max(diagSq, 1)
         var scale = max(0.05, 1.0 + proj)
         let minScale = max(PageImage.minSide / w, PageImage.minSide / h)
-        let maxScale = min(PageImage.maxWidth / w, PageImage.maxHeight / h)
+        let roomX = max(PageImage.minSide, PageLayout.pageSize.width - 8 - items[i].x)
+        let roomY = max(PageImage.minSide, PageLayout.pageSize.height - 8 - items[i].y)
+        let maxScale = min(PageImage.maxWidth / w, PageImage.maxHeight / h, roomX / w, roomY / h)
         scale = min(max(scale, minScale), max(minScale, maxScale))
         items[i].width = w * scale
         items[i].height = h * scale

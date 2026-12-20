@@ -19,14 +19,22 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     private var activeFileName: String?
     private var player: AVAudioPlayer?
     private var timer: Timer?
+    private var isRequestingPermission = false
 
     init(noteID: UUID, store: LibraryStore) {
         self.noteID = noteID
         self.store = store
         super.init()
         recordings = store.loadAudioRecordings(for: noteID)
-        NotificationCenter.default.addObserver(self, selector: #selector(handleInterruption(_:)),
-                                               name: AVAudioSession.interruptionNotification, object: nil)
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(handleInterruption(_:)),
+                       name: AVAudioSession.interruptionNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleRouteChange(_:)),
+                       name: AVAudioSession.routeChangeNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleMediaReset(_:)),
+                       name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleBackground(_:)),
+                       name: UIApplication.didEnterBackgroundNotification, object: nil)
     }
 
     @objc private func handleInterruption(_ note: Notification) {
@@ -40,11 +48,52 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         }
     }
 
+    @objc private func handleRouteChange(_ note: Notification) {
+        guard let info = note.userInfo,
+              let raw = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              AVAudioSession.RouteChangeReason(rawValue: raw) == .oldDeviceUnavailable else { return }
+        DispatchQueue.main.async {
+            if self.playingID != nil { self.stopPlayback() }
+        }
+    }
+
+    @objc private func handleMediaReset(_ note: Notification) {
+        DispatchQueue.main.async {
+            self.isRequestingPermission = false
+            if self.isRecording { self.stopRecording() }
+            if self.playingID != nil { self.stopPlayback() }
+        }
+    }
+
+    @objc private func handleBackground(_ note: Notification) {
+        DispatchQueue.main.async {
+            self.isRequestingPermission = false
+            if self.isRecording { self.stopRecording() }
+            if self.playingID != nil { self.stopPlayback() }
+        }
+    }
+
     deinit {
         NotificationCenter.default.removeObserver(self)
         stopTimer()
-        recorder?.stop()
+        if isRecording, let recorder, let fileName = activeFileName {
+            let duration = max(recorder.currentTime, recordingElapsed)
+            recorder.stop()
+            let item = AudioRecording(title: nextRecordingTitle(), fileName: fileName, created: Date(), duration: duration)
+            recordings.insert(item, at: 0)
+            store.saveAudioRecordings(recordings, for: noteID)
+        } else {
+            recorder?.stop()
+        }
         player?.stop()
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    private func nextRecordingTitle() -> String {
+        let existing = Set(recordings.map(\.title))
+        var n = recordings.count + 1
+        while existing.contains("Recording \(n)") { n += 1 }
+        return "Recording \(n)"
     }
 
     func toggleRecord() {
@@ -67,14 +116,18 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     }
 
     func startRecording() {
-        stopPlayback()
+        guard !isRecording, !isRequestingPermission else { return }
+        errorMessage = nil
+        isRequestingPermission = true
         AVAudioApplication.requestRecordPermission { [weak self] granted in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.isRequestingPermission else { return }
+                self.isRequestingPermission = false
                 guard granted else {
                     self.errorMessage = "Allow Microphone access in Settings › Ruled to record audio notes."
                     return
                 }
+                self.stopPlayback()
                 self.beginRecordingSession()
             }
         }
@@ -123,6 +176,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     }
 
     func stopRecording() {
+        isRequestingPermission = false
         guard isRecording, let recorder, let fileName = activeFileName else { return }
         let duration = max(recorder.currentTime, recordingElapsed)
         recorder.stop()
@@ -133,26 +187,31 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         stopTimer()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
 
-        let title = "Recording \(recordings.count + 1)"
-        let item = AudioRecording(title: title, fileName: fileName, created: Date(), duration: duration)
+        let item = AudioRecording(title: nextRecordingTitle(), fileName: fileName, created: Date(), duration: duration)
         recordings.insert(item, at: 0)
         store.saveAudioRecordings(recordings, for: noteID)
         recordingElapsed = 0
     }
 
     func togglePlayback(_ recording: AudioRecording) {
+        isRequestingPermission = false
         if playingID == recording.id {
             stopPlayback()
             return
         }
         stopRecording()
+        errorMessage = nil
         let url = store.audioFolderURL(for: noteID).appendingPathComponent(recording.fileName)
         do {
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
             try AVAudioSession.sharedInstance().setActive(true)
             let p = try AVAudioPlayer(contentsOf: url)
             p.delegate = self
-            p.play()
+            guard p.play() else {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                errorMessage = "Couldn’t play this recording."
+                return
+            }
             player = p
             playingID = recording.id
             playbackDuration = max(p.duration, recording.duration)
@@ -199,11 +258,36 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         DispatchQueue.main.async { self.stopPlayback() }
     }
 
+    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        DispatchQueue.main.async {
+            self.stopPlayback()
+            self.errorMessage = "Couldn’t play this recording."
+        }
+    }
+
+    func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
+        DispatchQueue.main.async {
+            if self.isRecording {
+                self.stopRecording()
+            }
+            if !flag {
+                self.errorMessage = "Recording ended unexpectedly."
+            }
+        }
+    }
+
+    func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: Error?) {
+        DispatchQueue.main.async {
+            if self.isRecording { self.stopRecording() }
+            self.errorMessage = "Recording encountered an encoding error."
+        }
+    }
+
     private func startTimer() {
         stopTimer()
         timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
             guard let self else { return }
-            if self.isRecording, let rec = self.recorder {
+            if self.isRecording, !self.isPaused, let rec = self.recorder {
                 self.recordingElapsed = rec.currentTime
             } else if let p = self.player, p.isPlaying {
                 self.playbackTime = p.currentTime

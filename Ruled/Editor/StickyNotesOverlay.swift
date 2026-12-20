@@ -135,9 +135,20 @@ final class StickyNotesOverlay: UIView {
 
     // MARK: Internal sync
 
+    private var textSaveWork: DispatchWorkItem?
+
+    /// Flushes any debounced sticky-note text edits immediately.
+    func flushPendingChanges() {
+        guard let work = textSaveWork else { return }
+        work.cancel()
+        textSaveWork = nil
+        onChange?(notes, nil)
+    }
+
     private func syncViews() {
         let keepIDs = Set(notes.map(\.id))
         for (id, view) in views where !keepIDs.contains(id) {
+            if activeNoteID == id { activeNoteID = nil }
             view.removeFromSuperview()
             views.removeValue(forKey: id)
         }
@@ -183,7 +194,14 @@ final class StickyNotesOverlay: UIView {
         notes[i].title = title
         notes[i].text = text
         notes[i].modified = Date()
-        onChange?(notes, nil)
+        textSaveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.textSaveWork = nil
+            self.onChange?(self.notes, nil)
+        }
+        textSaveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
     }
 
     private func updateColor(_ id: UUID, color: StickyColor) {

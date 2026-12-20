@@ -11,6 +11,7 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
     private(set) var strips: [TapeStrip] = []
     private var previewStrip: TapeStrip?
     private var isDrawingMode = false
+    private var allowsFinger = false
     private var activeColor: TapeColor = .amber
     private let drawGesture = UILongPressGestureRecognizer()
     private let deleteGesture = UILongPressGestureRecognizer()
@@ -58,6 +59,7 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
 
     func setDrawingMode(_ enabled: Bool, allowsFinger: Bool, color: TapeColor) {
         isDrawingMode = enabled
+        self.allowsFinger = allowsFinger
         activeColor = color
         drawGesture.isEnabled = enabled
         deleteGesture.isEnabled = enabled
@@ -102,6 +104,9 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
         if gestureRecognizer === drawGesture {
+            if allowsFinger {
+                return other === canvasView.pinchGestureRecognizer
+            }
             return other === canvasView.panGestureRecognizer || other === canvasView.pinchGestureRecognizer
         }
         return true
@@ -118,6 +123,10 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
 
     @objc private func handleTap(_ g: UITapGestureRecognizer) {
         guard !isHidden, g.state == .ended else { return }
+        if host.model.fingerDrawing {
+            let t = host.model.tool
+            if t == .pen || t == .highlighter || t == .eraser { return }
+        }
         let (page, pt) = pageAndPoint(from: g)
         let pad = 8 / max(host.zoomScale, 0.25)
         if let idx = strips.lastIndex(where: { $0.pageIndex == page && $0.contains(pagePoint: pt, padding: pad) }) {
@@ -143,7 +152,9 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func handleDraw(_ g: UILongPressGestureRecognizer) {
+        guard !isHidden else { return }
         if g.numberOfTouches > 1 {
+            canvasView.panGestureRecognizer.isEnabled = true
             previewStrip = nil
             didMoveDuringDraw = false
             setNeedsDisplay()
@@ -152,6 +163,7 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
         let (page, pt) = pageAndPoint(from: g)
         switch g.state {
         case .began:
+            if allowsFinger { canvasView.panGestureRecognizer.isEnabled = false }
             didMoveDuringDraw = false
             previewStrip = TapeStrip(pageIndex: page, x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y,
                                      thickness: 28, color: activeColor, isRevealed: false)
@@ -170,6 +182,7 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
             previewStrip = s
             setNeedsDisplay()
         case .ended:
+            canvasView.panGestureRecognizer.isEnabled = true
             if let s = previewStrip, s.length >= 16 {
                 strips.append(s)
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
