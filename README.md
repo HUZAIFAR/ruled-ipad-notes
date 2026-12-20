@@ -15,6 +15,7 @@ A lined-paper handwriting notes app for iPad mini, inspired by Colla-style note 
 - **Duplicate pages**: Duplicate any page (ink, PDF mapping, sticky notes, text boxes, and study tape) from the ••• menu or by touching and holding a page in the Pages overview.
 - **Study tape (Active Recall)**: Cover answers or formulas on notes and PDFs with opaque colored tape strips from the toolbar. Tap a strip to peel it back and reveal what's underneath, tap again to re-cover, long-press in Tape mode to delete, or use **Cover All / Reveal All** in ••• › **Study Tape**.
 - **Ruler / straightedge**: Toggle PencilKit's native two-finger rotatable ruler from the toolbar or ••• menu to draw crisp straight lines and measure angles.
+- **Audio notes**: Tap the mic icon in the toolbar to record lectures or voice memos while you write, pause/resume, play back with a scrubber, and manage recordings per note.
 - **Laser pointer**: Draw a glowing fading trail while presenting or reviewing notes and PDFs without leaving ink.
 - **Endless scrolling pages.** A fresh blank page is added automatically when you write on the last page (up to 500 pages). You can also add or delete pages from the toolbar, and jump to the first page or to your last page with writing on it.
 - **Pages overview.** The page number in the toolbar (“3 / 6”) opens a grid of every page: tap one to jump there, or touch and hold it to insert a page after it or delete it. Both can be undone. **Insert Page After** is also in the ••• menu.
