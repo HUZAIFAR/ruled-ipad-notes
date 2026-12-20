@@ -189,7 +189,9 @@ final class LiveShareService: ObservableObject {
     @Published private(set) var paired: PairedMac?
     @Published private(set) var macs: [Mac] = []
     @Published private(set) var localNetworkDenied = false
-    @Published private(set) var pairing: Pairing?
+    @Published private(set) var pairing: Pairing? {
+        didSet { if (oldValue == nil) != (pairing == nil) { updateBrowsing() } }
+    }
     @Published private(set) var pairingError: String?
     @Published private(set) var isSending = false
     @Published private(set) var pagesLeft = 0
@@ -202,7 +204,10 @@ final class LiveShareService: ObservableObject {
     private var sessionsTask: Task<Void, Never>?
     /// The Live panel is open, so keep the session list fresh.
     private var panelOpen = false
+    private var inBackground = false
     private var browser: NWBrowser?
+    /// Starts browsing again a little after the browser failed.
+    private var browserRestart: Task<Void, Never>?
     private var syncTask: Task<Void, Never>?
     private var pairingTask: Task<Void, Never>?
     private var activeSessionsTaskID: UUID?
@@ -267,6 +272,18 @@ final class LiveShareService: ObservableObject {
         center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.appDidBecomeActive() }
         }
+        center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.inBackground = true
+                self?.updateBrowsing()
+            }
+        }
+        center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.inBackground = false
+                self?.updateBrowsing()
+            }
+        }
     }
 
     // MARK: Status for the toolbar and panel
@@ -298,8 +315,8 @@ final class LiveShareService: ObservableObject {
         lastSent = nil
         lastError = nil
         retryDelay = 2
+        updateBrowsing()
         guard currentSession != nil else { return }
-        startBrowsing()
         startHeartbeat()
         requestSync()
     }
@@ -315,6 +332,7 @@ final class LiveShareService: ObservableObject {
         debounceTask?.cancel()
         stopHeartbeat()
         pump()
+        updateBrowsing()
     }
 
     /// Shares the open note with a Claude session, or keeps it on this iPad (nil).
@@ -333,7 +351,6 @@ final class LiveShareService: ObservableObject {
         lastError = nil
         retryDelay = 2
         if session != nil {
-            startBrowsing()
             startHeartbeat()
             requestSync()
         } else {
@@ -342,6 +359,7 @@ final class LiveShareService: ObservableObject {
             stopHeartbeat()
             pump()
         }
+        updateBrowsing()
     }
 
     private func saveNoteSessions() {
@@ -354,12 +372,13 @@ final class LiveShareService: ObservableObject {
 
     func panelDidAppear() {
         panelOpen = true
-        startBrowsing()
+        updateBrowsing()
         refreshSessions()
     }
 
     func panelDidDisappear() {
         panelOpen = false
+        updateBrowsing()
     }
 
     /// Asks the Mac for its Claude Code sessions.
@@ -480,6 +499,7 @@ final class LiveShareService: ObservableObject {
         } else {
             currentRequest = nil
             endBackgroundTask()
+            updateBrowsing()  // nothing owed: browsing may stop
             return
         }
         syncTask = Task { [weak self] in
@@ -690,7 +710,8 @@ final class LiveShareService: ObservableObject {
         heartbeat?.invalidate()
         heartbeat = Timer.scheduledTimer(withTimeInterval: 45, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.syncTask == nil,
+                // While sends fail, retryLater() paces the next try; don't add more.
+                guard let self, self.syncTask == nil, self.lastError == nil,
                       UIApplication.shared.applicationState == .active else { return }
                 self.requestSync()
             }
@@ -704,19 +725,51 @@ final class LiveShareService: ObservableObject {
 
     // MARK: Finding Macs
 
-    func startBrowsing() {
-        guard browser == nil else { return }
+    /// Look for Macs only while something needs them: the panel is open, the open
+    /// note is shared, a Mac is being connected, or a send is still owed (the last
+    /// pass after closing a note or leaving the app needs the Mac's address).
+    /// Never in the background once those sends are done.
+    private var needsBrowsing: Bool {
+        let owed = syncTask != nil || !finalJobs.isEmpty || currentRequest != nil
+        return owed || (!inBackground && (panelOpen || isSharing || pairing != nil))
+    }
+
+    private func updateBrowsing() {
+        if needsBrowsing {
+            startBrowsing()
+        } else {
+            stopBrowsing()
+        }
+    }
+
+    /// The last Macs found stay listed while not browsing: their addresses are
+    /// looked up again on connecting, and browsing again refreshes the list.
+    private func startBrowsing() {
+        guard browser == nil, browserRestart == nil else { return }
         let parameters = NWParameters()
         parameters.includePeerToPeer = false
         let browser = NWBrowser(for: .bonjourWithTXTRecord(type: Self.serviceType, domain: nil), using: parameters)
-        browser.stateUpdateHandler = { [weak self] state in
-            MainActor.assumeIsolated { self?.browserStateChanged(state) }
+        browser.stateUpdateHandler = { [weak self, weak browser] state in
+            MainActor.assumeIsolated {
+                guard let self, let browser, self.browser === browser else { return }  // a stopped browser
+                self.browserStateChanged(state)
+            }
         }
-        browser.browseResultsChangedHandler = { [weak self] results, _ in
-            MainActor.assumeIsolated { self?.browseResultsChanged(results) }
+        browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
+            MainActor.assumeIsolated {
+                guard let self, let browser, self.browser === browser else { return }
+                self.browseResultsChanged(results)
+            }
         }
         self.browser = browser
         browser.start(queue: .main)
+    }
+
+    private func stopBrowsing() {
+        browserRestart?.cancel()
+        browserRestart = nil
+        browser?.cancel()
+        browser = nil
     }
 
     private func browserStateChanged(_ state: NWBrowser.State) {
@@ -729,9 +782,11 @@ final class LiveShareService: ObservableObject {
             localNetworkDenied = Self.isPolicyDenied(error)
             browser?.cancel()
             browser = nil
-            Task { [weak self] in
+            browserRestart = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
-                self?.startBrowsing()
+                guard let self, !Task.isCancelled else { return }
+                self.browserRestart = nil
+                self.updateBrowsing()
             }
         default:
             break
@@ -758,6 +813,7 @@ final class LiveShareService: ObservableObject {
             }
         }
         found.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let wasMissing = pairedMacMissing
         macs = found
         if !found.isEmpty { localNetworkDenied = false }
         guard let paired, let mac = found.first(where: { $0.id == paired.id }) else { return }
@@ -766,9 +822,9 @@ final class LiveShareService: ObservableObject {
             savePaired()
         }
         if panelOpen, sessionList != .loaded { refreshSessions() }
-        // The Mac just came back: send what it missed.
-        if lastError != nil, syncTask == nil {
-            retryDelay = 2
+        // The Mac just came back: send what it missed. Only on coming back, and
+        // without resetting retryDelay, so a Mac that keeps failing still backs off.
+        if wasMissing, lastError != nil, syncTask == nil {
             requestSync()
         }
     }
@@ -886,6 +942,7 @@ final class LiveShareService: ObservableObject {
             startHeartbeat()
             requestSync()
         }
+        updateBrowsing()
     }
 
     func forgetMac() {
@@ -901,6 +958,7 @@ final class LiveShareService: ObservableObject {
         lastSent = nil
         lastError = nil
         pairingError = message
+        updateBrowsing()
     }
 
     private func savePaired() {
