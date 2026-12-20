@@ -20,6 +20,7 @@ struct NewNoteSheet: View {
                     TextField("Untitled", text: $title)
                         .font(.title3.weight(.semibold))
                         .submitLabel(.done)
+                        .onSubmit { create(lastStyle) }
                         .padding(.horizontal, 16)
                         .frame(height: 50)
                         .background(RoundedRectangle(cornerRadius: 12).fill(Color(uiColor: .secondarySystemBackground)))
