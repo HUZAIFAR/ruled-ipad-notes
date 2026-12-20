@@ -185,7 +185,7 @@ enum NoteExporter {
     /// context with the background PDF opened afresh, and the chunks are then
     /// joined by copying their bytes (`PDFChunkMerger`). Memory stays flat
     /// however many pages the note has. A note that fits in one chunk is
-    /// written straight to `url`.
+    /// that one file, exactly as a single pass would write it.
     static func writePDF(drawing: PKDrawing, title: String, style: PaperStyle,
                          paperColor: PaperColor = .white,
                          pdfURL: URL? = nil, pdfPageMap: [Int?]? = nil,
@@ -232,26 +232,30 @@ enum NoteExporter {
                      inked: inked, in: cg, inkScale: inkScale)
         }
 
-        guard count > chunk else {
-            try writePages(0..<count, title: title, to: url, cancellation: cancellation, draw: draw) { index in
-                progress(Double(index + 1) / Double(count))
-            }
-            return
-        }
-
         // Pages take most of the time; joining the chunks the last few percent.
-        let pagesShare = 0.95
+        let pagesShare = count > chunk ? 0.95 : 1
         let parts = try freshPartsFolder()
         defer { try? FileManager.default.removeItem(at: parts) }
         var partURLs: [URL] = []
-        for start in stride(from: 0, to: count, by: chunk) {
+        var start = 0
+        while start < count {
+            // A chunk also ends early once memory has grown by
+            // `chunkMemoryBudget`: the page estimate above is an average, and
+            // a run of heavy scans or big images can be well above it.
             let partURL = parts.appendingPathComponent("part-\(partURLs.count).pdf")
-            try writePages(start..<min(count, start + chunk), title: title, to: partURL,
-                           cancellation: cancellation, draw: draw) { index in
+            start += try writePages(start..<min(count, start + chunk), title: title, to: partURL,
+                                    memoryBudget: chunkMemoryBudget,
+                                    cancellation: cancellation, draw: draw) { index in
                 progress(pagesShare * Double(index + 1) / Double(count))
             }
-            closeBackground() // the images it decoded go with this chunk's context
             partURLs.append(partURL)
+            if start < count { closeBackground() } // the images it decoded go with this chunk's context
+        }
+        if partURLs.count == 1 {
+            // Fits in one chunk: that chunk is the export, as it always was.
+            try? FileManager.default.removeItem(at: url)
+            try FileManager.default.moveItem(at: partURLs[0], to: url)
+            return
         }
         do {
             try PDFChunkMerger.merge(partURLs, into: url, expectedPageCount: count,
@@ -263,7 +267,8 @@ enum NoteExporter {
             // export that uses more memory beats no export: draw it in one go.
             NSLog("NoteExporter: %@; writing the PDF in one pass", error.description)
             closeBackground()
-            try writePages(0..<count, title: title, to: url, cancellation: cancellation, draw: draw) { index in
+            try writePages(0..<count, title: title, to: url, memoryBudget: nil,
+                           cancellation: cancellation, draw: draw) { index in
                 progress(Double(index + 1) / Double(count))
             }
         }
@@ -278,12 +283,20 @@ enum NoteExporter {
         return min(48, max(2, (24 << 20) / perPage))
     }
 
-    /// Writes `pages` of a note as one PDF file through one PDF context.
-    /// When cancelled, stops at the next page, removes the file and throws.
+    /// How much a chunk may grow the app's memory before it ends early.
+    static let chunkMemoryBudget = 48 << 20
+
+    /// Writes `pages` of a note as one PDF file through one PDF context and
+    /// returns how many it wrote: all of them, or fewer (at least one) when
+    /// the app's memory has grown by more than `memoryBudget` since the
+    /// first. When cancelled, stops at the next page, removes the file and
+    /// throws.
+    @discardableResult
     private static func writePages(_ pages: Range<Int>, title: String, to url: URL,
+                                   memoryBudget: Int?,
                                    cancellation: ExportCancellation?,
                                    draw: (Int, CGContext) -> Void,
-                                   pageDone: (Int) -> Void) throws {
+                                   pageDone: (Int) -> Void) throws -> Int {
         let scale = pdfPageWidth / PageLayout.pageSize.width
         let pdfSize = CGSize(width: pdfPageWidth, height: PageLayout.pageSize.height * scale)
         let format = UIGraphicsPDFRendererFormat()
@@ -293,6 +306,8 @@ enum NoteExporter {
         ]
         let renderer = UIGraphicsPDFRenderer(bounds: CGRect(origin: .zero, size: pdfSize), format: format)
         var cancelled = false
+        var written = 0
+        let memoryAtStart = memoryBudget == nil ? 0 : memoryFootprint()
         try renderer.writePDF(to: url) { ctx in
             for index in pages {
                 if cancellation?.isCancelled == true {
@@ -307,13 +322,29 @@ enum NoteExporter {
                     draw(index, cg)
                     cg.restoreGState()
                 }
+                written += 1
                 pageDone(index)
+                if let memoryBudget, memoryFootprint() - memoryAtStart > memoryBudget { break }
             }
         }
         if cancelled {
             try? FileManager.default.removeItem(at: url)
             throw CancellationError()
         }
+        return written
+    }
+
+    /// The app's memory footprint in bytes (what iOS counts toward its
+    /// memory limit), or 0 if it can't be read.
+    private static func memoryFootprint() -> Int {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return result == KERN_SUCCESS ? Int(info.phys_footprint) : 0
     }
 
     // MARK: Whole folders
