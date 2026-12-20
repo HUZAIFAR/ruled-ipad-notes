@@ -262,7 +262,9 @@ struct FolderView: View {
             }
         }
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search folders and notes")
-        .onReceive(LiveShareService.shared.$noteSessions) { sharedSessions = $0 }
+        .onReceive(LiveShareService.shared.$noteSessions) { sessions in
+            if sessions != sharedSessions { sharedSessions = sessions }
+        }
         .background(Color(uiColor: .systemGroupedBackground))
         .navigationTitle(store.folder(folderID)?.name ?? "Notes")
         .navigationBarTitleDisplayMode(folderID == nil ? .large : .inline)
