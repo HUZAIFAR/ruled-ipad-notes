@@ -18,7 +18,7 @@ struct LiveSnapshot {
     var pdfPageMap: [Int?]? = nil
     var textBoxes: [PageTextBox] = []
     var pageImages: [PageImage] = []
-    var cachedImages: [UUID: UIImage] = [:]
+    var cachedImages: [UUID: CGImage] = [:]
     var overlayVersion: Int = 0
 }
 
@@ -103,6 +103,8 @@ struct ClaudeSession: Codable, Identifiable, Equatable, Hashable {
 }
 
 extension ClaudeSession {
+    private static let isoFormatter = ISO8601DateFormatter()
+
     init?(fields: [String: Any]) {
         guard let id = fields["id"] as? String, UUID(uuidString: id) != nil,
               let title = fields["title"] as? String else { return nil }
@@ -110,7 +112,7 @@ extension ClaudeSession {
         self.provider = (fields["provider"] as? String).flatMap(AgentProvider.init(rawValue:)) ?? .claude
         self.title = title
         project = fields["project"] as? String ?? ""
-        lastActive = (fields["lastActive"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) }
+        lastActive = (fields["lastActive"] as? String).flatMap { Self.isoFormatter.date(from: $0) }
     }
 }
 
@@ -179,6 +181,8 @@ final class LiveShareService: ObservableObject {
     func sessions(for provider: AgentProvider) -> [ClaudeSession] {
         claudeSessions.filter { $0.provider == provider }
     }
+    /// Providers reported by the connected computer receiver (older receivers only list Claude).
+    @Published private(set) var supportedProviders: Set<AgentProvider> = [.claude]
     @Published private(set) var sessionList: SessionList = .idle
     /// The Claude session the open note is shared with, or nil when it stays on this iPad.
     @Published private(set) var currentSession: ClaudeSession?
@@ -221,6 +225,8 @@ final class LiveShareService: ObservableObject {
         let editedAt: Date
         let pageCount: Int
         let style: PaperStyle
+        let paperColor: PaperColor
+        let pdfPageMap: [Int?]?
         let overlayVersion: Int
     }
     private var retryDelay: TimeInterval = 2
@@ -314,7 +320,7 @@ final class LiveShareService: ObservableObject {
     func share(with session: ClaudeSession?) {
         guard let source else { return }
         let previous = currentSession
-        guard session?.id != previous?.id else { return }
+        guard session?.id != previous?.id || session?.provider != previous?.provider else { return }
         if let previous, session == nil, paired != nil, let snapshot = source.liveSnapshot() {
             // Mark the Mac's copy as the last one, so Claude doesn't take it as live.
             finalJobs.append(Job(snapshot: snapshot, session: previous, state: .stopped))
@@ -367,6 +373,7 @@ final class LiveShareService: ObservableObject {
             return
         }
         guard sessionsTask == nil else { return }
+        let targetMacID = paired.id
         if claudeSessions.isEmpty { sessionList = .loading }
         sessionsTask = Task { [weak self] in
             let connection = LiveConnection(to: mac.endpoint, pin: pin)
@@ -375,10 +382,12 @@ final class LiveShareService: ObservableObject {
                 try await connection.open(timeout: 6)
                 let reply = try await connection.request(
                     ["type": "sessions", "protocol": Self.protocolVersion, "token": token], timeout: 10)
-                guard let self else { return }
+                guard let self, self.paired?.id == targetMacID, !Task.isCancelled else { return }
                 switch reply.type {
                 case "sessions":
                     let list = (reply.fields["sessions"] as? [[String: Any]] ?? []).compactMap(ClaudeSession.init(fields:))
+                    let rawProviders = reply.fields["providers"] as? [String] ?? ["claude"]
+                    self.supportedProviders = Set(rawProviders.compactMap(AgentProvider.init(rawValue:)))
                     self.claudeSessions = list
                     self.sessionList = .loaded
                     self.refreshTitles(from: list)
@@ -388,19 +397,21 @@ final class LiveShareService: ObservableObject {
                     self.sessionList = .failed(reply.string("message") ?? "\(mac.name) couldn’t list its sessions.")
                 }
             } catch {
-                self?.sessionList = .failed(self?.describe(error, mac: mac.name)
-                                            ?? "Can’t reach \(mac.name).")
+                guard let self, self.paired?.id == targetMacID, !Task.isCancelled else { return }
+                self.sessionList = .failed(self.describe(error, mac: mac.name))
             }
             self?.sessionsTask = nil
         }
     }
 
-    /// A session renamed in Claude shows its new title here too.
+    /// A session renamed or reclassified on the computer updates here too.
     private func refreshTitles(from list: [ClaudeSession]) {
         var changed = false
         for (note, session) in noteSessions {
-            if let fresh = list.first(where: { $0.id == session.id }), fresh.title != session.title {
+            if let fresh = list.first(where: { $0.id == session.id }),
+               fresh.title != session.title || fresh.provider != session.provider {
                 noteSessions[note]?.title = fresh.title
+                noteSessions[note]?.provider = fresh.provider
                 changed = true
             }
         }
@@ -482,21 +493,27 @@ final class LiveShareService: ObservableObject {
             if job.state == .writing { retryLater() }
             return
         }
-        isSending = true
+        let targetMacID = paired.id
+        let isFinal = job.state != .writing
+        if !isFinal { isSending = true }
         defer {
-            isSending = false
-            pagesLeft = 0
+            if !isFinal {
+                isSending = false
+                pagesLeft = 0
+            }
         }
         let connection = LiveConnection(to: mac.endpoint, pin: pin)
         defer { connection.close() }
         do {
             try await connection.open(timeout: 6)
+            guard self.paired?.id == targetMacID, !Task.isCancelled else { return }
             let hello = try await connection.request([
                 "type": "hello", "protocol": Self.protocolVersion, "token": token,
                 "noteId": snapshot.noteID.uuidString, "title": snapshot.title,
                 "sessionId": job.session.id, "sessionTitle": job.session.title,
                 "sessionProvider": job.session.provider.rawValue,
             ], timeout: 10)
+            guard self.paired?.id == targetMacID, !Task.isCancelled else { return }
             switch hello.type {
             case "ready":
                 break
@@ -508,9 +525,11 @@ final class LiveShareService: ObservableObject {
             }
             let stored = hello.fields["pages"] as? [String: String] ?? [:]
             let drawing = snapshot.drawing, pageCount = snapshot.pageCount, style = snapshot.style
+            let paperColor = snapshot.paperColor, pdfPageMap = snapshot.pdfPageMap
             let textBoxes = snapshot.textBoxes, pageImages = snapshot.pageImages
             let key = FingerprintKey(noteID: snapshot.noteID, editedAt: snapshot.editedAt,
                                      pageCount: pageCount, style: style,
+                                     paperColor: paperColor, pdfPageMap: pdfPageMap,
                                      overlayVersion: snapshot.overlayVersion)
             let fingerprints: [Int: String]
             if let cached = fingerprintCache, cached.key == key {
@@ -518,41 +537,44 @@ final class LiveShareService: ObservableObject {
             } else {
                 fingerprints = await Task.detached(priority: .userInitiated) {
                     LivePages.fingerprints(of: drawing, pageCount: pageCount, style: style,
+                                           paperColor: paperColor, pdfPageMap: pdfPageMap,
                                            textBoxes: textBoxes, pageImages: pageImages)
                 }.value
                 fingerprintCache = (key, fingerprints)
             }
             var queue = LivePages.sendOrder(pageCount: pageCount, current: snapshot.currentPage)
                 .filter { stored[String($0)] != fingerprints[$0] }
-            pagesLeft = queue.count
+            if !isFinal { pagesLeft = queue.count }
 
-            // The page on screen first, and tell the Mac straight away so it's
-            // readable while the other pages follow.
             if queue.first == snapshot.currentPage {
                 let page = queue.removeFirst()
                 try await sendPage(page, of: snapshot, fingerprint: fingerprints[page] ?? "0", over: connection)
-                pagesLeft = queue.count
+                if !isFinal { pagesLeft = queue.count }
             }
             try await commit(job, over: connection)
-            lastSent = Date()
-            lastError = nil
+            if !isFinal && self.paired?.id == targetMacID {
+                lastSent = Date()
+                lastError = nil
+            }
 
             var sentMore = false
             for page in queue {
-                if hasNewerWork || Task.isCancelled { break }
+                if hasNewerWork || Task.isCancelled || self.paired?.id != targetMacID { break }
                 try await sendPage(page, of: snapshot, fingerprint: fingerprints[page] ?? "0", over: connection)
-                pagesLeft -= 1
+                if !isFinal { pagesLeft -= 1 }
                 sentMore = true
             }
             if sentMore {
                 try await commit(job, over: connection)
-                lastSent = Date()
+                if !isFinal && self.paired?.id == targetMacID { lastSent = Date() }
             }
             retryDelay = 2
         } catch {
-            guard !Task.isCancelled else { return }
-            lastError = describe(error, mac: mac.name)
-            if job.state == .writing { retryLater() }
+            guard !Task.isCancelled, self.paired?.id == targetMacID else { return }
+            if !isFinal {
+                lastError = describe(error, mac: mac.name)
+                if job.state == .writing { retryLater() }
+            }
         }
     }
 

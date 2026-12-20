@@ -181,6 +181,14 @@ struct LivePanel: View {
                 .foregroundStyle(.secondary)
                 .textCase(.uppercase)
             VStack(spacing: 0) {
+                if let current = live.currentSession, current.provider != selectedProvider {
+                    Text("Currently sharing with “\(current.title)” on \(current.provider.label).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 14)
+                        .padding(.top, 8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 row("Off", detail: "Stays on this iPad", selected: live.currentSession == nil) {
                     live.share(with: nil)
                 }
@@ -237,14 +245,30 @@ struct LivePanel: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
         case .loaded:
-            if total == 0 {
+            if !live.supportedProviders.contains(selectedProvider) {
                 Divider().padding(.leading, 14)
-                Text("No recent \(selectedProvider.label) sessions from the last 30 days on this computer. Start one, then reopen this panel.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Update Ruled Live on your computer (re-run mac/install.sh or windows\\install.ps1) to list \(selectedProvider.label) sessions.")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Refresh") { live.refreshSessions() }
+                        .font(.footnote.weight(.semibold))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            } else if total == 0 {
+                Divider().padding(.leading, 14)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("No recent \(selectedProvider.label) sessions from the last 30 days on this computer. Start one, then tap Refresh.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Refresh") { live.refreshSessions() }
+                        .font(.footnote.weight(.semibold))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
             } else if total > Self.shortList {
                 Divider().padding(.leading, 14)
                 Button {
@@ -417,6 +441,7 @@ struct LivePanel: View {
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                         .onAppear { code = "" }
+                        .onChange(of: message) { _, _ in code = "" }
                 }
                 HStack {
                     Button("Show the Code Again") { live.showCodeAgain() }

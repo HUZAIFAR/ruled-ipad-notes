@@ -11,17 +11,21 @@ enum LivePages {
     /// Fingerprints keyed by page number (1-based). Fast-path: skips overlay
     /// hashing completely when the note has no text boxes or inserted images.
     static func fingerprints(of drawing: PKDrawing, pageCount: Int, style: PaperStyle,
+                             paperColor: PaperColor = .white,
+                             pdfPageMap: [Int?]? = nil,
                              textBoxes: [PageTextBox] = [],
                              pageImages: [PageImage] = []) -> [Int: String] {
         guard pageCount > 0 else { return [:] }
-        // Hash the drawing in the form it's saved in. Fresh ink carries more
-        // precision than the saved copy, and a note that's closed and opened
-        // again must give the same fingerprints, or every page goes out again.
         let drawing = (try? PKDrawing(data: drawing.dataRepresentation())) ?? drawing
         var hashes = (0..<pageCount).map { index -> FNV in
             var hash = FNV()
             hash.add(renderVersion)
             hash.add(style.rawValue)
+            if paperColor != .white { hash.add(paperColor.rawValue) }
+            if let map = pdfPageMap, index < map.count, let pdfIdx = map[index] {
+                hash.add("pdf")
+                hash.add(UInt64(max(0, pdfIdx)))
+            }
             hash.add(UInt64(index))
             return hash
         }
@@ -52,6 +56,7 @@ enum LivePages {
         if !pageImages.isEmpty {
             for img in pageImages where img.pageIndex >= 0 && img.pageIndex < pageCount {
                 hashes[img.pageIndex].add(img.id.uuidString)
+                hashes[img.pageIndex].add(img.fileName)
                 hashes[img.pageIndex].add(img.x); hashes[img.pageIndex].add(img.y)
                 hashes[img.pageIndex].add(img.width); hashes[img.pageIndex].add(img.height)
             }

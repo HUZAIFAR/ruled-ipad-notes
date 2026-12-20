@@ -12,32 +12,51 @@ $TaskName   = "RuledLive"
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 Copy-Item -Force $ScriptSrc $ScriptDst
 
-# Find Python 3
-$Python = (Get-Command python -ErrorAction SilentlyContinue).Source
-if (-not $Python) { $Python = (Get-Command python3 -ErrorAction SilentlyContinue).Source }
+# Find a real Python 3 (avoid Microsoft Store stub in WindowsApps).
+$Python = $null
+foreach ($cmd in @("python", "python3")) {
+    $candidate = (Get-Command $cmd -ErrorAction SilentlyContinue).Source
+    if ($candidate -and ($candidate -notmatch "WindowsApps")) {
+        $check = & $candidate -c "import sys; print(sys.version_info[0])" 2>$null
+        if ($LASTEXITCODE -eq 0 -and $check.Trim() -eq "3") {
+            $Python = $candidate
+            break
+        }
+    }
+}
 if (-not $Python) {
     Write-Error "Python 3 is required. Install it from https://www.python.org/downloads/windows/ and re-run."
 }
 
-# Install zeroconf for automatic local-network discovery from the iPad (mDNS/Bonjour).
+# Check OpenSSL (needed once to generate the pinned TLS certificate).
+$HasOpenSSL = [bool](Get-Command openssl -ErrorAction SilentlyContinue) -or `
+              (Test-Path "C:\Program Files\Git\usr\bin\openssl.exe") -or `
+              (Test-Path "C:\Program Files\OpenSSL-Win64\bin\openssl.exe")
+if (-not $HasOpenSSL) {
+    Write-Warning "OpenSSL not found. Install Git for Windows (https://git-scm.com/download/win) so Ruled Live can create its TLS certificate."
+}
+
+# Install zeroconf for automatic local-network discovery from the iPad.
 Write-Host "Installing zeroconf for iPad discovery..."
 & $Python -m pip install --user --quiet zeroconf
+if ($LASTEXITCODE -ne 0) {
+    Write-Warning "pip install zeroconf failed. Install it manually with: $Python -m pip install --user zeroconf"
+}
 
-# Pick pythonw.exe so the receiver runs silently in the background without a console window.
 $PythonW = Join-Path (Split-Path $Python) "pythonw.exe"
 $Runner = if (Test-Path $PythonW) { $PythonW } else { $Python }
 
-# Remove existing task if re-installing
 Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
 
-$Action  = New-ScheduledTaskAction -Execute $Runner -Argument "`"$ScriptDst`"" -WorkingDirectory $InstallDir
-$Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Description "Ruled Live receiver for iPad notes" | Out-Null
+$Action   = New-ScheduledTaskAction -Execute $Runner -Argument "`"$ScriptDst`"" -WorkingDirectory $InstallDir
+$Trigger  = New-ScheduledTaskTrigger -AtLogOn
+$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Description "Ruled Live receiver for iPad notes" | Out-Null
 
-# Start right away
 Start-ScheduledTask -TaskName $TaskName
 
 Write-Host ""
 Write-Host "Ruled Live is installed and running!"
-Write-Host "Note: Allow Python through Windows Defender Firewall (Private networks) if prompted."
+Write-Host "Logs: $InstallDir\RuledLive.log"
+Write-Host "If prompted, allow Python through Windows Defender Firewall (Private networks)."
 Write-Host "Open Ruled on your iPad and tap Live to Computer to connect."

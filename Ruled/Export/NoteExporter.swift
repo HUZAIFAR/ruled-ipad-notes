@@ -215,7 +215,7 @@ enum NoteExporter {
                         pdfURL: URL? = nil, pdfPageIndex: Int? = nil,
                         textBoxes: [PageTextBox] = [],
                         pageImages: [PageImage] = [],
-                        cachedImages: [UUID: UIImage] = [:],
+                        cachedImages: [UUID: CGImage] = [:],
                         scale: CGFloat = pngScale) -> Data {
         let format = UIGraphicsImageRendererFormat()
         format.scale = scale
@@ -237,8 +237,8 @@ enum NoteExporter {
             if !pageImgs.isEmpty {
                 UIGraphicsPushContext(ctx.cgContext)
                 for img in pageImgs {
-                    if let ui = cachedImages[img.id] {
-                        ui.draw(in: CGRect(x: img.x, y: img.y, width: img.width, height: img.height))
+                    if let cg = cachedImages[img.id] {
+                        UIImage(cgImage: cg).draw(in: CGRect(x: img.x, y: img.y, width: img.width, height: img.height))
                     }
                 }
                 UIGraphicsPopContext()

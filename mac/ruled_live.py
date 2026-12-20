@@ -45,6 +45,7 @@ import hmac
 import ipaddress
 import json
 import os
+import pathlib
 import re
 import secrets
 import shutil
@@ -138,6 +139,17 @@ offline (never sent).
 # ---------------------------------------------------------------------------
 # Logging (stderr is the log file under launchd)
 
+def _setup_windows_log():
+    """When launched under pythonw.exe on Windows, sys.stderr is None — redirect to a log file."""
+    if sys.stderr is None:
+        log_dir = os.path.dirname(DEFAULT_STATE)
+        try:
+            os.makedirs(log_dir, exist_ok=True)
+            sys.stderr = open(os.path.join(log_dir, "RuledLive.log"), "a", encoding="utf-8", buffering=1)
+        except OSError:
+            sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+
 _log_lock = threading.Lock()
 _log_lines = 0
 
@@ -145,9 +157,14 @@ _log_lines = 0
 def log(message):
     global _log_lines
     stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if sys.stderr is None:
+        _setup_windows_log()
     with _log_lock:
-        sys.stderr.write("%s  %s\n" % (stamp, message))
-        sys.stderr.flush()
+        try:
+            sys.stderr.write("%s  %s\n" % (stamp, message))
+            sys.stderr.flush()
+        except OSError:
+            return
         _log_lines += 1
         if _log_lines % 200 == 0:
             trim_log()
@@ -156,11 +173,14 @@ def log(message):
 def trim_log():
     """Starts the log afresh once it gets big, so nothing can fill the disk with it."""
     try:
-        info = os.fstat(2)
+        if sys.stderr is None or not hasattr(sys.stderr, "fileno"):
+            return
+        fd = sys.stderr.fileno()
+        info = os.fstat(fd)
         if stat.S_ISREG(info.st_mode) and info.st_size > LOG_LIMIT:
-            os.ftruncate(2, 0)
-            os.lseek(2, 0, os.SEEK_SET)
-    except OSError:
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+    except (OSError, ValueError):
         pass
 
 
@@ -229,11 +249,25 @@ def clean_title(value):
     return " ".join(text.split()) or "Untitled"
 
 
+WINDOWS_RESERVED = frozenset(
+    ["CON", "PRN", "AUX", "NUL"]
+    + ["COM%d" % i for i in range(1, 10)]
+    + ["LPT%d" % i for i in range(1, 10)]
+)
+
+
 def safe_folder_name(value):
-    """A folder name read back from our own state: one plain path component."""
-    if isinstance(value, str) and value and "/" not in value and not value.startswith("."):
-        return value
-    return None
+    """A folder name read back from our own state: one plain path component (POSIX & Windows safe)."""
+    if not isinstance(value, str) or not value:
+        return None
+    if "/" in value or "\\" in value or ":" in value or "\x00" in value:
+        return None
+    if value in (".", "..") or value.startswith(".") or value.endswith((".", " ")):
+        return None
+    stem = value.split(".", 1)[0].upper()
+    if stem in WINDOWS_RESERVED:
+        return None
+    return value
 
 
 def display_address(address):
@@ -296,7 +330,32 @@ def same_place(a, b):
 # Claude Code sessions on this Mac, for the iPad's "Share this note with" list
 
 CLAUDE_PROJECTS = os.path.expanduser("~/.claude/projects")
-TEMP_FOLDERS = ("/private/tmp/", "/tmp/", "/private/var/folders/", "/var/folders/")
+TEMP_FOLDERS = (
+    "/private/tmp/",
+    "/tmp/",
+    "/private/var/folders/",
+    "/var/folders/",
+    tempfile.gettempdir().rstrip("/\\") + os.sep,
+)
+
+
+def _is_temp_path(path):
+    if not isinstance(path, str) or not path:
+        return False
+    lower = path.lower()
+    for prefix in TEMP_FOLDERS:
+        if lower.startswith(prefix.lower()):
+            return True
+    return "\\appdata\\local\\temp\\" in lower
+
+
+def _basename_any_os(path):
+    if not isinstance(path, str) or not path:
+        return ""
+    cleaned = path.rstrip("/\\")
+    if "\\" in cleaned and not cleaned.startswith("/"):
+        return cleaned.rsplit("\\", 1)[-1]
+    return os.path.basename(cleaned)
 
 
 def _tail_lines(path, max_bytes):
@@ -394,11 +453,11 @@ def _parse_iso_timestamp(value):
     if not isinstance(value, str) or not value.strip():
         return None
     text = value.strip()
-    if text.endswith("Z"):
+    if text[-1] in ("Z", "z"):
         text = text[:-1] + "+00:00"
-    # Handle SQLite space-separated timestamps and fractional seconds > 6 digits.
-    text = text.replace(" ", "T", 1) if " " in text[:12] and "T" not in text else text
-    text = re.sub(r"(\.\d{6})\d+", r"\1", text)
+    if len(text) > 12 and text[10] == " ":
+        text = text[:10] + "T" + text[11:]
+    text = re.sub(r"\.(\d+)", lambda m: "." + m.group(1)[:6].ljust(6, "0"), text)
     try:
         dt = datetime.datetime.fromisoformat(text)
     except ValueError:
@@ -412,10 +471,14 @@ def _project_from_uri(uri):
     if not isinstance(uri, str) or not uri:
         return ""
     parsed = urllib.parse.urlparse(uri)
-    path = urllib.parse.unquote(parsed.path if parsed.scheme == "file" else uri).rstrip("/")
-    if not path or path.startswith(TEMP_FOLDERS):
+    path = urllib.parse.unquote(parsed.path if parsed.scheme == "file" else uri)
+    if _is_temp_path(path):
         return ""
-    return os.path.basename(path)
+    return _basename_any_os(path)
+
+
+def _sqlite_ro_uri(path):
+    return pathlib.Path(path).resolve().as_uri() + "?mode=ro"
 
 
 def recent_antigravity_sessions(limit=25, days=30):
@@ -423,49 +486,21 @@ def recent_antigravity_sessions(limit=25, days=30):
     if not os.path.exists(ANTIGRAVITY_DB):
         return []
     cutoff = time.time() - days * 86400
-    sessions = []
+    rows = []
     conn = None
     try:
-        conn = sqlite3.connect("file:%s?mode=ro" % urllib.parse.quote(ANTIGRAVITY_DB), uri=True, timeout=2.0)
+        conn = sqlite3.connect(_sqlite_ro_uri(ANTIGRAVITY_DB), uri=True, timeout=2.0)
         cur = conn.execute(
             """
             SELECT conversation_id, title, preview, last_modified_time, workspace_uris
             FROM conversation_summaries
-            WHERE killed = 0
+            WHERE COALESCE(killed, 0) = 0
               AND (parent_conversation_id IS NULL OR parent_conversation_id = '')
-            ORDER BY last_modified_time DESC
-            LIMIT ?
-            """,
-            (limit * 3,),
+            """
         )
-        for conv_id, title, preview, last_mod, workspace_uris in cur.fetchall():
-            session_id = canonical_uuid(conv_id)
-            if session_id is None:
-                continue
-            dt = _parse_iso_timestamp(last_mod)
-            if dt is not None and dt.timestamp() < cutoff:
-                continue
-            project = ""
-            if isinstance(workspace_uris, str) and workspace_uris.strip():
-                try:
-                    uris = json.loads(workspace_uris)
-                    if isinstance(uris, list) and uris:
-                        project = _project_from_uri(uris[0])
-                except (ValueError, RecursionError):
-                    pass
-            display = clean_title(title or preview or "")
-            if display == "Untitled" and project:
-                display = project
-            sessions.append({
-                "id": session_id,
-                "provider": "antigravity",
-                "title": display[:80],
-                "project": project[:60],
-                "lastActive": (dt.astimezone().isoformat(timespec="seconds") if dt else now_iso()),
-            })
-            if len(sessions) >= limit:
-                break
-    except (sqlite3.Error, OSError):
+        rows = cur.fetchall()
+    except (sqlite3.Error, OSError, ValueError) as error:
+        _noise.log("Couldn't read Antigravity sessions: %s" % error)
         return []
     finally:
         if conn is not None:
@@ -473,7 +508,37 @@ def recent_antigravity_sessions(limit=25, days=30):
                 conn.close()
             except sqlite3.Error:
                 pass
-    return sessions
+
+    parsed_rows = []
+    for conv_id, title, preview, last_mod, workspace_uris in rows:
+        session_id = canonical_uuid(conv_id)
+        if session_id is None:
+            continue
+        dt = _parse_iso_timestamp(last_mod)
+        if dt is None or dt.timestamp() < cutoff:
+            continue
+        project = ""
+        if isinstance(workspace_uris, str) and workspace_uris.strip():
+            try:
+                uris = json.loads(workspace_uris)
+                if isinstance(uris, list) and uris:
+                    project = _project_from_uri(uris[0])
+            except (ValueError, RecursionError):
+                pass
+        raw_title = (title or "").strip() if isinstance(title, str) else ""
+        raw_preview = (preview or "").strip() if isinstance(preview, str) else ""
+        display = clean_title(raw_title or raw_preview or "")
+        if display == "Untitled" and project:
+            display = project
+        parsed_rows.append((dt.timestamp(), {
+            "id": session_id,
+            "provider": "antigravity",
+            "title": display[:80],
+            "project": project[:60],
+            "lastActive": dt.astimezone().isoformat(timespec="seconds"),
+        }))
+    parsed_rows.sort(key=lambda item: item[0], reverse=True)
+    return [entry for _, entry in parsed_rows[:limit]]
 
 
 def recent_codex_sessions(limit=25, days=30):
@@ -505,36 +570,36 @@ def recent_codex_sessions(limit=25, days=30):
         pass
 
     records = {}
+    excluded = set()
     if os.path.exists(CODEX_DB):
         conn = None
         try:
-            conn = sqlite3.connect("file:%s?mode=ro" % urllib.parse.quote(CODEX_DB), uri=True, timeout=2.0)
-            cur = conn.execute(
-                """
-                SELECT id, title, cwd, updated_at
-                FROM threads
-                WHERE archived = 0
-                ORDER BY updated_at DESC
-                LIMIT ?
-                """,
-                (limit * 3,),
-            )
-            for conv_id, raw_title, cwd, updated_at in cur.fetchall():
+            conn = sqlite3.connect(_sqlite_ro_uri(CODEX_DB), uri=True, timeout=2.0)
+            cur = conn.execute("SELECT id, title, cwd, updated_at, COALESCE(archived, 0) FROM threads")
+            for conv_id, raw_title, cwd, updated_at, archived in cur.fetchall():
                 sid = canonical_uuid(conv_id)
                 if sid is None:
                     continue
-                if isinstance(cwd, str) and cwd.startswith(TEMP_FOLDERS):
+                if archived or _is_temp_path(cwd):
+                    excluded.add(sid)
                     continue
-                ts = float(updated_at) if isinstance(updated_at, (int, float)) else 0.0
-                if ts > 1e12:
-                    ts /= 1000.0
-                if ts and ts < cutoff:
+                ts = 0.0
+                if isinstance(updated_at, (int, float)):
+                    ts = float(updated_at)
+                    if ts > 1e12:
+                        ts /= 1000.0
+                elif isinstance(updated_at, str):
+                    dt = _parse_iso_timestamp(updated_at)
+                    ts = dt.timestamp() if dt else 0.0
+                if not ts or ts < cutoff:
+                    excluded.add(sid)
                     continue
-                project = os.path.basename(cwd.rstrip("/")) if isinstance(cwd, str) and cwd else ""
-                best_title = titles.get(sid) or (raw_title.splitlines()[0] if isinstance(raw_title, str) and raw_title.strip() else "")
+                project = _basename_any_os(cwd)
+                title_line = raw_title.strip().splitlines()[0] if isinstance(raw_title, str) and raw_title.strip() else ""
+                best_title = titles.get(sid) or title_line
                 records[sid] = (ts, best_title, project)
-        except (sqlite3.Error, OSError):
-            pass
+        except (sqlite3.Error, OSError, ValueError) as error:
+            _noise.log("Couldn't read Codex sessions: %s" % error)
         finally:
             if conn is not None:
                 try:
@@ -542,19 +607,18 @@ def recent_codex_sessions(limit=25, days=30):
                 except sqlite3.Error:
                     pass
 
-    # Include any indexed threads missing from the SQLite table.
     for sid, name in titles.items():
-        if sid in records:
+        if sid in records or sid in excluded:
             continue
         dt = fallback_times.get(sid)
-        if dt is not None and dt.timestamp() < cutoff:
+        if dt is None or dt.timestamp() < cutoff:
             continue
-        records[sid] = (dt.timestamp() if dt else 0.0, name, "")
+        records[sid] = (dt.timestamp(), name, "")
 
     ranked = sorted(records.items(), key=lambda kv: kv[1][0], reverse=True)
     sessions = []
     for sid, (ts, title, project) in ranked[:limit]:
-        last_iso = datetime.datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds") if ts else now_iso()
+        last_iso = datetime.datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
         sessions.append({
             "id": sid,
             "provider": "codex",
@@ -715,7 +779,7 @@ class Library:
             current = note["currentPage"]
             source = os.path.join(folder, page_file(current))
             current_copy = os.path.join(folder, "current-page.png")
-            if os.path.exists(source):
+            if os.path.exists(source) and not os.path.islink(source):
                 with open(source, "rb") as handle:
                     write_atomic(current_copy, handle.read())
             elif os.path.exists(current_copy):
@@ -789,7 +853,24 @@ class Library:
             return None
 
     def _point(self, link, name):
-        """Atomically points `link` at notes/<name>."""
+        """Atomically points `link` at notes/<name> (POSIX symlink or Windows NTFS junction)."""
+        target_abs = os.path.abspath(os.path.join(self.notes, name))
+        if IS_WINDOWS:
+            if os.path.lexists(link):
+                try:
+                    os.rmdir(link)
+                except OSError:
+                    try:
+                        os.unlink(link)
+                    except OSError:
+                        log("Leaving %s alone: could not replace existing entry" % link)
+                        return
+            try:
+                import _winapi
+                _winapi.CreateJunction(target_abs, link)
+            except OSError as error:
+                log("Couldn't create Windows junction %s -> %s: %s" % (link, target_abs, error))
+            return
         target = os.path.relpath(os.path.join(self.notes, name), os.path.dirname(link))
         try:
             if os.readlink(link) == target:
@@ -805,10 +886,10 @@ class Library:
         os.replace(temp, link)
 
     def _write_index(self):
-        """sessions.json: the note shared with each Claude session, by session id."""
+        """sessions.json: the note shared with each agent session, keyed by canonical session id."""
         sessions = {}
         for link in self._links()[1:]:
-            if not os.path.islink(link):
+            if not (os.path.islink(link) or os.path.isdir(link)):
                 continue
             try:
                 with open(os.path.join(link, "note.json"), "rb") as handle:
@@ -816,9 +897,10 @@ class Library:
             except (OSError, ValueError, RecursionError):
                 continue
             session = note.get("session")
-            if not isinstance(session, dict) or not canonical_uuid(session.get("id")):
+            sid = canonical_uuid(session.get("id")) if isinstance(session, dict) else None
+            if sid is None:
                 continue
-            sessions[session["id"]] = {
+            sessions[sid] = {
                 "provider": session.get("provider", "claude"),
                 "title": session.get("title"),
                 "folder": "sessions/" + os.path.basename(link),
@@ -1207,11 +1289,12 @@ class Receiver:
         code = pretty_code(self.code.current())
         log("%s (%s) asked to connect; showing the security code" % (name, address))
 
+        # Always log the pairing code so terminal/headless sessions can read it directly.
+        log("Pairing security code for %s (%s): %s" % (name, address, code))
+
         def run():
             try:
-                if self.test_mode:
-                    log("TEST MODE security code: %s" % code)
-                else:
+                if not self.test_mode:
                     show_code(name, address, code)
             finally:
                 with self.dialog_lock:
@@ -1233,12 +1316,14 @@ class Receiver:
         provider = header.get("sessionProvider")
         conn.session_provider = provider if provider in PROVIDERS else "claude"
         pages = self.library.stored_pages(note_id, conn.title)
-        return {"type": "ready", "pages": pages, "receiverName": self.name}, True
+        return {"type": "ready", "pages": pages, "receiverName": self.name,
+                "providers": list(PROVIDERS)}, True
 
     @staticmethod
     def list_sessions():
-        """Claude Code, Gemini Antigravity, and Codex sessions on this Mac."""
-        return {"type": "sessions", "sessions": recent_all_sessions()}, False
+        """Claude Code, Gemini Antigravity, and Codex sessions on this computer."""
+        return {"type": "sessions", "sessions": recent_all_sessions(),
+                "providers": list(PROVIDERS)}, False
 
     def page(self, conn, header, payload):
         if conn.note_id is None:
@@ -1582,11 +1667,12 @@ def move_old_state(root, state_dir):
 
 
 def single_instance(state_dir):
-    handle = open(os.path.join(state_dir, "receiver.lock"), "a")
+    handle = open(os.path.join(state_dir, "receiver.lock"), "a+")
     try:
         if fcntl is not None:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         elif msvcrt is not None:
+            handle.seek(0)
             msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
     except OSError:
         handle.close()
@@ -1664,7 +1750,8 @@ def main():
         raise KeyboardInterrupt()
 
     signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGHUP, stop)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, stop)
 
     log("Ruled Live is ready on “%s” (port %d, certificate %s…). Pages will appear in %s"
         % (name, port, fingerprint[:16], root))

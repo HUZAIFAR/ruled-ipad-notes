@@ -1169,7 +1169,7 @@ extension CanvasViewController: LiveNoteSource {
                             pdfPageMap: model.pdfPageMap,
                             textBoxes: textOverlay.boxes,
                             pageImages: imagesDisplay.items,
-                            cachedImages: imagesDisplay.items.isEmpty ? [:] : imagesDisplay.cachedImages,
+                            cachedImages: imagesDisplay.items.isEmpty ? [:] : imagesDisplay.cachedImages.compactMapValues(\.cgImage),
                             overlayVersion: overlayVersion)
     }
 }
