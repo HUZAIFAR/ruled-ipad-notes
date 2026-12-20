@@ -58,7 +58,9 @@ struct EditorToolbar: View {
             .padding(.leading, cornerPadding(rowTop: 0))
             .frame(height: 46)
             tools()
+                .padding(.horizontal, 14)
                 .padding(.leading, cornerPadding(rowTop: 46))
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .frame(height: 44)
                 .padding(.bottom, 4)
         }
@@ -106,7 +108,7 @@ struct EditorToolbar: View {
                 tools().padding(.horizontal, 8)
             }
         }
-        .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity)
+        .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity, alignment: .leading)
         .frame(height: 44)
         .padding(.bottom, 4)
     }
