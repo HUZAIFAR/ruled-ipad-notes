@@ -186,7 +186,7 @@ final class PaperBackgroundView: UIView {
                 // White until the page has rendered (PDF pages are white under transparent areas).
                 changed = slot.show(entry?.image, key: entry?.key, background: UIColor.white.cgColor)
             case .paper:
-                if paper == nil { paper = .some(paperImage(scale: bucket)) }
+                if paper == nil { paper = .some(paperImage(scale: paperScale())) }
                 changed = slot.show(paper ?? nil, key: nil, background: paperColor.uiColor.cgColor)
             }
             if changed { contentChanges += 1 }
@@ -358,6 +358,18 @@ final class PaperBackgroundView: UIView {
         return min(step(zoomScale * screenScale), cap)
     }
 
+    /// Scale of the paper bitmap: exactly the pixels per point the screen
+    /// needs, up to what it needs at the fitted zoom and `maxBaseScale`
+    /// (detail bitmaps take over above that). Paper takes milliseconds to
+    /// draw, and a bitmap from `baseLadder` was stretched up to 10%, which
+    /// blurred the rules at the fitted zoom (2× for the 2.13 an 11-inch
+    /// iPad Pro needs in portrait). A new one is only rendered once the
+    /// view is still (see `planRenders`), not for every frame of a pinch.
+    private func paperScale() -> CGFloat {
+        let fit = bounds.width / PageLayout.canvasWidth
+        return min(zoomScale * screenScale, fit * screenScale, Self.maxBaseScale)
+    }
+
     /// Scale for detail bitmaps, or nil while the page bitmaps are sharp enough.
     private func detailScale(base: CGFloat) -> CGFloat? {
         let needed = zoomScale * screenScale
@@ -463,7 +475,14 @@ final class PaperBackgroundView: UIView {
     }
 
     /// The last paper bitmap shown, kept while a sharper one renders.
-    private var lastPaper: (key: String, style: PaperStyle, color: PaperColor, image: CGImage)?
+    private var lastPaper: (key: String, style: PaperStyle, color: PaperColor, image: CGImage)? {
+        didSet {
+            // Every paper page shows the new one from this layout pass on:
+            // let the old one go now rather than leave a 10–25 MB bitmap
+            // for each zoom the view stopped at.
+            if let old = oldValue?.key, old != lastPaper?.key { renderQueue.cache.removeObject(forKey: old) }
+        }
+    }
 
     /// The paper bitmap for the current style, colour and zoom, shared by
     /// every paper page. Plain paper needs none (the layer's colour is the
@@ -474,7 +493,7 @@ final class PaperBackgroundView: UIView {
         guard style != .blank else { return nil }
         let key = paperKey(scale: scale)
         if let image = renderQueue.cache.object(forKey: key) {
-            lastPaper = (key, style, paperColor, image)
+            if lastPaper?.key != key { lastPaper = (key, style, paperColor, image) }
             return image
         }
         if let last = lastPaper, last.key == key {
@@ -518,7 +537,8 @@ final class PaperBackgroundView: UIView {
         let still = now - lastMotion >= Self.detailDelay
         let idle = now - lastMotion >= Self.heavyDelay
         let contents = visible.map { range in range.map { content(ofPage: $0) } } ?? []
-        let signature: [AnyHashable] = [visible?.lowerBound ?? -1, visible?.upperBound ?? -1, bucket,
+        let paperAt = paperScale()
+        let signature: [AnyHashable] = [visible?.lowerBound ?? -1, visible?.upperBound ?? -1, bucket, still ? paperAt : 0,
                                         bounds.width, bounds.height,
                                         detail ?? 0, still, idle, style, paperColor, paperLineWidth(),
                                         pdfBackdrop.map(ObjectIdentifier.init),
@@ -553,12 +573,15 @@ final class PaperBackgroundView: UIView {
         var nextCheck = CFTimeInterval.infinity
         let (style, color, lineWidth) = (style, paperColor, paperLineWidth())
 
-        if style != .blank, contents.contains(.paper) {
-            let key = paperKey(scale: bucket)
-            if !renderQueue.cache.contains(key) {
-                paperJobs.append(PageRenderQueue.Job(key: key, lane: .preview) {
-                    Self.renderPaper(style: style, color: color, scale: bucket, lineWidth: lineWidth)
+        let paperWanted = paperKey(scale: paperAt)
+        if style != .blank, contents.contains(.paper), !renderQueue.cache.contains(paperWanted) {
+            if still || lastPaper.map({ $0.style != style || $0.color != color }) ?? true {
+                paperJobs.append(PageRenderQueue.Job(key: paperWanted, lane: .preview) {
+                    Self.renderPaper(style: style, color: color, scale: paperAt, lineWidth: lineWidth)
                 })
+            } else {
+                // Zooming: keep showing the paper there is until the view is still.
+                nextCheck = min(nextCheck, lastMotion + Self.detailDelay)
             }
         }
 
