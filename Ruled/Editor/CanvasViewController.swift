@@ -1606,8 +1606,14 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             DispatchQueue.main.async {
                 model.exportProgress = nil
                 model.exportCancellation = nil
-                // Cancelled just as it finished: nothing to share after all.
-                guard !cancellation.isCancelled else { return }
+                // Cancelled just as it finished: nothing to share after all,
+                // so don't leave the finished export lying in tmp.
+                guard !cancellation.isCancelled else {
+                    if let folder = urls.first?.deletingLastPathComponent() {
+                        try? FileManager.default.removeItem(at: folder)
+                    }
+                    return
+                }
                 self?.presentShareSheet(urls)
             }
         }

@@ -81,7 +81,9 @@ struct LibraryRootView: View {
         }
         .alert("Not everything was exported", isPresented: Binding(
             get: { exporter.notice != nil },
-            set: { if !$0 && exporter.notice != nil { exporter.finishAfterNotice(share: false) } })) {
+            // The buttons decide; the binding only reports dismissal, so it
+            // must not clear the pending export before "Share Anyway" runs.
+            set: { _ in })) {
             Button("Don’t Share", role: .cancel) { exporter.finishAfterNotice(share: false) }
             Button("Share Anyway") { exporter.finishAfterNotice(share: true) }
         } message: {

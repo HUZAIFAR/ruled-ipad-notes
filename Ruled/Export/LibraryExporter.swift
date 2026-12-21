@@ -175,6 +175,9 @@ final class LibraryExporter: ObservableObject {
         if share, !urls.isEmpty {
             // Let the alert finish closing before presenting.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { SharePresenter.present(urls) }
+        } else {
+            // Not shared: don't leave the export lying in tmp until the next prune.
+            for url in urls { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
         }
     }
 
