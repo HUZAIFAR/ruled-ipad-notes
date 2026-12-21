@@ -10,7 +10,8 @@ struct NoteEditorView: View {
     @State private var showPages = false
     @State private var showAudio = false
     @State private var showPageBadge = false
-    @State private var hideBadgeWork: DispatchWorkItem?
+    /// Counts the badge's flashes; each new one restarts its timer.
+    @State private var badgeFlashes = 0
     @State private var unreadableAnswered = false
     @State private var holdingAlerts = false
     /// Parts that Start Fresh couldn't open for saving, to say so.
@@ -210,6 +211,7 @@ struct NoteEditorView: View {
         .statusBarHidden(false)
         .onChange(of: model.currentPage) { flashPageBadge() }
         .onChange(of: model.pageCount) { flashPageBadge() }
+        .task(id: badgeFlashes) { await hidePageBadge() }
         .onDisappear {
             audio.stopRecording()
             audio.stopPlayback()
@@ -357,10 +359,18 @@ struct NoteEditorView: View {
 
     private func flashPageBadge() {
         withAnimation(.easeOut(duration: 0.15)) { showPageBadge = true }
-        hideBadgeWork?.cancel()
-        let work = DispatchWorkItem { withAnimation(.easeIn(duration: 0.3)) { showPageBadge = false } }
-        hideBadgeWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: work)
+        badgeFlashes &+= 1
+    }
+
+    /// Hides the badge a moment after its last flash. A view task, not a work
+    /// item kept in `@State`: the item's closure would hold this view, which
+    /// holds the item, and keep the closed note in memory for good.
+    private func hidePageBadge() async {
+        guard showPageBadge else { return }
+        // Cancelled by the next flash, which hides the badge itself, or by
+        // the note closing.
+        do { try await Task.sleep(for: .seconds(1.4)) } catch { return }
+        withAnimation(.easeIn(duration: 0.3)) { showPageBadge = false }
     }
 }
 
