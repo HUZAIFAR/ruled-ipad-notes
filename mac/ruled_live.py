@@ -158,7 +158,7 @@ changed; open another page only if its `pages[].receivedAt` changed. The top-lev
 - `ipadState` "away" (Ruled went to the background) or "closed" (the note was closed):
   the pages are complete as of `receivedAt`.
 - `ipadState` "stopped": sharing was turned off for the note. This is the last copy;
-  it won't change.
+  it won't change, and it may lack the latest writing or some pages.
 - `ipadState` "writing": Ruled is open and checks in about once a minute, so a
   `receivedAt` more than 2 minutes old means the iPad has stopped sending. Say so
   rather than treating the page as current.

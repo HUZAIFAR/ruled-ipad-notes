@@ -38,7 +38,7 @@ Always state which note and page number you're reading.
 ## 3. Freshness check
 
 - `ipadState` `"away"` or `"closed"`: complete as of `receivedAt`.
-- `"stopped"`: sharing was turned off for this note; this is the last copy.
+- `"stopped"`: sharing was turned off for this note. This is the last copy, and it may lack the latest writing or some pages.
 - `"writing"`: Ruled checks in about once a minute. Only run `date` if `receivedAt` looks more than 2 minutes behind; if it is, note that the page may be out of date.
 - `pagesStillArriving`: mention any pages still in transit.
 
@@ -46,5 +46,5 @@ Always state which note and page number you're reading.
 
 - **iPad:** radio-waves button → confirm the session is selected (green dot = connected).
 - **macOS:** `launchctl print gui/$(id -u)/app.ruled.live | grep state` (log: `~/Library/Logs/RuledLive.log`).
-- **Windows:** Task Scheduler task `RuledLive` (log: `%LOCALAPPDATA%\RuledLive\RuledLive.log`).
+- **Windows:** `Get-ScheduledTask RuledLive` in PowerShell should say Running (log: `%LOCALAPPDATA%\RuledLive\RuledLive.log`).
 - Both devices must be on the same Wi-Fi / local network.

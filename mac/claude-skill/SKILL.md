@@ -5,9 +5,10 @@ description: See the handwritten work the user is doing right now in the Ruled n
 
 # Ruled Live: the user's iPad, live
 
-The Ruled app on the user's iPad sends notes to this Mac as they write. In Ruled, each
-note is shared with one Claude Code session, picked from a list of their sessions on
-this Mac, or kept offline (never sent).
+The Ruled app on the user's iPad sends notes to this computer as they write, into
+`~/RuledLive` (Windows: `%USERPROFILE%\RuledLive`). In Ruled, each note is shared with one
+Claude Code session, picked from a list of their sessions on this computer, or kept
+offline (never sent).
 
 This session's id is `${CLAUDE_SESSION_ID}` (in a shell it is also `$CLAUDE_CODE_SESSION_ID`).
 
@@ -63,7 +64,8 @@ and each page's `pages[].receivedAt`.
 Get the time with `date`; don't guess.
 
 - `ipadState` "away" (they switched apps) or "closed": complete as of `receivedAt`.
-- "stopped": sharing was turned off for the note; this is the last copy.
+- "stopped": sharing was turned off for the note. This is the last copy, and it may lack
+  the latest writing or some pages.
 - "writing" with `receivedAt` more than 2 minutes old: the iPad stopped sending. Say the
   page may be out of date rather than treating it as current.
 - `pagesStillArriving` lists pages that haven't arrived yet.
@@ -77,6 +79,8 @@ Help the way they ask. When you point out a mistake, say where it is on the page
 
 - In Ruled, the radio-waves button in a note's toolbar picks its session; a green dot
   means pages are getting through.
-- On the Mac, `launchctl print gui/$(id -u)/app.ruled.live | grep state` should say
+- On a Mac, `launchctl print gui/$(id -u)/app.ruled.live | grep state` should say
   running; the log is `~/Library/Logs/RuledLive.log`.
-- The iPad and the Mac must be on the same Wi-Fi.
+- On Windows, `Get-ScheduledTask RuledLive` in PowerShell should say Running; the log is
+  `%LOCALAPPDATA%\RuledLive\RuledLive.log`.
+- The iPad and the computer must be on the same Wi-Fi.
