@@ -325,7 +325,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     private func keepScreenAwake(_ awake: Bool) {
         guard awake != isKeepingScreenAwake else { return }
         isKeepingScreenAwake = awake
-        UIApplication.shared.isIdleTimerDisabled = awake // nothing else in the app sets it
+        if awake { ScreenAwake.hold() } else { ScreenAwake.release() } // an export may be holding it too
     }
 
     private func activateSession(_ category: AVAudioSession.Category,
@@ -362,7 +362,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         if isCurrent { Self.current[noteID] = nil }
         watch?.stop()
         if isKeepingScreenAwake {
-            DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = false }
+            DispatchQueue.main.async { ScreenAwake.release() }
         }
         player?.delegate = nil
         player?.stop()
