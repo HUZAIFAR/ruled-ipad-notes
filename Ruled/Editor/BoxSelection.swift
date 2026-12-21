@@ -234,6 +234,12 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         return min(max(curDiag / baseDiag, 0.25), maxScale(for: rect))
     }
 
+    /// Ink below the last page a note can have can't be scrolled to.
+    private static let lastPageBottom = PageLayout.pageRect(PageLayout.maxPages - 1).maxY
+
+    /// How far down `rect` (the ink's bounds plus 8 points) can still go.
+    private static func roomBelow(_ rect: CGRect) -> CGFloat { max(0, lastPageBottom - (rect.maxY - 8)) }
+
     /// The largest scale that keeps the ink on the canvas: resizing grows
     /// right and down from the selection's top-left corner, and ink past the
     /// canvas edge or the last possible page can't be reached again.
@@ -245,9 +251,8 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         if inkRight > rect.minX {
             limit = min(limit, (PageLayout.canvasWidth - rect.minX) / (inkRight - rect.minX))
         }
-        let lastPageBottom = PageLayout.pageRect(PageLayout.maxPages - 1).maxY
         if inkBottom > rect.minY {
-            limit = min(limit, (lastPageBottom - rect.minY) / (inkBottom - rect.minY))
+            limit = min(limit, (Self.lastPageBottom - rect.minY) / (inkBottom - rect.minY))
         }
         return max(limit, 1) // ink already past an edge may shrink, not grow
     }
@@ -416,7 +421,7 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         // Keep the selection on the canvas, but never push it when it wasn't
         // dragged (it may already overhang an edge by its padding).
         let clampedDX = min(max(dx, min(-rect.minX, 0)), max(PageLayout.canvasWidth - rect.maxX, 0))
-        let clampedDY = max(dy, min(-rect.minY, 0))
+        let clampedDY = min(max(dy, min(-rect.minY, 0)), Self.roomBelow(rect))
         if clampedDX != 0 || clampedDY != 0 {
             keepCircleAction = nil
             menu.setShowsKeepCircle(false)
@@ -495,7 +500,7 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         menu.setShowsKeepCircle(false)
         let base = canvasView.drawing
         let dx = min(24, max(-rect.minX, PageLayout.canvasWidth - rect.maxX))
-        let dy: CGFloat = 24
+        let dy: CGFloat = Self.roomBelow(rect) >= 24 ? 24 : -24
         let offset = CGAffineTransform(translationX: dx, y: dy)
         let strokes = base.strokes
         let copies = selectedIndices.compactMap { i -> PKStroke? in
