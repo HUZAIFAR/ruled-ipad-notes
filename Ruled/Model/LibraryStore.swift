@@ -1419,8 +1419,11 @@ final class LibraryStore: ObservableObject {
 
     /// The ink that `pages` belong to is on disk: library.json may have them.
     private func pagesLanded(_ pages: NotePages, of id: UUID) {
-        unsavedNotes.withLockUnchecked { $0.pagesOnDisk[id] = pages }
-        if !libraryLoadFailed { libraryFile.withLock { $0.isBehind = true } }
+        let old = unsavedNotes.withLockUnchecked { notes in
+            defer { notes.pagesOnDisk[id] = pages }
+            return notes.pagesOnDisk[id]
+        }
+        if old != pages, !libraryLoadFailed { libraryFile.withLock { $0.isBehind = true } }
     }
 
     // MARK: Linked saves
