@@ -633,44 +633,51 @@ final class LibraryStore: ObservableObject {
 
     // MARK: Several at once
 
-    /// Moves notes and folders into `folderID` (nil: the top level) with one
-    /// save. Left where they are: a folder that would land in itself or in
-    /// one of its own subfolders, anything already there, and anything inside
-    /// a folder that is moving too (it goes along with that folder). Nothing
-    /// moves if the destination folder is gone. Returns how many items moved.
-    @discardableResult
-    func moveItems(notes noteIDs: [UUID], folders folderIDs: [UUID], to folderID: UUID?) -> Int {
-        guard folderID == nil || folder(folderID) != nil else { return 0 }
-        let moving = Set(folderIDs)
-        /// Whether a folder (or the folder a note is in) is, or is inside, one of the moving folders.
-        func travelsWithMovingFolder(_ start: UUID?) -> Bool {
+    /// Which of these notes and folders a move into `folderID` (nil: the top
+    /// level) would file there. Not a folder that would land in itself or in
+    /// one of its own subfolders, not what is already there, and not what is
+    /// inside a folder that does move (it goes along with that folder).
+    /// Nothing if the destination folder is gone.
+    func itemsToMove(notes noteIDs: [UUID], folders folderIDs: [UUID], to folderID: UUID?) -> (notes: Set<UUID>, folders: Set<UUID>) {
+        guard folderID == nil || folder(folderID) != nil else { return ([], []) }
+        // Only folders that do move take along what is inside them: one that
+        // is already there leaves the items picked inside it to move alone.
+        let going = Set(folderIDs.filter { id in
+            folder(id).map { $0.parentID != folderID && canMove(folder: id, to: folderID) } ?? false
+        })
+        func goesAlong(_ parent: UUID?) -> Bool {
             var visited = Set<UUID>()
-            var current = start
+            var current = parent
             while let id = current, visited.insert(id).inserted {
-                if moving.contains(id) { return true }
+                if going.contains(id) { return true }
                 current = folder(id)?.parentID
             }
             return false
         }
+        let folders = going.filter { !goesAlong(folder($0)?.parentID) }
+        let notes = noteIDs.filter { id in
+            note(id).map { $0.folderID != folderID && !goesAlong($0.folderID) } ?? false
+        }
+        return (Set(notes), folders)
+    }
+
+    /// Moves notes and folders into `folderID` (nil: the top level) with one
+    /// save, as `itemsToMove` says. Returns how many items moved.
+    @discardableResult
+    func moveItems(notes noteIDs: [UUID], folders folderIDs: [UUID], to folderID: UUID?) -> Int {
+        let moving = itemsToMove(notes: noteIDs, folders: folderIDs, to: folderID)
         let now = Date()
-        var moved = 0
-        for id in folderIDs {
-            guard let i = index.folders.firstIndex(where: { $0.id == id }),
-                  index.folders[i].parentID != folderID,
-                  !travelsWithMovingFolder(index.folders[i].parentID),
-                  canMove(folder: id, to: folderID) else { continue }
-            index.folders[i].parentID = folderID
-            index.folders[i].modified = now
-            moved += 1
+        var updated = index
+        for i in updated.folders.indices where moving.folders.contains(updated.folders[i].id) {
+            updated.folders[i].parentID = folderID
+            updated.folders[i].modified = now
         }
-        for id in noteIDs {
-            guard let i = index.notes.firstIndex(where: { $0.id == id }),
-                  index.notes[i].folderID != folderID,
-                  !travelsWithMovingFolder(index.notes[i].folderID) else { continue }
-            index.notes[i].folderID = folderID
-            moved += 1
+        for i in updated.notes.indices where moving.notes.contains(updated.notes[i].id) {
+            updated.notes[i].folderID = folderID
         }
+        let moved = moving.notes.count + moving.folders.count
         guard moved > 0 else { return 0 }
+        index = updated
         touchFolder(folderID)
         persist()
         return moved
