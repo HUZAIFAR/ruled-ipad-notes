@@ -329,22 +329,10 @@ struct MoveOutBar: View {
 
 extension View {
     /// Lets the view be dragged onto a folder (or the drop bar) to move
-    /// `items`, which are read when the drag starts.
+    /// `items`, which are read when the drag starts. While not `enabled` a
+    /// drag carries nothing: taking the modifier off instead would make
+    /// every card anew.
     func libraryDraggable(_ enabled: Bool, items: @escaping () -> [LibraryDragItem]) -> some View {
-        modifier(LibraryDraggable(enabled: enabled, items: items))
-    }
-}
-
-private struct LibraryDraggable: ViewModifier {
-    let enabled: Bool
-    let items: () -> [LibraryDragItem]
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if enabled {
-            content.draggable(LibraryDragPayload.starting(items()))
-        } else {
-            content
-        }
+        draggable(LibraryDragPayload.starting(enabled ? items() : []))
     }
 }
