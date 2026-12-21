@@ -149,60 +149,15 @@ struct NoteEditorView: View {
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
-                    if model.annotationsHidden || model.inkHidden {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                model.annotationsHidden = false
-                                model.inkHidden = false
-                            }
-                        } label: {
-                            Label(model.annotationsHidden ? "Writing hidden · Show" : "Handwriting hidden · Show",
-                                  systemImage: "eye.slash.fill")
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(Capsule().fill(Color.orange))
-                                .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+                    if model.isAnyLayerHidden {
+                        pill("\(model.hiddenLayersTitle) · Show", symbol: "eye.slash.fill", color: .orange) {
+                            model.showAllLayers()
                         }
-                        .buttonStyle(.plain)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                    } else if model.arrangingImages {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                model.arrangingImages = false
-                            }
-                        } label: {
-                            Label("Done arranging images", systemImage: "checkmark.circle.fill")
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(Capsule().fill(Color.accentColor))
-                                .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
-                        }
-                        .buttonStyle(.plain)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                    } else if model.tool == .tape || model.tool == .laser || model.tool == .space {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                model.backToInk()
-                            }
-                        } label: {
-                            let label = model.tool == .tape ? "Study Tape · Done"
-                                      : model.tool == .laser ? "Laser Pointer · Done"
-                                      : "Insert Space · Done"
-                            Label(label, systemImage: "checkmark.circle.fill")
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(Capsule().fill(Color.accentColor))
-                                .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
-                        }
-                        .buttonStyle(.plain)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                    } else if showPageBadge {
+                    }
+
+                    if let mode = modeInUse {
+                        pill(mode.title, symbol: "checkmark.circle.fill", color: .accentColor, action: mode.leave)
+                    } else if showPageBadge && !model.isAnyLayerHidden {
                         Text("\(model.currentPage) / \(model.pageCount)")
                             .font(.system(size: 13, weight: .semibold).monospacedDigit())
                             .foregroundStyle(.white)
@@ -215,8 +170,7 @@ struct NoteEditorView: View {
                 }
                 .padding(.bottom, 18)
                 .animation(.easeInOut(duration: 0.18), value: model.statusToast)
-                .animation(.easeInOut(duration: 0.18), value: model.annotationsHidden)
-                .animation(.easeInOut(duration: 0.18), value: model.inkHidden)
+                .animation(.easeInOut(duration: 0.18), value: model.isAnyLayerHidden)
                 .animation(.easeInOut(duration: 0.18), value: model.tool)
                 .animation(.easeInOut(duration: 0.18), value: model.arrangingImages)
                 .animation(.easeInOut(duration: 0.18), value: audio.showsStatusPill)
@@ -268,6 +222,35 @@ struct NoteEditorView: View {
             .presentationDetents([.medium])
             .editorAlerts(self, active: showAudio && audio.confirmingDelete == nil && audio.sharing == nil)
         }
+    }
+
+    // MARK: Pills over the page
+
+    /// The mode that is on until it is left, and how to leave it.
+    private var modeInUse: (title: String, leave: () -> Void)? {
+        if model.arrangingImages { return ("Done arranging images", { model.arrangingImages = false }) }
+        switch model.tool {
+        case .tape: return ("Study Tape · Done", model.backToInk)
+        case .laser: return ("Laser Pointer · Done", model.backToInk)
+        case .space: return ("Insert Space · Done", model.backToInk)
+        default: return nil
+        }
+    }
+
+    private func pill(_ title: String, symbol: String, color: Color, action: @escaping () -> Void) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.16)) { action() }
+        } label: {
+            Label(title, systemImage: symbol)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Capsule().fill(color))
+                .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+        }
+        .buttonStyle(.plain)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 
     // MARK: Alerts the editor raises

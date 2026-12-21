@@ -175,6 +175,28 @@ final class NoteEditorModel: ObservableObject {
     @Published var textBoxesHidden = false
     @Published var imagesHidden = false
     @Published var tapesHidden = false
+    /// True when any of the six flags above hides something.
+    var isAnyLayerHidden: Bool {
+        annotationsHidden || inkHidden || stickiesHidden || textBoxesHidden || imagesHidden || tapesHidden
+    }
+
+    func showAllLayers() {
+        annotationsHidden = false
+        inkHidden = false
+        stickiesHidden = false
+        textBoxesHidden = false
+        imagesHidden = false
+        tapesHidden = false
+    }
+
+    /// What is hidden, for the pill that brings it back.
+    var hiddenLayersTitle: String {
+        if annotationsHidden { return "Writing hidden" }
+        let hidden = [(inkHidden, "Handwriting"), (stickiesHidden, "Sticky notes"), (textBoxesHidden, "Text boxes"),
+                      (imagesHidden, "Images"), (tapesHidden, "Study tape")].filter { $0.0 }
+        return hidden.count == 1 ? "\(hidden[0].1) hidden" : "\(hidden.count) layers hidden"
+    }
+
     @Published var stickyCount: Int
     @Published var stickyDefaultColor: StickyColor = .yellow
 

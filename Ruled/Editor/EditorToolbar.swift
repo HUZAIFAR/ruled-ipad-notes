@@ -442,10 +442,10 @@ struct EditorToolbar: View {
             if showsHistory { history(tight: tight) }
 
             // Eye toggle: hides every layer, or brings back whichever are hidden.
-            let anyHidden = anyLayerHidden
+            let anyHidden = model.isAnyLayerHidden
             Button {
                 withAnimation(.easeInOut(duration: 0.16)) {
-                    if anyHidden { showAllLayers() } else { model.annotationsHidden = true }
+                    if anyHidden { model.showAllLayers() } else { model.annotationsHidden = true }
                 }
             } label: {
                 Image(systemName: anyHidden ? "eye.slash.fill" : "eye")
@@ -514,21 +514,6 @@ struct EditorToolbar: View {
     }
 
     // MARK: Layers
-
-    /// True when any of the six layer flags hides something.
-    private var anyLayerHidden: Bool {
-        model.annotationsHidden || model.inkHidden || model.stickiesHidden
-            || model.textBoxesHidden || model.imagesHidden || model.tapesHidden
-    }
-
-    private func showAllLayers() {
-        model.annotationsHidden = false
-        model.inkHidden = false
-        model.stickiesHidden = false
-        model.textBoxesHidden = false
-        model.imagesHidden = false
-        model.tapesHidden = false
-    }
 
     /// Shows the layer a tool works on: on a hidden one it would do nothing.
     private func show(_ hidden: ReferenceWritableKeyPath<NoteEditorModel, Bool>) {
