@@ -10,6 +10,18 @@ support="$HOME/Library/Application Support/RuledLive"
 agent="$HOME/Library/LaunchAgents/$label.plist"
 log="$HOME/Library/Logs/RuledLive.log"
 
+# /usr/bin/python3 only works with Apple's Command Line Tools (or Xcode). Without
+# them, starting it at login would ask to install them again and again.
+if ! xcode-select -p >/dev/null 2>&1; then
+    echo "Ruled Live needs Apple's Command Line Tools. Run this, then install.sh again:" >&2
+    echo "    xcode-select --install" >&2
+    exit 1
+fi
+if ! /usr/bin/python3 -c 'import sqlite3, ssl' >/dev/null 2>&1; then
+    echo "/usr/bin/python3 doesn't work on this Mac. To see why, run: /usr/bin/python3 -c 'import ssl'" >&2
+    exit 1
+fi
+
 # The script lives outside Desktop/Documents, which macOS keeps from background agents.
 mkdir -p "$support" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 touch "$log" && chmod 600 "$log"
