@@ -177,7 +177,7 @@ struct PagesOverview: View {
             } label: {
                 Label("Delete Page", systemImage: "trash")
             }
-            .disabled(model.pageCount <= 1)
+            .disabled(model.pageCount <= 1 || model.canvas?.isKeptBlankPage(index) == true)
         }
         .accessibilityLabel("Page \(index + 1)\(bookmarked ? ", bookmarked" : "")")
         .accessibilityAddTraits(current ? .isSelected : [])
