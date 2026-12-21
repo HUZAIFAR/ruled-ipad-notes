@@ -97,7 +97,8 @@ struct LibraryRootView: View {
             Text(store.repairNotice ?? "")
         }
         .onChange(of: store.libraryLoadFailed) { _, failed in
-            if !failed { restorePlace() }
+            // Not the note: it would open over the alert saying what came back.
+            if !failed { restorePlace(reopeningNote: false) }
         }
         // A save that didn't reach disk. Shown here once the editor is closed;
         // the editor shows its own note's failures while it is open.
@@ -131,7 +132,7 @@ struct LibraryRootView: View {
                 MissingNoteView { openNote = nil }
             }
         }
-        .onAppear(perform: restorePlace)
+        .onAppear { restorePlace() }
         .onChange(of: path) { _, new in
             if restored { storedPath = new.map(\.uuidString).joined(separator: ",") }
         }
@@ -153,7 +154,7 @@ struct LibraryRootView: View {
     }
 
     /// Reopens the folder and note from last time, skipping anything deleted since.
-    private func restorePlace() {
+    private func restorePlace(reopeningNote: Bool = true) {
         // With nothing listed there is nowhere to go, and the place must not
         // be forgotten: it is restored once the library is repaired.
         guard !restored, !store.libraryLoadFailed else { return }
@@ -164,7 +165,7 @@ struct LibraryRootView: View {
             folders.append(id)
         }
         path = folders
-        if let id = UUID(uuidString: storedNote), store.note(id) != nil, storedNote != reopenedNote {
+        if reopeningNote, let id = UUID(uuidString: storedNote), store.note(id) != nil, storedNote != reopenedNote {
             openNote = OpenNote(id: id)
         }
         reopenedNote = openNote?.id.uuidString ?? ""
@@ -422,8 +423,12 @@ struct FolderView: View {
     }
 
     var body: some View {
-        let derived = derivedCache.value(folderID: folderID, sort: sort, query: query,
-                                         frozen: openNote != nil, store: store)
+        // Until a damaged library is repaired nothing is saved to its list, so
+        // what could still be read of it isn't shown: a page added to one of
+        // those notes would leave its writing and its pages out of step.
+        let derived = store.libraryLoadFailed ? DerivedLibrary()
+            : derivedCache.value(folderID: folderID, sort: sort, query: query,
+                                 frozen: openNote != nil, store: store)
         withSheets(withEditAlerts(withImportAlerts(withToolbar(derived, grid(derived)))))
     }
 
