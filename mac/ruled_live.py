@@ -1204,10 +1204,22 @@ class Library:
         else:
             os.unlink(path)
 
+    @staticmethod
+    def _is_junction_to(link, target):
+        try:
+            current = os.readlink(link)
+        except (OSError, ValueError):
+            return False
+        if current.startswith("\\\\?\\"):
+            current = current[4:]
+        return os.path.normcase(os.path.normpath(current)) == os.path.normcase(os.path.normpath(target))
+
     def _point(self, link, name):
         """Atomically points `link` at notes/<name> (POSIX symlink or Windows NTFS junction)."""
         target_abs = os.path.abspath(os.path.join(self.notes, name))
         if IS_WINDOWS:
+            if self._is_junction_to(link, target_abs):
+                return
             if os.path.lexists(link):
                 try:
                     self._remove_link(link)
