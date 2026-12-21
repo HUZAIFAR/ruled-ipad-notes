@@ -415,11 +415,19 @@ struct FolderView: View {
     var body: some View {
         let derived = derivedCache.value(folderID: folderID, sort: sort, query: query,
                                          frozen: openNote != nil, store: store)
+        withSheets(withEditAlerts(withImportAlerts(withToolbar(derived, grid(derived)))))
+    }
+
+    // The screen is built in steps, as one long chain is more than the
+    // compiler can type-check.
+
+    /// The cards, and the search field over them.
+    private func grid(_ derived: DerivedLibrary) -> some View {
         let searching = derived.searching
         let folders = derived.folders
         let notes = derived.notes
 
-        ScrollView {
+        return ScrollView {
             LazyVGrid(columns: columns, alignment: .leading, spacing: 30) {
                 if !searching {
                     // Stays in merge mode, dimmed, so the notes don't shift
@@ -546,274 +554,297 @@ struct FolderView: View {
         .background(Color(uiColor: .systemGroupedBackground))
         .navigationTitle(store.folder(folderID)?.name ?? "Notes")
         .navigationBarTitleDisplayMode(folderID == nil ? .large : .inline)
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Group {
-                if merging {
-                    let allPicked = !notes.isEmpty && notes.allSatisfy { mergeSelection.contains($0.id) }
-                    Button(allPicked ? "Deselect All" : "Select All") {
-                        if allPicked {
-                            mergeSelection = []
-                        } else {
-                            // Notes already picked keep their places; the rest
-                            // follow in the order the library shows them.
-                            mergeSelection += notes.map(\.id).filter { !mergeSelection.contains($0) }
-                        }
-                    }
-                    .disabled(notes.isEmpty)
+    }
 
-                    Button("Cancel") { endMerge() }
+    /// The buttons at the top and, while selecting, at the bottom.
+    private func withToolbar(_ derived: DerivedLibrary, _ content: some View) -> some View {
+        let folders = derived.folders
+        let notes = derived.notes
 
-                    Button {
-                        mergeName = defaultMergeName()
-                        mergeNamePrompt = true
-                    } label: {
-                        Text(mergeSelection.count >= 2 ? "Merge \(mergeSelection.count)" : "Merge").bold()
-                    }
-                    .disabled(mergeSelection.count < 2 || mergeInProgress)
-                } else if selecting {
-                    let shown = folders.map(\.id) + notes.map(\.id)
-                    let allPicked = !shown.isEmpty && shown.allSatisfy(selection.contains)
-                    Button(allPicked ? "Deselect All" : "Select All") {
-                        if allPicked { selection.subtract(shown) } else { selection.formUnion(shown) }
-                    }
-                    .disabled(shown.isEmpty)
-
-                    Button { endSelecting() } label: { Text("Done").bold() }
-                } else {
-                    Button("Select") { startSelecting() }
-                        .disabled(folders.isEmpty && notes.isEmpty)
-                        .accessibilityHint("Pick notes and folders to move or delete several at once.")
-
-                    Menu {
-                        Picker("Sort By", selection: $sort) {
-                            ForEach(LibrarySort.allCases) { Text($0.label).tag($0) }
-                        }
-                    } label: {
-                        Image(systemName: "arrow.up.arrow.down")
-                    }
-                    .accessibilityLabel("Sort")
-
-                    Menu {
-                        shareFolderButtons(folderID)
-                    } label: {
-                        Image(systemName: "square.and.arrow.up")
-                    }
-                    .disabled(!hasNotes(in: folderID))
-                    .accessibilityLabel(folderID == nil ? "Share all notes" : "Share this folder")
-
-                    Menu {
-                        Button { beginImport(.pdf) } label: {
-                            Label("Import PDF", systemImage: "doc.badge.plus")
-                        }
-                        Button { beginImport(.collaNote) } label: {
-                            Label("Import from CollaNote", systemImage: "tray.and.arrow.down")
-                        }
-                    } label: {
-                        Image(systemName: "square.and.arrow.down")
-                    }
-                    .accessibilityLabel("Import")
-
-                    Button {
-                        endSelecting()
-                        mergeSelection = []
-                        merging = true
-                    } label: {
-                        Image(systemName: "arrow.triangle.merge")
-                    }
-                    .disabled(store.index.notes.count < 2)
-                    .accessibilityLabel("Merge Notes")
-
-                    Button {
-                        newFolderName = ""
-                        newFolderPrompt = true
-                    } label: {
-                        Image(systemName: "folder.badge.plus")
-                    }
-                    .accessibilityLabel("New Folder")
-
-                    Button { createNote() } label: {
-                        Image(systemName: "square.and.pencil")
-                    }
-                    .accessibilityLabel("New Note")
-                }
-                }
-                // Nothing made now would be saved into a library that couldn't be read.
-                .disabled(busy || store.libraryLoadFailed)
-            }
-
-            if folderID == nil, !merging, !selecting {
-                ToolbarItem(placement: .topBarLeading) {
-                    Menu {
-                        Button { showRecentlyDeleted = true } label: {
-                            Label("Recently Deleted", systemImage: "trash")
-                        }
-                        .disabled(busy || store.libraryLoadFailed)
-                        Divider()
-                        Link(destination: RuledLinks.privacyPolicy) {
-                            Label("Privacy Policy", systemImage: "hand.raised")
-                        }
-                        Link(destination: RuledLinks.support) {
-                            Label("Help & Support", systemImage: "questionmark.circle")
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                    }
-                    .accessibilityLabel("More")
-                }
-            }
-
-            if selecting {
-                ToolbarItemGroup(placement: .bottomBar) {
-                    let picked = selectedItems(folders: folders, notes: notes)
-                    let pickedNotes = picked.filter(\.isNote).map(\.id)
+        return content
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
                     Group {
-                        Button("Duplicate") { confirmDuplicate(pickedNotes) }
-                            .disabled(pickedNotes.isEmpty)
-                            .accessibilityHint("Makes a copy of each selected note.")
-                        Spacer()
-                        Text(Self.selectionSummary(picked))
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .fixedSize()
-                        Spacer()
-                        Button("Move…") { moveRequest = MoveRequest(items: picked) }
-                            .disabled(picked.isEmpty)
-                        Button("Delete", role: .destructive) { confirmDelete(picked) }
-                            .tint(.red)
-                            .disabled(picked.isEmpty)
+                    if merging {
+                        let allPicked = !notes.isEmpty && notes.allSatisfy { mergeSelection.contains($0.id) }
+                        Button(allPicked ? "Deselect All" : "Select All") {
+                            if allPicked {
+                                mergeSelection = []
+                            } else {
+                                // Notes already picked keep their places; the rest
+                                // follow in the order the library shows them.
+                                mergeSelection += notes.map(\.id).filter { !mergeSelection.contains($0) }
+                            }
+                        }
+                        .disabled(notes.isEmpty)
+
+                        Button("Cancel") { endMerge() }
+
+                        Button {
+                            mergeName = defaultMergeName()
+                            mergeNamePrompt = true
+                        } label: {
+                            Text(mergeSelection.count >= 2 ? "Merge \(mergeSelection.count)" : "Merge").bold()
+                        }
+                        .disabled(mergeSelection.count < 2 || mergeInProgress)
+                    } else if selecting {
+                        let shown = folders.map(\.id) + notes.map(\.id)
+                        let allPicked = !shown.isEmpty && shown.allSatisfy(selection.contains)
+                        Button(allPicked ? "Deselect All" : "Select All") {
+                            if allPicked { selection.subtract(shown) } else { selection.formUnion(shown) }
+                        }
+                        .disabled(shown.isEmpty)
+
+                        Button { endSelecting() } label: { Text("Done").bold() }
+                    } else {
+                        Button("Select") { startSelecting() }
+                            .disabled(folders.isEmpty && notes.isEmpty)
+                            .accessibilityHint("Pick notes and folders to move or delete several at once.")
+
+                        Menu {
+                            Picker("Sort By", selection: $sort) {
+                                ForEach(LibrarySort.allCases) { Text($0.label).tag($0) }
+                            }
+                        } label: {
+                            Image(systemName: "arrow.up.arrow.down")
+                        }
+                        .accessibilityLabel("Sort")
+
+                        Menu {
+                            shareFolderButtons(folderID)
+                        } label: {
+                            Image(systemName: "square.and.arrow.up")
+                        }
+                        .disabled(!hasNotes(in: folderID))
+                        .accessibilityLabel(folderID == nil ? "Share all notes" : "Share this folder")
+
+                        Menu {
+                            Button { beginImport(.pdf) } label: {
+                                Label("Import PDF", systemImage: "doc.badge.plus")
+                            }
+                            Button { beginImport(.collaNote) } label: {
+                                Label("Import from CollaNote", systemImage: "tray.and.arrow.down")
+                            }
+                        } label: {
+                            Image(systemName: "square.and.arrow.down")
+                        }
+                        .accessibilityLabel("Import")
+
+                        Button {
+                            endSelecting()
+                            mergeSelection = []
+                            merging = true
+                        } label: {
+                            Image(systemName: "arrow.triangle.merge")
+                        }
+                        .disabled(store.index.notes.count < 2)
+                        .accessibilityLabel("Merge Notes")
+
+                        Button {
+                            newFolderName = ""
+                            newFolderPrompt = true
+                        } label: {
+                            Image(systemName: "folder.badge.plus")
+                        }
+                        .accessibilityLabel("New Folder")
+
+                        Button { createNote() } label: {
+                            Image(systemName: "square.and.pencil")
+                        }
+                        .accessibilityLabel("New Note")
                     }
-                    // Nothing changed now would be saved into a library that couldn't be read.
+                    }
+                    // Nothing made now would be saved into a library that couldn't be read.
                     .disabled(busy || store.libraryLoadFailed)
                 }
-            }
-        }
-        // A new search shows other items: don't act on ticks that are out of sight.
-        .onChange(of: query) { _, _ in selection = [] }
-        .overlay {
-            if busy {
-                ZStack {
-                    Color.black.opacity(0.15).ignoresSafeArea()
-                    VStack(spacing: 12) {
-                        ProgressView()
-                        Text(mergeInProgress ? "Merging notes…" : "Importing PDF…")
-                            .font(.subheadline.weight(.medium))
+
+                if folderID == nil, !merging, !selecting {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Menu {
+                            Button { showRecentlyDeleted = true } label: {
+                                Label("Recently Deleted", systemImage: "trash")
+                            }
+                            .disabled(busy || store.libraryLoadFailed)
+                            Divider()
+                            Link(destination: RuledLinks.privacyPolicy) {
+                                Label("Privacy Policy", systemImage: "hand.raised")
+                            }
+                            Link(destination: RuledLinks.support) {
+                                Label("Help & Support", systemImage: "questionmark.circle")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                        }
+                        .accessibilityLabel("More")
                     }
-                    .padding(.horizontal, 28)
-                    .padding(.vertical, 22)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
                 }
-                .transition(.opacity)
-                .accessibilityElement(children: .combine)
-            }
-        }
-        .animation(.easeInOut(duration: 0.2), value: busy)
-        .alert("Merge \(mergeSelection.count) Notes", isPresented: $mergeNamePrompt) {
-            TextField("Name", text: $mergeName)
-            Button("Cancel", role: .cancel) {}
-            Button("Merge") { performMerge() }
-        } message: {
-            Text("A new note is made with the notes one after another. The originals are kept.")
-        }
-        .alert("Couldn’t Merge", isPresented: Binding(get: { mergeError != nil }, set: { if !$0 { mergeError = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(mergeError ?? "")
-        }
-        .fileImporter(isPresented: $showImporter,
-                      allowedContentTypes: importKind == .pdf ? [.pdf] : CollaNoteImporter.pickerTypes,
-                      allowsMultipleSelection: importKind == .collaNote) { result in
-            guard case .success(let urls) = result else { return }
-            switch importKind {
-            case .collaNote:
-                importer.start(urls, into: folderID, store: store)
-            case .pdf:
-                guard let url = urls.first else { return }
-                pdfImporting = true
-                store.importPDF(from: url, title: importTitle.isEmpty ? nil : importTitle, in: folderID) { outcome in
-                    pdfImporting = false
-                    switch outcome {
-                    case .success(let note):
-                        openNote = OpenNote(id: note.id)
-                    case .failure(let error):
-                        pdfImportError = error.localizedDescription
+
+                if selecting {
+                    ToolbarItemGroup(placement: .bottomBar) {
+                        let picked = selectedItems(folders: folders, notes: notes)
+                        let pickedNotes = picked.filter(\.isNote).map(\.id)
+                        Group {
+                            Button("Duplicate") { confirmDuplicate(pickedNotes) }
+                                .disabled(pickedNotes.isEmpty)
+                                .accessibilityHint("Makes a copy of each selected note.")
+                            Spacer()
+                            Text(Self.selectionSummary(picked))
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .fixedSize()
+                            Spacer()
+                            Button("Move…") { moveRequest = MoveRequest(items: picked) }
+                                .disabled(picked.isEmpty)
+                            Button("Delete", role: .destructive) { confirmDelete(picked) }
+                                .tint(.red)
+                                .disabled(picked.isEmpty)
+                        }
+                        // Nothing changed now would be saved into a library that couldn't be read.
+                        .disabled(busy || store.libraryLoadFailed)
                     }
                 }
             }
-        }
-        .alert("Couldn’t Import PDF", isPresented: Binding(get: { pdfImportError != nil },
-                                                           set: { if !$0 { pdfImportError = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(pdfImportError ?? "")
-        }
-        .alert("New Folder", isPresented: $newFolderPrompt) {
-            TextField("Folder name", text: $newFolderName)
-            Button("Cancel", role: .cancel) {}
-            Button("Create") { store.createFolder(name: newFolderName, in: folderID) }
-        }
-        .alert("Rename", isPresented: Binding(get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } })) {
-            TextField("Name", text: $renameText)
-            Button("Cancel", role: .cancel) { renameTarget = nil }
-            Button("Save") {
-                switch renameTarget {
-                case .folder(let f): store.renameFolder(f.id, to: renameText)
-                case .note(let n): store.renameNote(n.id, to: renameText)
-                case nil: break
+            // A new search shows other items: don't act on ticks that are out of sight.
+            .onChange(of: query) { _, _ in selection = [] }
+            .overlay {
+                if busy {
+                    ZStack {
+                        Color.black.opacity(0.15).ignoresSafeArea()
+                        VStack(spacing: 12) {
+                            ProgressView()
+                            Text(mergeInProgress ? "Merging notes…" : "Importing PDF…")
+                                .font(.subheadline.weight(.medium))
+                        }
+                        .padding(.horizontal, 28)
+                        .padding(.vertical, 22)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    }
+                    .transition(.opacity)
+                    .accessibilityElement(children: .combine)
                 }
-                renameTarget = nil
             }
-        }
-        .alert(deleteTitle, isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } })) {
-            Button("Cancel", role: .cancel) { deleteTarget = nil }
-            Button("Delete", role: .destructive) {
-                switch deleteTarget {
-                case .folder(let f): store.deleteFolder(f.id)
-                case .note(let n): store.deleteNote(n.id)
-                case nil: break
+            .animation(.easeInOut(duration: 0.2), value: busy)
+    }
+
+    /// Merging, and importing PDFs and CollaNote notes.
+    private func withImportAlerts(_ content: some View) -> some View {
+        content
+            .alert("Merge \(mergeSelection.count) Notes", isPresented: $mergeNamePrompt) {
+                TextField("Name", text: $mergeName)
+                Button("Cancel", role: .cancel) {}
+                Button("Merge") { performMerge() }
+            } message: {
+                Text("A new note is made with the notes one after another. The originals are kept.")
+            }
+            .alert("Couldn’t Merge", isPresented: Binding(get: { mergeError != nil }, set: { if !$0 { mergeError = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(mergeError ?? "")
+            }
+            .fileImporter(isPresented: $showImporter,
+                          allowedContentTypes: importKind == .pdf ? [.pdf] : CollaNoteImporter.pickerTypes,
+                          allowsMultipleSelection: importKind == .collaNote) { result in
+                guard case .success(let urls) = result else { return }
+                switch importKind {
+                case .collaNote:
+                    importer.start(urls, into: folderID, store: store)
+                case .pdf:
+                    guard let url = urls.first else { return }
+                    pdfImporting = true
+                    store.importPDF(from: url, title: importTitle.isEmpty ? nil : importTitle, in: folderID) { outcome in
+                        pdfImporting = false
+                        switch outcome {
+                        case .success(let note):
+                            openNote = OpenNote(id: note.id)
+                        case .failure(let error):
+                            pdfImportError = error.localizedDescription
+                        }
+                    }
                 }
-                deleteTarget = nil
             }
-        } message: {
-            Text(deleteMessage)
-        }
-        .alert(bulkDelete?.title ?? "", isPresented: Binding(get: { bulkDelete != nil },
-                                                             set: { if !$0 { bulkDelete = nil } })) {
-            Button("Cancel", role: .cancel) { bulkDelete = nil }
-            Button("Delete", role: .destructive) {
-                if let request = bulkDelete, !busy, !store.libraryLoadFailed {
-                    withAnimation(.snappy) { _ = store.deleteItems(notes: request.notes, folders: request.folders) }
-                    endSelecting()
+            .alert("Couldn’t Import PDF", isPresented: Binding(get: { pdfImportError != nil },
+                                                               set: { if !$0 { pdfImportError = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(pdfImportError ?? "")
+            }
+    }
+
+    /// New folders, renaming and deleting.
+    private func withEditAlerts(_ content: some View) -> some View {
+        content
+            .alert("New Folder", isPresented: $newFolderPrompt) {
+                TextField("Folder name", text: $newFolderName)
+                Button("Cancel", role: .cancel) {}
+                Button("Create") { store.createFolder(name: newFolderName, in: folderID) }
+            }
+            .alert("Rename", isPresented: Binding(get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } })) {
+                TextField("Name", text: $renameText)
+                Button("Cancel", role: .cancel) { renameTarget = nil }
+                Button("Save") {
+                    switch renameTarget {
+                    case .folder(let f): store.renameFolder(f.id, to: renameText)
+                    case .note(let n): store.renameNote(n.id, to: renameText)
+                    case nil: break
+                    }
+                    renameTarget = nil
                 }
-                bulkDelete = nil
             }
-        } message: {
-            Text(bulkDelete?.message ?? "")
-        }
-        .modifier(DuplicateAlert(notes: $duplicateRequest, duplicate: duplicate))
-        .sheet(isPresented: $showRecentlyDeleted) { RecentlyDeletedView() }
-        .sheet(item: $moveRequest) { request in
-            MoveSheet(items: request.items) {
-                if selecting { endSelecting() }
+            .alert(deleteTitle, isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } })) {
+                Button("Cancel", role: .cancel) { deleteTarget = nil }
+                Button("Delete", role: .destructive) {
+                    switch deleteTarget {
+                    case .folder(let f): store.deleteFolder(f.id)
+                    case .note(let n): store.deleteNote(n.id)
+                    case nil: break
+                    }
+                    deleteTarget = nil
+                }
+            } message: {
+                Text(deleteMessage)
             }
-        }
-        .sheet(isPresented: $showNewNote, onDismiss: {
-            guard let action = afterSheet else { return }
-            afterSheet = nil
-            switch action {
-            case .open(let id): openNote = OpenNote(id: id)
-            case .importPDF(let title): beginImport(.pdf, title: title)
+            .alert(bulkDelete?.title ?? "", isPresented: Binding(get: { bulkDelete != nil },
+                                                                 set: { if !$0 { bulkDelete = nil } })) {
+                Button("Cancel", role: .cancel) { bulkDelete = nil }
+                Button("Delete", role: .destructive) {
+                    if let request = bulkDelete, !busy, !store.libraryLoadFailed {
+                        withAnimation(.snappy) { _ = store.deleteItems(notes: request.notes, folders: request.folders) }
+                        endSelecting()
+                    }
+                    bulkDelete = nil
+                }
+            } message: {
+                Text(bulkDelete?.message ?? "")
             }
-        }) {
-            NewNoteSheet(
-                onCreate: { style, color, title in
-                    let created = store.createNote(title: title, in: folderID, style: style)
-                    store.setPaperColor(color, for: created.id)
-                    afterSheet = .open(created.id)
-                },
-                onImportPDF: { afterSheet = .importPDF(title: $0) }
-            )
-        }
+    }
+
+    /// Everything that opens over the folder.
+    private func withSheets(_ content: some View) -> some View {
+        content
+            .modifier(DuplicateAlert(notes: $duplicateRequest, duplicate: duplicate))
+            .sheet(isPresented: $showRecentlyDeleted) { RecentlyDeletedView() }
+            .sheet(item: $moveRequest) { request in
+                MoveSheet(items: request.items) {
+                    if selecting { endSelecting() }
+                }
+            }
+            .sheet(isPresented: $showNewNote, onDismiss: {
+                guard let action = afterSheet else { return }
+                afterSheet = nil
+                switch action {
+                case .open(let id): openNote = OpenNote(id: id)
+                case .importPDF(let title): beginImport(.pdf, title: title)
+                }
+            }) {
+                NewNoteSheet(
+                    onCreate: { style, color, title in
+                        let created = store.createNote(title: title, in: folderID, style: style)
+                        store.setPaperColor(color, for: created.id)
+                        afterSheet = .open(created.id)
+                    },
+                    onImportPDF: { afterSheet = .importPDF(title: $0) }
+                )
+            }
     }
 
     /// A merge or PDF import is running: block the library until it finishes.
