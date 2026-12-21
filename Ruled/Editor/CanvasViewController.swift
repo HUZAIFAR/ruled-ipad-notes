@@ -662,6 +662,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     /// The Pencil left the page. Told to the model a moment later and only
     /// between strokes, as changing who may draw could end a stroke.
     private func pencilLifted() {
+        guard !model.pencilSeen else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             guard let self else { return }
             let state = self.canvasView.drawingGestureRecognizer.state

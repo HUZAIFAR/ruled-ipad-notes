@@ -145,7 +145,7 @@ final class NoteEditorModel: ObservableObject {
         didSet { if !isFollowingPencil { defaults.set(fingerDrawing, forKey: Keys.finger) } }
     }
     /// An Apple Pencil has been used in Ruled on this device.
-    private var pencilSeen: Bool
+    private(set) var pencilSeen: Bool
     private var isFollowingPencil = false
 
     // Natural pen gestures
