@@ -204,10 +204,19 @@ final class InsertSpace: NSObject, UIGestureRecognizerDelegate {
             box.midY > y && PageLayout.pageIndex(atY: box.midY) == page
         }
 
+        /// Taller than writing (a divider, a margin line, a big image), or
+        /// starting well above the touch: it doesn't fit, but isn't a line of
+        /// writing to carry over. Unless so much space is added that a good
+        /// part of it would be cut off, it doesn't start a new page.
+        func isTall(_ box: CGRect) -> Bool {
+            if box.minY < y - PageLayout.lineSpacing * 1.5 { return true }
+            return box.height > pageRect.height / 2 && box.maxY + dy - pageRect.maxY < pageRect.height / 4
+        }
+
         // The top of the first writing that no longer fits. Everything from
         // there down goes to the new page, so a line of writing isn't split by
         // one letter that hangs lower than the rest.
-        let overflowTop = boxes.filter { isMoving($0) && $0.maxY + dy > pageRect.maxY }.map(\.minY).min()
+        let overflowTop = boxes.filter { isMoving($0) && !isTall($0) && $0.maxY + dy > pageRect.maxY }.map(\.minY).min()
         if overflowTop != nil, !canAddPage { return nil }
 
         // Moved up by whole lines, so the writing still sits on the ruling.
@@ -221,8 +230,14 @@ final class InsertSpace: NSObject, UIGestureRecognizerDelegate {
 
         let moves = boxes.map { box -> Move in
             if isMoving(box) {
-                if let overflowTop, box.midY >= overflowTop { return .toNextPage(toNewPage) }
-                return .down(dy)
+                if let overflowTop, isTall(box) ? box.minY >= overflowTop : box.midY >= overflowTop {
+                    return .toNextPage(toNewPage)
+                }
+                guard isTall(box), box.maxY + dy > pageRect.maxY else { return .down(dy) }
+                // A tall one goes down as far as it fits, or stays when it
+                // starts above the touch.
+                let room = box.minY < y ? 0 : max(0, pageRect.maxY - box.maxY)
+                return room > 0 ? .down(room) : .stays
             }
             if overflowTop != nil, PageLayout.pageIndex(atY: box.midY) > page {
                 return .toNextPage(PageLayout.pageStride)
