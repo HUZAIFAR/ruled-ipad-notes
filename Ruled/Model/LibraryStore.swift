@@ -29,6 +29,7 @@ enum NoteLayer: String, CaseIterable, Hashable {
 ///
 ///     RuledLibrary/
 ///       library.json            folders + note metadata
+///       saving-<id>.json        only while a page edit is being saved (see `SaveJournal`)
 ///       Notes/<id>.drawing      PencilKit ink, one file per note
 ///       PDFs/<id>.pdf           optional imported PDF background per note
 ///       Stickies/<id>.json      optional collapsible Post-It notes per note
@@ -117,6 +118,9 @@ final class LibraryStore: ObservableObject {
         }
         load()
         refreshNoteIDs()
+        let loaded = index
+        libraryFile.withLock { $0.index = loaded }
+        finishInterruptedSaves()
         if loadedCleanly {
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 10) { [weak self] in
                 self?.quarantineOrphanedFiles()
@@ -336,20 +340,26 @@ final class LibraryStore: ObservableObject {
     private struct LibraryFile {
         var index = LibraryIndex()
         var isBehind = false
+        /// The last write of it failed.
+        var hasFailed = false
     }
     private let libraryFile = OSAllocatedUnfairLock(initialState: LibraryFile())
 
     /// Writes library.json as it should be by now, if the file is behind. A
     /// note whose new pages have to wait for its ink is written with the
-    /// pages that fit the ink on disk. Io queue only.
-    private func writeLibraryFile() {
-        let pagesOnDisk = unsavedNotes.withLockUnchecked { $0.pagesOnDisk }
+    /// pages that fit the ink on disk. Returns what went wrong, if anything.
+    /// Io queue only.
+    @discardableResult
+    private func writeLibraryFile() -> Error? {
         let pending = libraryFile.withLock { file -> LibraryIndex? in
             guard file.isBehind else { return nil }
             file.isBehind = false
             return file.index
         }
-        guard var pending else { return }
+        guard var pending else { return nil }
+        // Read after the index: `save` sets it first, so an index with new
+        // pages is never written without this.
+        let pagesOnDisk = unsavedNotes.withLockUnchecked { $0.pagesOnDisk }
         if !pagesOnDisk.isEmpty {
             for i in pending.notes.indices {
                 if let pages = pagesOnDisk[pending.notes[i].id] { pending.notes[i].pages = pages }
@@ -359,11 +369,17 @@ final class LibraryStore: ObservableObject {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         do {
             try encoder.encode(pending).write(to: indexURL, options: .atomic)
+            libraryFile.withLock { $0.hasFailed = false }
             saveWorked(of: "library", for: nil)
+            return nil
         } catch {
-            libraryFile.withLock { $0.isBehind = true }
+            libraryFile.withLock { file in
+                file.isBehind = true
+                file.hasFailed = true
+            }
             reportSaveFailure(of: "library", for: nil, error)
             DispatchQueue.main.async { [weak self] in self?.scheduleSaveRetry() }
+            return error
         }
     }
 
@@ -1237,7 +1253,7 @@ final class LibraryStore: ObservableObject {
         }
         guard var changes = taken else {
             // An earlier save took them along.
-            ioQueue.sync { writeLibraryFile() }
+            ioQueue.sync { _ = writeLibraryFile() }
             return
         }
         let encoded = encode(&changes, of: id)
@@ -1269,8 +1285,11 @@ final class LibraryStore: ObservableObject {
     private struct EncodedSave {
         var ink: FileContents?
         var pages: NotePages?
-        var lists: [(part: NoteParts, url: URL, contents: Result<FileContents, Error>)] = []
+        var lists: [(layer: NoteLayer, part: NoteParts, url: URL, contents: Result<FileContents, Error>)] = []
         var imageFiles: [String: NoteSave.ImageFile] = [:]
+        /// See `NoteSave.isLinked`; false when there is only one part.
+        var isLinked = false
+        var parts: NoteParts = []
     }
 
     private struct SaveOutcome {
@@ -1296,9 +1315,9 @@ final class LibraryStore: ObservableObject {
             encoded.ink = FileContents(data)
         }
         encoded.pages = changes.pages
-        func add<T: Encodable & FiniteForSaving>(_ items: [T]?, _ part: NoteParts, _ url: URL) {
+        func add<T: Encodable & FiniteForSaving>(_ items: [T]?, _ layer: NoteLayer, _ url: URL) {
             guard let items else { return }
-            encoded.lists.append((part, url, Result { try FileContents(list: items) }))
+            encoded.lists.append((layer, NoteParts([layer]), url, Result { try FileContents(list: items) }))
         }
         add(changes.stickies, .stickies, stickiesURL(for: id))
         add(changes.textBoxes, .textBoxes, textBoxesURL(for: id))
@@ -1311,6 +1330,9 @@ final class LibraryStore: ObservableObject {
             changes.imageFiles[name] = png.map(NoteSave.ImageFile.encoded)
         }
         encoded.imageFiles = changes.imageFiles
+        encoded.parts = changes.parts
+        encoded.isLinked = changes.isLinked && (encoded.lists.count + (encoded.ink == nil ? 0 : 1)
+                                                + (encoded.pages == nil ? 0 : 1)) > 1
         return encoded
     }
 
@@ -1319,8 +1341,30 @@ final class LibraryStore: ObservableObject {
     private func write(_ save: EncodedSave, of id: UUID) -> SaveOutcome {
         var outcome = SaveOutcome()
         // Deleted meanwhile: its files must not come back.
-        guard noteExists(id) else { return outcome }
+        guard noteExists(id) else {
+            openJournals[id] = nil
+            return outcome
+        }
+        if let journal = openJournals[id] {
+            // An earlier linked save stopped halfway. Its journal only fits
+            // the ink on disk now, so it is finished before that changes.
+            do {
+                try finish(journal)
+            } catch {
+                outcome.fail(save.parts, error)
+                outcome.unwrittenFiles = Set(save.imageFiles.keys)
+                return outcome
+            }
+        }
         writeImageFiles(save.imageFiles, of: id, &outcome)
+        if save.isLinked {
+            if outcome.failed.isEmpty {
+                writeLinked(save, of: id, &outcome)
+            } else {
+                outcome.failed = save.parts
+            }
+            return outcome
+        }
         if let ink = save.ink {
             do {
                 try write(ink, to: drawingURL(for: id))
@@ -1328,10 +1372,7 @@ final class LibraryStore: ObservableObject {
                 outcome.fail([.ink, .pages], error)
             }
         }
-        if let pages = save.pages, !outcome.failed.contains(.pages) {
-            unsavedNotes.withLockUnchecked { $0.pagesOnDisk[id] = pages }
-            if !libraryLoadFailed { libraryFile.withLock { $0.isBehind = true } }
-        }
+        if let pages = save.pages, !outcome.failed.contains(.pages) { pagesLanded(pages, of: id) }
         // The image list waits for the files it names.
         for list in save.lists where !outcome.failed.contains(list.part) {
             do {
@@ -1341,6 +1382,150 @@ final class LibraryStore: ObservableObject {
             }
         }
         return outcome
+    }
+
+    /// The ink that `pages` belong to is on disk: library.json may have them.
+    private func pagesLanded(_ pages: NotePages, of id: UUID) {
+        unsavedNotes.withLockUnchecked { $0.pagesOnDisk[id] = pages }
+        if !libraryLoadFailed { libraryFile.withLock { $0.isBehind = true } }
+    }
+
+    // MARK: Linked saves
+
+    /// Journals whose ink is on disk but not all of the rest (io queue only).
+    private var openJournals: [UUID: SaveJournal] = [:]
+
+    private func journalURL(for id: UUID) -> URL {
+        rootURL.appendingPathComponent("saving-\(id.uuidString).json")
+    }
+
+    /// Writes parts that belong together so that a kill at any moment leaves
+    /// all of them or, after the next launch, none: first a journal of
+    /// everything small, then the ink, whose arrival decides (without new ink
+    /// the journal's does), then the rest, and last the journal goes.
+    private func writeLinked(_ save: EncodedSave, of id: UUID, _ outcome: inout SaveOutcome) {
+        var landed: NoteParts = []
+        do {
+            // The journal says what library.json holds now, so it has to.
+            if libraryFile.withLock({ $0.hasFailed }), let error = writeLibraryFile() { throw error }
+            var journal = SaveJournal(note: id, ink: save.ink?.fingerprint, layers: [])
+            if let pages = save.pages {
+                journal.pages = pages
+                journal.pagesBefore = unsavedNotes.withLockUnchecked { $0.pagesOnDisk[id] }
+            }
+            for list in save.lists {
+                let contents = try list.contents.get()
+                journal.layers.append(.init(layer: list.layer.rawValue, before: try Self.fingerprint(of: list.url),
+                                            after: contents.fingerprint, contents: contents.data))
+            }
+            try JSONEncoder().encode(journal).write(to: journalURL(for: id), options: .atomic)
+            if let ink = save.ink {
+                do {
+                    try write(ink, to: drawingURL(for: id))
+                } catch {
+                    try? FileManager.default.removeItem(at: journalURL(for: id))
+                    throw error
+                }
+                landed = .ink
+            }
+            openJournals[id] = journal
+            if let pages = save.pages { pagesLanded(pages, of: id) }
+            try finish(journal)
+        } catch {
+            outcome.fail(save.parts.subtracting(landed), error)
+        }
+    }
+
+    /// Writes what a journal's save still has to, and removes the journal. A
+    /// file that is neither as it was before the save nor as the save leaves
+    /// it was written by something else since, and is left alone.
+    private func finish(_ journal: SaveJournal) throws {
+        for entry in journal.layers {
+            guard let url = NoteLayer(rawValue: entry.layer).flatMap({ listURL($0, of: journal.note) }) else { continue }
+            let now = try Self.fingerprint(of: url)
+            if now == entry.before, now != entry.after { try write(FileContents(entry.contents), to: url) }
+        }
+        if let error = writeLibraryFile() { throw error }
+        do {
+            try FileManager.default.removeItem(at: journalURL(for: journal.note))
+        } catch where Self.isMissingFile(error) {}
+        openJournals[journal.note] = nil
+    }
+
+    private func listURL(_ layer: NoteLayer, of id: UUID) -> URL? {
+        switch layer {
+        case .stickies: return stickiesURL(for: id)
+        case .textBoxes: return textBoxesURL(for: id)
+        case .images: return imagesIndexURL(for: id)
+        case .tapes: return tapesURL(for: id)
+        case .drawing, .audio: return nil
+        }
+    }
+
+    /// At launch: finishes linked saves that a kill cut short after the ink,
+    /// and drops the journals of those that never got that far. Does nothing
+    /// when there is no journal, as after every save that ended.
+    private func finishInterruptedSaves() {
+        guard !libraryLoadFailed else { return }
+        let fm = FileManager.default
+        for name in (try? fm.contentsOfDirectory(atPath: rootURL.path)) ?? []
+        where name.hasPrefix("saving-") && name.hasSuffix(".json") {
+            guard let data = try? Data(contentsOf: rootURL.appendingPathComponent(name)),
+                  let journal = try? JSONDecoder().decode(SaveJournal.self, from: data),
+                  journalURL(for: journal.note).lastPathComponent == name else {
+                logLine("Ruled: \(name) couldn't be read; left it in place")
+                continue
+            }
+            let id = journal.note
+            guard let i = index.notes.firstIndex(where: { $0.id == id }) else {
+                if loadedCleanly { try? fm.removeItem(at: journalURL(for: id)) } // the note was deleted
+                continue
+            }
+            do {
+                if let ink = journal.ink, try Self.fingerprint(of: drawingURL(for: id)) != ink {
+                    try fm.removeItem(at: journalURL(for: id))
+                    continue
+                }
+                openJournals[id] = journal
+                if let pages = journal.pages, let before = journal.pagesBefore,
+                   index.notes[i].pageCount == before.count, index.notes[i].pdfPageMap == before.pdfPageMap {
+                    index.notes[i].pages = pages
+                    libraryFile.withLock { file in
+                        file.index = index
+                        file.isBehind = true
+                    }
+                }
+                try finish(journal)
+                NSLog("Ruled: finished a note's save that was cut short")
+            } catch {
+                logLine("Ruled: couldn't finish a note's interrupted save yet (\(error))")
+                guard openJournals[id] != nil else { continue }
+                // Show the note as it should be, and keep trying.
+                var rest = NoteSave()
+                func list<T: Decodable>(_ layer: NoteLayer) -> [T]? {
+                    guard let entry = journal.layers.first(where: { $0.layer == layer.rawValue }) else { return nil }
+                    guard let data = entry.contents else { return [] }
+                    return try? JSONDecoder().decode(LossyArray<T>.self, from: data).elements
+                }
+                rest.stickies = list(.stickies)
+                rest.textBoxes = list(.textBoxes)
+                rest.images = list(.images)
+                rest.tapes = list(.tapes)
+                rest.pages = index.notes[i].pages
+                unsavedNotes.withLockUnchecked { $0.waiting[id] = rest }
+                failingParts[id] = rest.parts
+                scheduleSaveRetry()
+            }
+        }
+    }
+
+    /// Fingerprint of a file as it is on disk; empty when there is none.
+    private static func fingerprint(of url: URL) throws -> Data {
+        do {
+            return FileContents(try Data(contentsOf: url)).fingerprint
+        } catch where isMissingFile(error) {
+            return Data()
+        }
     }
 
     /// Writes inserted pictures and copies of image files. A copy waits for
@@ -2137,7 +2322,8 @@ final class LibraryStore: ObservableObject {
         }
         let urls = ids.flatMap { [drawingURL(for: $0), pdfURL(for: $0), stickiesURL(for: $0),
                                   textBoxesURL(for: $0), imagesFolderURL(for: $0),
-                                  tapesURL(for: $0), audioFolderURL(for: $0), thumbnailURL(for: $0)] }
+                                  tapesURL(for: $0), audioFolderURL(for: $0), thumbnailURL(for: $0),
+                                  journalURL(for: $0)] }
         // A duplicate or merge already under way may still be copying these
         // notes' files on the work queue: remove them only after it (the
         // queue is serial), and then through the io queue: a save writes

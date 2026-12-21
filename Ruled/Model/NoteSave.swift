@@ -77,6 +77,9 @@ struct NoteSave {
     /// The note's ink, changed or not, when its library card may look
     /// different and has to be drawn again.
     var cardInk: PKDrawing?
+    /// One edit changed several of these parts (a page inserted, space
+    /// added), so they have to reach the disk together or not at all.
+    var isLinked = false
     /// When the note was last edited; nil when nothing here counts as an
     /// edit (peeled tape, a bookmark), so the note keeps its date.
     var edited: Date?
@@ -133,7 +136,31 @@ struct NoteSave {
         all.tapes = tapes ?? older.tapes
         all.imageFiles = older.imageFiles.merging(imageFiles) { _, new in new }
         all.cardInk = cardInk ?? older.cardInk
+        all.isLinked = isLinked || older.isLinked
         all.edited = edited ?? older.edited
         return all
     }
+}
+
+/// Kept beside library.json, as `saving-<note id>.json`, while linked parts of
+/// a note are written: what goes with the new ink, so that a save cut short
+/// after the ink can be finished at the next launch. If the ink on disk isn't
+/// the one named here, the save never got that far and the note is still
+/// whole as it was. Builds that don't know the file ignore it.
+struct SaveJournal: Codable {
+    struct Layer: Codable {
+        var layer: String
+        /// Fingerprints of the file before and after the save (empty: no file).
+        var before: Data
+        var after: Data
+        /// The file's new contents; nil when it goes.
+        var contents: Data?
+    }
+
+    var note: UUID
+    /// Fingerprint of the new ink; nil when the ink didn't change.
+    var ink: Data?
+    var pagesBefore: NotePages?
+    var pages: NotePages?
+    var layers: [Layer]
 }

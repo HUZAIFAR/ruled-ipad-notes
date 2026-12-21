@@ -33,6 +33,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private var isApplyingInternalChange = false
     /// What changed since the last save; only those parts are written.
     private var unsaved: NoteParts = []
+    /// One edit changed several of them, so they are written as one.
+    private var unsavedIsLinked = false
     /// When the last change among them was made that counts as an edit.
     private var lastUnsavedEdit: Date?
     /// Image files that go with the next save, by file name.
@@ -752,6 +754,13 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         var images: [PageImage]?
         var tapes: [TapeStrip]?
         var bookmarks: Set<Int>?
+
+        /// Whether it changes parts that are saved separately.
+        var isLinked: Bool {
+            let parts = [drawing != nil, pages != nil || bookmarks != nil, stickies != nil,
+                         textBoxes != nil, images != nil, tapes != nil]
+            return parts.filter { $0 }.count > 1
+        }
     }
 
     private var currentPages: PageState {
@@ -869,6 +878,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     }
 
     private func apply(_ edit: NoteEdit) {
+        if edit.isLinked { unsavedIsLinked = true }
         if let pages = edit.pages {
             if pages.count != model.pageCount {
                 model.pageCount = pages.count
@@ -1571,6 +1581,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         if parts.contains(.tapes) { save.tapes = tapeOverlay.strips }
         save.imageFiles = newImageFiles
         newImageFiles = [:]
+        save.isLinked = unsavedIsLinked
+        unsavedIsLinked = false
         save.edited = lastUnsavedEdit
         lastUnsavedEdit = nil
         // The library card shows the first page.
