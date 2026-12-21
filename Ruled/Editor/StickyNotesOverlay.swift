@@ -125,6 +125,7 @@ final class StickyNotesOverlay: UIView {
         if textSessionBefore != nil { textSessionBefore = newNotes }  // later edits undo back to this state
         notes = newNotes
         syncViews()
+        restack()
         isApplyingExternalState = false
         layoutNotes()
     }
@@ -308,6 +309,31 @@ final class StickyNotesOverlay: UIView {
     private func bringToFront(_ id: UUID) {
         activeNoteID = id
         if let v = views[id] { bringSubviewToFront(v) }
+        if raise(id) { onChange?(notes, nil) }
+    }
+
+    /// Puts a note on top in the saved order as well when it overlaps one that
+    /// is above it there, so exports and the next opening match the screen.
+    /// Returns whether the order changed.
+    private func raise(_ id: UUID) -> Bool {
+        guard let i = notes.firstIndex(where: { $0.id == id }) else { return false }
+        let frame = coveredFrame(of: notes[i])
+        guard notes[(i + 1)...].contains(where: {
+            $0.pageIndex == notes[i].pageIndex && coveredFrame(of: $0).intersects(frame)
+        }) else { return false }
+        notes = notes.raising(id)
+        textSessionBefore = textSessionBefore?.raising(id)  // not an edit of its own
+        return true
+    }
+
+    private func coveredFrame(of note: StickyNote) -> CGRect {
+        note.isCollapsed ? CGRect(origin: CGPoint(x: note.x, y: note.y), size: note.pillSize) : shownFrame(of: note)
+    }
+
+    /// Puts the views in the order of the notes, the one being edited on top.
+    private func restack() {
+        for note in notes { views[note.id].map(bringSubviewToFront) }
+        views.values.first { $0.isEditingText }.map(bringSubviewToFront)
     }
 
     private func toggleCollapse(_ id: UUID) {
@@ -355,6 +381,8 @@ final class StickyNotesOverlay: UIView {
         guard let before = textSessionBefore else { return }
         textSessionBefore = nil
         flushPendingChanges()
+        // It may have grown over another note, unless that one is in front by now.
+        if let id = textSessionID, let view = views[id], subviews.last === view, raise(id) { onChange?(notes, nil) }
         reportUndoable(from: before, "Edit Sticky Note")
     }
 
@@ -396,6 +424,7 @@ final class StickyNotesOverlay: UIView {
         notes[i].modified = Date()
         layoutNotes()
         if ended {
+            _ = raise(id)
             onChange?(notes, "Move Sticky Note")
             if let before = gestureBefore { reportUndoable(from: before, "Move Sticky Note") }
             gestureBefore = nil
@@ -435,6 +464,7 @@ final class StickyNotesOverlay: UIView {
         }
         layoutNotes()
         if ended {
+            _ = raise(id)
             onChange?(notes, "Resize Sticky Note")
             if let before = gestureBefore { reportUndoable(from: before, "Resize Sticky Note") }
             gestureBefore = nil

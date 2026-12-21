@@ -179,6 +179,14 @@ final class OverlayTextField: UITextField {
     }
 }
 
+extension Array where Element: Identifiable {
+    /// With `id` last: items are drawn, saved and exported in array order, so
+    /// the last one is on top.
+    func raising(_ id: Element.ID) -> [Element] {
+        filter { $0.id != id } + filter { $0.id == id }
+    }
+}
+
 /// Actions that move or resize an item in steps, for VoiceOver and Switch
 /// Control, where it can't be dragged. Distances are in screen points.
 enum OverlayAccessibility {

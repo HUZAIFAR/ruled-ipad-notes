@@ -332,6 +332,7 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         // undo and old files don't bring one back.
         boxes = newBoxes.filter { $0.id == activeID || !Self.isBlank($0) }
         syncViews()
+        restack()
         if activeID == nil { session = nil }  // the next box's session starts from its own state
         isApplyingExternalState = false
         layoutBoxes()
@@ -364,6 +365,7 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         endEditing(true)
         isEndingEditing = false
         flushPendingChanges()
+        if let id = activeID, raise(id) { onChange?(boxes, true) }  // it may have grown over another
         activeID = nil
         // Prune completely empty transparent boxes so accidental taps don't leave invisible ghosts.
         let before = boxes.count
@@ -461,10 +463,31 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         }
     }
 
+    /// Puts a box on top in the saved order as well when it overlaps one that
+    /// is above it there, so exports and the next opening match the screen.
+    /// Returns whether the order changed.
+    private func raise(_ id: UUID) -> Bool {
+        guard let i = boxes.firstIndex(where: { $0.id == id }) else { return false }
+        let frame = shownFrame(of: boxes[i])
+        guard boxes[(i + 1)...].contains(where: {
+            $0.pageIndex == boxes[i].pageIndex && shownFrame(of: $0).intersects(frame)
+        }) else { return false }
+        boxes = boxes.raising(id)
+        if let before = session?.before { session?.before = before.raising(id) }  // not an edit of its own
+        return true
+    }
+
+    /// Puts the views in the order of the boxes, the open one on top.
+    private func restack() {
+        for box in boxes { views[box.id].map(bringSubviewToFront) }
+        if let id = activeID { views[id].map(bringSubviewToFront) }
+    }
+
     private func activate(_ id: UUID) {
         DispatchQueue.main.async { [weak self] in self?.revealEditingBox() }
         if activeID != id {
             endSession()
+            if raise(id) { onChange?(boxes, true) }
             beginSession(before: boxes, actionName: "Edit Text Box")
         }
         activeID = id
