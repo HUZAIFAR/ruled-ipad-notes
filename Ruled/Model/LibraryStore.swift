@@ -1123,8 +1123,11 @@ final class LibraryStore: ObservableObject {
         guard !isUnreadable(.images, of: id),
               let fileURL = safeChildURL(in: imagesFolderURL(for: id), fileName: fileName) else { return }
         beginWork()
-        saveQueue.async { [self] in // after the note's saves, which may still copy it
-            ioQueue.sync { try? FileManager.default.removeItem(at: fileURL) }
+        saveQueue.async { [self] in // after the note's saves
+            // While one of those is still to land, the image list on disk may
+            // name the file, or a page's copy of it may not be made yet. A
+            // file left over costs only space.
+            if !hasUnsavedChanges(id) { ioQueue.sync { try? FileManager.default.removeItem(at: fileURL) } }
             endWork()
         }
     }
