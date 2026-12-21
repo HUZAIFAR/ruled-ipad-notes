@@ -33,9 +33,9 @@ Apple's privacy-manifest and export-compliance documentation as of December 2026
 
 ## Must do before submitting
 
-1. **Privacy policy URL (guideline 5.1.1(i)).** App Store Connect requires one, and the guideline also requires a link *inside the app* "in an easily accessible manner". Ruled has none yet. This needs a hosted page and a code change (for example a "Privacy Policy" link in the library's menu and in the Live panel). A short draft is under "Privacy policy outline" below.
+1. **Privacy policy URL (guideline 5.1.1(i)).** The policy is `docs/PRIVACY.md`, and the library's ••• menu links to it (`RuledLinks.privacyPolicy`). **Push the repository before submitting**, or both links lead nowhere, and enter the same address in App Store Connect.
 2. **Third-party AI disclosure and consent for Live to Computer (5.1.2(i)).** See "Guideline risks". This needs a code change.
-3. **The private PencilKit calls (2.5.1).** Decide which option to take (see below). This is the most likely cause of a rejection.
+3. **The private PencilKit calls (2.5.1): done.** Release builds leave them out (see below). Before each upload, check that `strings -a Ruled.app/Ruled | grep -E 'PKAttachmentView|PKSelectionGestureView|_initializeRecognition'` prints nothing.
 4. **Companion link.** `LiveShareService.companionRepoURL` points at this source repository on GitHub. Point it at a page made for App Store users: a product page, or a releases repository with plain install steps. Without that, a reviewer who taps "Get Ruled Live for Mac & Windows" lands on an iPad project's source code. The README already plans for this.
 5. **Screenshots and metadata:** App Store Connect requires iPad screenshots (check its current size list; it asks for the largest iPad display). Keep competitor names (CollaNote, Claude Code, Codex, Antigravity) out of the app name, subtitle and keywords (2.3.7). Describing compatibility in the description is fine.
 6. **Signing:** archive with your paid team (the personal team can't upload). `DEVELOPMENT_TEAM` stays blank in the repo because the repo is public: set it locally in Xcode when archiving.
@@ -44,7 +44,7 @@ Apple's privacy-manifest and export-compliance documentation as of December 2026
 
 | Decision | Options | Recommendation |
 |---|---|---|
-| Private PencilKit calls | (a) keep as is; (b) compile them out of App Store builds; (c) restructure to avoid the cost | **(b) for the first submission**, with (c) as follow-up work. Details below. |
+| Private PencilKit calls | (a) keep as is; (b) compile them out of App Store builds; (c) restructure to avoid the cost | **Decided: (b).** `RULED_PRIVATE_PENCILKIT` is set in Debug only. (c) is possible follow-up work. |
 | Live disclosure | (a) a one-time consent sheet before the first connection; (b) rely on the local-network prompt text and the review notes | **(a).** The guideline now names "third-party AI" explicitly. |
 | Export compliance | `NO` (exempt: only OS-provided TLS, plus SHA-256 used as a fingerprint) | Keep `NO`. Whether you also owe BIS an annual self-classification report for mass-market software isn't settled here. Since 2021 most mass-market items are exempt from it, but confirm for your situation (bis.gov, "annual self-classification"). |
 | Privacy label | "Data Not Collected" | **Yes**, with the reasoning below. |
@@ -53,9 +53,11 @@ Apple's privacy-manifest and export-compliance documentation as of December 2026
 
 ## Guideline risks
 
-### 2.5.1 Public APIs only: private PencilKit calls (high risk)
+### 2.5.1 Public APIs only: private PencilKit calls (resolved for Release builds)
 
-**What the code does**
+Option 2 below is in place: only Debug builds, for sideloading, contain these calls. The rest of this section is the reasoning.
+
+**What the code does (Debug builds)**
 
 - `Ruled/Editor/HandwritingRecognition.swift` looks up the private class `PKAttachmentView` with `NSClassFromString`. It then replaces three private methods with no-ops using `class_getInstanceMethod` and `method_setImplementation`:
   - `_initializeRecognitionForDrawingIfNecessary:`
@@ -156,17 +158,6 @@ Recommend **Data Not Collected**. Apple defines "collect" as transmitting data o
 - Exports go wherever the user sends them through the system share sheet.
 
 What the user's own AI assistant does on their computer is outside the app. It's disclosed in the app (see 5.1.2(i)), not on the label. If you later add crash reporting, analytics, accounts or a hosted companion, revisit the label and the manifest's `NSPrivacyCollectedDataTypes`.
-
-## Privacy policy outline
-
-- **What Ruled stores:** notes, PDFs, images and recordings, on the iPad only. They're included in the iPad's own backups.
-- **What Ruled sends:**
-  - nothing to the developer;
-  - with Live to Computer on, the shared notes go to the user's paired computer over the local network;
-  - AI tools on that computer are governed by their own providers' policies.
-- **Permissions:** the microphone (audio notes) and local network (Live). Photos are picked through the system picker.
-- **Deletion:** deleting a note or the app removes the data. "Forget This Mac" ends sharing, and deleting the files on the computer removes the copies there.
-- **Contact:** a support email.
 
 ## Export compliance
 
