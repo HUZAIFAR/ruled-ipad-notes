@@ -18,13 +18,6 @@ enum PageImageLoader {
         return thumbnail(of: source, maxPixelSize: maxPixelSize)
     }
 
-    static func downsampledCGImage(data: Data, maxPixelSize: Int) -> CGImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
-            return nil
-        }
-        return thumbnail(of: source, maxPixelSize: maxPixelSize)
-    }
-
     private static func thumbnail(of source: CGImageSource, maxPixelSize: Int) -> CGImage? {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -35,16 +28,9 @@ enum PageImageLoader {
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
-    /// For inserting a picked photo: decode the picker's file (from
-    /// `NSItemProvider.loadFileRepresentation`) directly to an upright image no
-    /// larger than 2048 px, at scale 1, without decoding the full photo first.
-    static func imageForInsert(fileAt url: URL) -> UIImage? {
-        downsampledCGImage(at: url, maxPixelSize: Int(maxPixelSize)).map { UIImage(cgImage: $0) }
-    }
-
     /// Returns an upright (`.up`) image whose longest side is at most `maxPixelSize`
     /// pixels. Returns `image` itself when it already is, so this is free for
-    /// images that came through `imageForInsert(fileAt:)` or from disk.
+    /// images scaled when they were picked or read from disk.
     static func normalized(_ image: UIImage, maxPixelSize: CGFloat = maxPixelSize) -> UIImage {
         let pixelW = image.cgImage.map { CGFloat($0.width) } ?? image.size.width * image.scale
         let pixelH = image.cgImage.map { CGFloat($0.height) } ?? image.size.height * image.scale
