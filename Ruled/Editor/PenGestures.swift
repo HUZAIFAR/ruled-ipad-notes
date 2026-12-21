@@ -141,11 +141,18 @@ enum PenGestures {
             .map { $0.location.applying(candidate.transform) }
         // The shape is checked first, without looking at any other stroke.
         guard let shape = ScribbleCore.shape(of: raw, zoomScale: zoomScale) else { return nil }
-        let reach = shape.reach
+        // Every stroke near it: those it may erase, and any shape around it.
+        let context = shape.context, reach = shape.reach
         var targets: [ScribbleTarget] = []
+        var underIt = 0
         for (index, stroke) in existing.enumerated() {
             let bounds = stroke.renderBounds
-            guard !bounds.isNull, bounds.intersects(reach) else { continue }
+            guard !bounds.isNull, bounds.intersects(context) else { continue }
+            if bounds.intersects(reach) {
+                underIt += 1
+                // So much ink under one stroke is never a mistake to erase.
+                if underIt > ScribbleCore.maxNearby { return nil }
+            }
             let path = stroke.path
             // About 80 points along the curve.
             let step = max(0.05, CGFloat(max(path.count - 1, 1)) / 80)
@@ -506,6 +513,8 @@ struct ScribbleTarget {
 /// The geometry of Scribble to Erase, free of PencilKit so it can be tested
 /// offline. Lengths are in drawing points; thresholds are screen points
 /// divided by the zoom scale, so the gesture feels the same at any zoom.
+/// Erasing writing by mistake is far worse than a scribble that doesn't
+/// erase, so whenever it is unsure it erases nothing at all.
 ///
 /// A scribble is a stroke that sweeps back and forth over the same place
 /// many times: at least 6 reversals along the direction it mostly travels
@@ -513,20 +522,41 @@ struct ScribbleTarget {
 /// more than 1.5 times that length of drift sideways, and a path at least
 /// three times as long as its diagonal. Writing moves on as it goes (m, w, e
 /// and zigzags turn back only a little each time, or drift along the line
-/// far more than they sweep), so it doesn't qualify.
+/// far more than they sweep), so it doesn't qualify. Writing runs sideways,
+/// so sweeps closer to vertical may drift only 0.6 times their length: tall
+/// cursive (llll, little, tell), springs and zigzags drawn along a line
+/// don't count.
 ///
-/// A stroke is erased only if it is no bigger than the scribble, mostly
-/// (60%) under it, crossed by it at least twice, and doesn't itself enclose
-/// the scribble (a box being shaded, a checkbox being filled). The strokes
-/// erased must also fill a fair part (20%) of the scribble's box: cursive
-/// loops written through a small mark don't scratch it out. Highlighter
-/// strokes are never erased. Dots fully under the scribble go with the rest.
+/// A stroke is a candidate if it is no bigger than the scribble, mostly
+/// (60%) under the ground the sweeps went over (the hull of each two
+/// successive sweeps) and crossed at least twice. Dots wholly under it, and
+/// strokes wholly under it among the crossed ones but running with the
+/// sweeps (a t's bar, the stroke across 大), go with the rest. It then
+/// erases nothing at all when:
+/// - more than 12 strokes would go, or 150 strokes are under it (a page or
+///   a paragraph is not a mistake);
+/// - a crossed stroke itself sweeps back and forth (4 reversals or more): a
+///   second pass of shading;
+/// - the strokes don't span at least half of it both along and across its
+///   sweeps: it is much bigger than they are (a mark under tall writing, a
+///   label under a resistor, the sides of a box it is filling);
+/// - it fills a shape in, labels and ticks inside it included: a stroke
+///   whose hull holds 80% of it, a closed outline (box, circle, triangle, o)
+///   holding 30% of it, or walls (long, fairly straight strokes: the sides
+///   of a box or triangle drawn stroke by stroke) ringing 40% of it, when it
+///   covers at least 35% of that shape.
+/// Highlighter strokes are never erased, and a highlighter scribble never
+/// erases.
 enum ScribbleCore {
     struct Shape {
         let points: [CGPoint]
         let bounds: CGRect
         /// Convex hull of the scribble's points.
         let hull: [CGPoint]
+        /// Convex hulls of each two successive sweeps: the ground it went over.
+        let bands: [[CGPoint]]
+        /// Unit vector along its sweeps.
+        let axis: CGPoint
         let zoomScale: CGFloat
 
         /// Where strokes it may erase can be.
@@ -534,26 +564,70 @@ enum ScribbleCore {
             let pad = ScribbleCore.padding / zoomScale
             return bounds.insetBy(dx: -pad, dy: -pad)
         }
+
+        /// Where strokes that decide whether it erases can be (a shape it is
+        /// filling in): pass every stroke that meets this.
+        var context: CGRect {
+            let pad = max(ScribbleCore.contextPadding / zoomScale, 0.25 * max(bounds.width, bounds.height))
+            return bounds.insetBy(dx: -pad, dy: -pad)
+        }
+
+        /// Under the ground its sweeps went over, or within `padding` of it.
+        func covers(_ p: CGPoint, padding: CGFloat) -> Bool {
+            guard bounds.insetBy(dx: -padding, dy: -padding).contains(p) else { return false }
+            return bands.contains { ScribbleCore.isInside(p, hull: $0, padding: padding) }
+        }
     }
 
     static let minReversals = 6
-    static let minLongSweeps = 6
+    /// A stroke under the scribble with this many reversals is shading.
+    static let shadingReversals = 4
     static let longSweepFraction: CGFloat = 0.5
     static let minDensity: CGFloat = 3
     static let minUnderFraction = 0.6
-    static let minCoveredFraction: CGFloat = 0.2
     /// Sideways drift allowed, as a multiple of the sweep length.
     static let maxDriftRatio: CGFloat = 1.5
-    static let maxEnclosedFraction = 0.8
+    /// The same for sweeps closer to vertical than horizontal.
+    static let maxUprightDriftRatio: CGFloat = 0.6
     static let minCrossings = 2
+    /// The most strokes one scribble erases; over this it erases none.
+    static let maxErased = 12
+    /// The most strokes that may meet its reach; over this it erases none.
+    static let maxNearby = 150
+    /// How much of the scribble the erased strokes must span, along its
+    /// sweeps and across them.
+    static let minAlongCoverage: CGFloat = 0.5
+    static let minAcrossCoverage: CGFloat = 0.5
+    /// Filling a shape in: the part of the scribble inside a stroke's hull,
+    /// a closed outline, or a ring of strokes, and how much of the shape it
+    /// covers.
+    static let maxEnclosedFraction = 0.8
+    static let minInsideOutline = 0.3
+    static let minRingedFraction = 0.4
+    static let minFilledArea: CGFloat = 0.35
+    /// An outline's ends meet within this part of its size, and it is no
+    /// longer than this times its hull's perimeter (it goes round once).
+    static let maxOutlineGap: CGFloat = 0.3
+    static let maxOutlineLength: CGFloat = 1.25
+    /// A wall of a ring is at least this part of the scribble's size, and
+    /// its path at most this times its diagonal.
+    static let minWallSize: CGFloat = 0.4
+    static let maxWallCurl: CGFloat = 1.6
+    /// Screen points a wall's ends reach on, to close a corner.
+    static let wallGap: CGFloat = 2.5
+    static let rayCount = 12
+    static let maxRayMisses = 1
     /// Screen points.
     static let padding: CGFloat = 3
+    static let contextPadding: CGFloat = 12
+    static let ringMargin: CGFloat = 3
     static let minLength: CGFloat = 8
     static let minWidth: CGFloat = 6
     static let dotSize: CGFloat = 6
+    static let inkPadding: CGFloat = 1.5
 
     /// The scribble, if `raw` (a stroke's points) is shaped like one.
-    static func shape(of raw: [CGPoint], zoomScale: CGFloat) -> Shape? {
+    static func shape(of raw: [CGPoint], zoomScale: CGFloat, reversals: Int = minReversals) -> Shape? {
         let z = max(zoomScale, 0.25)
         // Evenly spaced whatever the input's sampling, so sparse points
         // measure like dense ones.
@@ -577,77 +651,222 @@ enum ScribbleCore {
               let cMin = across.min(), let cMax = across.max() else { return nil }
         let length = aMax - aMin
         let drift = cMax - cMin
-        guard length * z >= minLength, drift * z >= minWidth, drift <= maxDriftRatio * length else { return nil }
+        let maxDrift = abs(uy) > abs(ux) ? maxUprightDriftRatio : maxDriftRatio
+        guard length * z >= minLength, drift * z >= minWidth, drift <= maxDrift * length else { return nil }
 
         // Back and forth along it, over most of its length each time.
-        guard sweepsBackAndForth(along, extent: length, zoomScale: z) else { return nil }
+        guard sweepsBackAndForth(along, extent: length, zoomScale: z, reversals: reversals) else { return nil }
 
         // Over a compact area.
         let box = boundingBox(of: pts)
         let diagonal = max(hypot(box.width, box.height), 0.001)
         guard pathLength(of: pts) / diagonal >= minDensity else { return nil }
 
-        return Shape(points: pts, bounds: box, hull: convexHull(pts), zoomScale: z)
+        let hull = convexHull(pts)
+        let turns = turningPoints(along, minExcursion: max(4 / z, 0.25 * length))
+        var bands: [[CGPoint]] = []
+        if turns.count >= 3 {
+            for i in 0..<(turns.count - 2) { bands.append(convexHull(Array(pts[turns[i]...turns[i + 2]]))) }
+        }
+        return Shape(points: pts, bounds: box, hull: hull, bands: bands.isEmpty ? [hull] : bands,
+                     axis: CGPoint(x: ux, y: uy), zoomScale: z)
     }
 
-    /// At least `minReversals` reversals along one axis, with at least
-    /// `minLongSweeps` sweeps covering `longSweepFraction` of `extent`.
-    static func sweepsBackAndForth(_ values: [CGFloat], extent: CGFloat, zoomScale z: CGFloat) -> Bool {
+    /// At least `reversals` reversals along one axis, and at least as many
+    /// sweeps covering `longSweepFraction` of `extent`.
+    static func sweepsBackAndForth(_ values: [CGFloat], extent: CGFloat, zoomScale z: CGFloat,
+                                   reversals: Int = minReversals) -> Bool {
         let turns = turningPoints(values, minExcursion: max(4 / z, 0.25 * extent))
-        guard turns.count - 2 >= minReversals else { return false }
+        guard turns.count - 2 >= reversals else { return false }
         var longSweeps = 0
         for i in 1..<turns.count where abs(values[turns[i]] - values[turns[i - 1]]) >= longSweepFraction * extent {
             longSweeps += 1
         }
-        return longSweeps >= minLongSweeps
+        return longSweeps >= reversals
     }
 
     /// Indices of the targets the scribble erases, or nil for none.
+    /// `targets` should hold every stroke that meets `shape.context`.
     static func strokesToErase(under shape: Shape, among targets: [ScribbleTarget]) -> [Int]? {
         let z = shape.zoomScale
         let pad = padding / z
         let reach = shape.reach
-        var crossed: [Int] = []
-        var dots: [Int] = []
-        var covered = CGRect.null
-        for target in targets {
-            guard !target.isHighlighter, !target.points.isEmpty, !target.bounds.isNull,
-                  target.bounds.intersects(reach) else { continue }
+        let ink = targets.filter { !$0.isHighlighter && !$0.points.isEmpty && !$0.bounds.isNull }
+        guard ink.lazy.filter({ $0.bounds.intersects(reach) }).count <= maxNearby else { return nil }
+        var crossed: [ScribbleTarget] = []
+        var dots: [ScribbleTarget] = []
+        var loose: [ScribbleTarget] = []
+        for target in ink where target.bounds.intersects(reach) {
             // Never a stroke bigger than the scribble.
-            guard max(target.bounds.width, target.bounds.height) <= max(reach.width, reach.height),
-                  target.bounds.width * target.bounds.height <= reach.width * reach.height else { continue }
+            let size = boundingBox(of: target.points)
+            guard max(size.width, size.height) <= max(reach.width, reach.height),
+                  size.width * size.height <= reach.width * reach.height else { continue }
 
             let pts = downsample(densify(target.points, step: 1.5 / z), maxCount: 120)
-            let under = pts.filter { isInside($0, hull: shape.hull, padding: pad) }.count
+            let under = pts.filter { shape.covers($0, padding: pad) }.count
             guard Double(under) >= minUnderFraction * Double(pts.count) else { continue }
 
-            // A stroke around the scribble is being shaded or filled in, not scratched out.
-            let targetHull = convexHull(pts)
-            if targetHull.count >= 3 {
-                let enclosed = shape.points.filter { isInside($0, hull: targetHull, padding: 0) }.count
-                if Double(enclosed) >= maxEnclosedFraction * Double(shape.points.count) { continue }
-            }
-
-            if max(target.bounds.width, target.bounds.height) * z <= dotSize {
-                // A dot: too small to cross; erased with the rest when wholly under the scribble.
-                if under == pts.count, passes(near: target.bounds, by: shape.points, within: pad) >= 2 {
-                    dots.append(target.index)
+            if max(size.width, size.height) * z <= dotSize {
+                // A dot: too small to cross; erased with the rest when wholly
+                // under the scribble, inside the ground it swept or passed twice.
+                if under == pts.count,
+                   pts.allSatisfy({ shape.covers($0, padding: 0) }) || passes(near: target.bounds, by: shape.points, within: pad) >= 2 {
+                    dots.append(target)
                 }
-                continue
+            } else if crossings(shape.points, pts, atLeast: minCrossings) >= minCrossings {
+                crossed.append(target)
+            } else if under == pts.count {
+                loose.append(target)
             }
-            if crossings(shape.points, pts, atLeast: minCrossings) >= minCrossings {
-                crossed.append(target.index)
-                covered = covered.union(target.bounds)
-            }
+            // A page or a paragraph is never a mistake to scribble out.
+            if crossed.count + dots.count + loose.count > maxErased { return nil }
         }
         guard !crossed.isEmpty else { return nil }
-        // What it erases fills a fair part of the scribble.
-        let scribbleBox = shape.bounds
-        let overlap = covered.intersection(scribbleBox)
-        guard !overlap.isNull,
-              overlap.width * overlap.height >= minCoveredFraction * max(scribbleBox.width * scribbleBox.height, 0.001)
-        else { return nil }
-        return (crossed + dots).sorted()
+        // Strokes wholly under it but running with its sweeps (a t's bar, the
+        // stroke across 大) go with the crossed ones they sit among.
+        let among = crossed.reduce(CGRect.null) { $0.union(boundingBox(of: $1.points)) }.insetBy(dx: -pad, dy: -pad)
+        let erased = crossed + dots + loose.filter { among.contains(boundingBox(of: $0.points)) }
+
+        // Shading over earlier shading, not scratching it out.
+        if crossed.contains(where: { isShading($0, zoomScale: z) }) { return nil }
+
+        // It is about the size of what it erases.
+        let spans = coverage(of: erased, under: shape)
+        guard spans.along >= minAlongCoverage, spans.across >= minAcrossCoverage else { return nil }
+
+        // Filling a shape in, labels and all.
+        if fillsShape(shape, ink: ink) { return nil }
+        return erased.map(\.index).sorted()
+    }
+
+    /// The target is itself shaped like a scribble, or a sparser one (4
+    /// reversals): shading.
+    static func isShading(_ target: ScribbleTarget, zoomScale: CGFloat) -> Bool {
+        target.points.count >= 12 && shape(of: target.points, zoomScale: zoomScale, reversals: shadingReversals) != nil
+    }
+
+    /// How much of the scribble's extent along its sweeps, and across them,
+    /// the strokes' ink spans (0 to 1 each).
+    static func coverage(of strokes: [ScribbleTarget], under shape: Shape) -> (along: CGFloat, across: CGFloat) {
+        let ux = shape.axis.x, uy = shape.axis.y
+        let grow = inkPadding / shape.zoomScale
+        func along(_ p: CGPoint) -> CGFloat { p.x * ux + p.y * uy }
+        func across(_ p: CGPoint) -> CGFloat { -p.x * uy + p.y * ux }
+        var alongSpans: [(CGFloat, CGFloat)] = [], acrossSpans: [(CGFloat, CGFloat)] = []
+        for stroke in strokes {
+            let pts = stroke.points
+            for i in 0..<pts.count {
+                let a = pts[i], b = pts[i > 0 ? i - 1 : i]
+                alongSpans.append((min(along(a), along(b)) - grow, max(along(a), along(b)) + grow))
+                acrossSpans.append((min(across(a), across(b)) - grow, max(across(a), across(b)) + grow))
+            }
+        }
+        let sa = shape.points.map(along), sc = shape.points.map(across)
+        return (coveredFraction(alongSpans, of: (sa.min() ?? 0, sa.max() ?? 0)),
+                coveredFraction(acrossSpans, of: (sc.min() ?? 0, sc.max() ?? 0)))
+    }
+
+    /// The scribble is filling a shape in: it lies inside a stroke's hull, a
+    /// closed outline or a ring of strokes, and covers a fair part of it.
+    static func fillsShape(_ shape: Shape, ink: [ScribbleTarget]) -> Bool {
+        let z = shape.zoomScale
+        let area = abs(polygonArea(shape.hull))
+        let n = Double(shape.points.count)
+        for target in ink where target.points.count >= 3 && target.bounds.intersects(shape.bounds) {
+            guard max(target.bounds.width, target.bounds.height) * z >= dotSize else { continue }
+            let hull = convexHull(target.points)
+            guard hull.count >= 3 else { continue }
+            let hullArea = abs(polygonArea(hull))
+            if area >= minFilledArea * hullArea,
+               Double(shape.points.filter { isInside($0, hull: hull, padding: 0) }.count) >= maxEnclosedFraction * n {
+                return true
+            }
+            if isClosedOutline(target.points, hull: hull),
+               area >= minFilledArea * abs(polygonArea(target.points)),
+               Double(shape.points.filter { isInside($0, polygon: target.points) }.count) >= minInsideOutline * n {
+                return true
+            }
+        }
+        return isRinged(shape, by: ink)
+    }
+
+    /// A side of a shape drawn stroke by stroke: at least `minSize` long and
+    /// fairly straight (a line, a corner, an arc), unlike most letters.
+    static func isWall(_ pts: [CGPoint], minSize: CGFloat) -> Bool {
+        guard pts.count >= 2 else { return false }
+        let box = boundingBox(of: pts)
+        guard max(box.width, box.height) >= minSize else { return false }
+        return pathLength(of: pts) <= maxWallCurl * hypot(box.width, box.height)
+    }
+
+    /// The stroke goes once round a closed shape: its ends meet and it is
+    /// no longer than its hull's perimeter, give or take.
+    static func isClosedOutline(_ pts: [CGPoint], hull: [CGPoint]) -> Bool {
+        guard let first = pts.first, let last = pts.last, pts.count >= 4, hull.count >= 3 else { return false }
+        let box = boundingBox(of: pts)
+        guard hypot(last.x - first.x, last.y - first.y) <= maxOutlineGap * max(box.width, box.height) else { return false }
+        return pathLength(of: pts) <= maxOutlineLength * pathLength(of: hull + [hull[0]])
+    }
+
+    /// Several strokes ring the scribble (a box or triangle drawn side by
+    /// side): rays from enough of its points meet two or more walls (long,
+    /// fairly straight strokes: sides, corners, arcs) in nearly every
+    /// direction, no farther than just past its edge, and it covers a fair
+    /// part of the ring. Other strokes (letters, a label inside the box)
+    /// don't stop the rays, so the letters around a word in a paragraph
+    /// don't ring it.
+    static func isRinged(_ shape: Shape, by ink: [ScribbleTarget]) -> Bool {
+        let ring = ringing(shape, by: ink)
+        return ring.fraction >= minRingedFraction && ring.filled
+    }
+
+    /// The part of the scribble's points that two or more strokes ring, and
+    /// whether the scribble covers `minFilledArea` of the ring's hull.
+    static func ringing(_ shape: Shape, by ink: [ScribbleTarget]) -> (fraction: Double, filled: Bool) {
+        let z = shape.zoomScale
+        let margin = ringMargin / z + 0.12 * max(shape.bounds.width, shape.bounds.height)
+        let zone = shape.bounds.insetBy(dx: -margin - 1, dy: -margin - 1)
+        let minWall = minWallSize * max(shape.bounds.width, shape.bounds.height)
+        var segments: [(CGPoint, CGPoint, Int)] = []
+        let reachOn = wallGap / z
+        for target in ink where target.bounds.intersects(zone) && isWall(target.points, minSize: minWall) {
+            // Each end reaches on a little, closing the gaps a hand leaves at corners.
+            var pts = target.points
+            pts[0] = extended(pts[1], pts[0], by: reachOn)
+            pts[pts.count - 1] = extended(pts[pts.count - 2], pts[pts.count - 1], by: reachOn)
+            for i in 1..<pts.count {
+                let a = pts[i - 1], b = pts[i]
+                if max(a.x, b.x) < zone.minX || min(a.x, b.x) > zone.maxX || max(a.y, b.y) < zone.minY || min(a.y, b.y) > zone.maxY { continue }
+                segments.append((a, b, target.index))
+            }
+        }
+        guard !segments.isEmpty else { return (0, false) }
+        let step = max(1, shape.points.count / 40)
+        let samples = stride(from: 0, to: shape.points.count, by: step).map { shape.points[$0] }
+        var ringed = 0
+        var ring = Set<Int>()
+        for p in samples {
+            var misses = 0
+            var hitBy = Set<Int>()
+            for k in 0..<rayCount {
+                let a = CGFloat(k) * 2 * .pi / CGFloat(rayCount)
+                let d = CGPoint(x: cos(a), y: sin(a))
+                let limit = exitDistance(from: p, along: d, hull: shape.hull) + margin
+                var best = limit, by = -1
+                for (s0, s1, index) in segments {
+                    if let t = rayHit(p, d, s0, s1), t <= best { best = t; by = index }
+                }
+                if by >= 0 { hitBy.insert(by) } else { misses += 1; if misses > maxRayMisses { break } }
+            }
+            if misses <= maxRayMisses, hitBy.count >= 2 {
+                ringed += 1
+                ring.formUnion(hitBy)
+            }
+        }
+        guard ringed > 0 else { return (0, false) }
+        let ringHull = convexHull(ink.filter { ring.contains($0.index) }.flatMap(\.points))
+        return (Double(ringed) / Double(samples.count),
+                abs(polygonArea(shape.hull)) >= minFilledArea * abs(polygonArea(ringHull)))
     }
 
     // MARK: Geometry
@@ -821,6 +1040,73 @@ enum ScribbleCore {
         let d1 = cross(a, b, c), d2 = cross(a, b, d)
         let d3 = cross(c, d, a), d4 = cross(c, d, b)
         return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))
+    }
+
+    /// Signed area of the polygon `pts` (shoelace).
+    static func polygonArea(_ pts: [CGPoint]) -> CGFloat {
+        guard pts.count >= 3 else { return 0 }
+        var sum: CGFloat = 0
+        for i in 0..<pts.count {
+            let a = pts[i], b = pts[(i + 1) % pts.count]
+            sum += a.x * b.y - b.x * a.y
+        }
+        return sum / 2
+    }
+
+    /// Inside the polygon `polygon` (closed from its last point to its first), even-odd.
+    static func isInside(_ p: CGPoint, polygon: [CGPoint]) -> Bool {
+        guard polygon.count >= 3 else { return false }
+        var inside = false
+        var j = polygon.count - 1
+        for i in 0..<polygon.count {
+            let a = polygon[i], b = polygon[j]
+            if (a.y > p.y) != (b.y > p.y), p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
+                inside.toggle()
+            }
+            j = i
+        }
+        return inside
+    }
+
+    /// How far along the ray from `p` in direction `d` it meets segment `a`–`b`, if it does.
+    static func rayHit(_ p: CGPoint, _ d: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat? {
+        let ex = b.x - a.x, ey = b.y - a.y
+        let denominator = d.x * ey - d.y * ex
+        guard abs(denominator) > 1e-9 else { return nil }
+        let wx = a.x - p.x, wy = a.y - p.y
+        let t = (wx * ey - wy * ex) / denominator
+        let s = (wx * d.y - wy * d.x) / denominator
+        return t >= 0 && s >= 0 && s <= 1 ? t : nil
+    }
+
+    /// How far the ray from `p` (inside the convex `hull`) in direction `d` runs before leaving it.
+    static func exitDistance(from p: CGPoint, along d: CGPoint, hull: [CGPoint]) -> CGFloat {
+        var far: CGFloat = 0
+        for i in 0..<hull.count {
+            if let t = rayHit(p, d, hull[i], hull[(i + 1) % hull.count]) { far = max(far, t) }
+        }
+        return far
+    }
+
+    /// `b` moved `distance` farther from `a`, along the line from `a` to `b`.
+    static func extended(_ a: CGPoint, _ b: CGPoint, by distance: CGFloat) -> CGPoint {
+        let length = hypot(b.x - a.x, b.y - a.y)
+        guard length > 0.0001 else { return b }
+        return CGPoint(x: b.x + (b.x - a.x) / length * distance, y: b.y + (b.y - a.y) / length * distance)
+    }
+
+    /// The part of `range` covered by the union of `spans`.
+    static func coveredFraction(_ spans: [(CGFloat, CGFloat)], of range: (CGFloat, CGFloat)) -> CGFloat {
+        let width = range.1 - range.0
+        guard width > 0 else { return 1 }
+        var covered: CGFloat = 0
+        var end = range.0
+        for (lo, hi) in spans.sorted(by: { $0.0 < $1.0 }) {
+            let a = max(lo, end), b = min(hi, range.1)
+            if b > a { covered += b - a }
+            end = max(end, min(hi, range.1))
+        }
+        return covered / width
     }
 
     /// How many separate times the scribble passes within `within` of `rect`.

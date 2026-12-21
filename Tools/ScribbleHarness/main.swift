@@ -937,7 +937,7 @@ func run(_ scene: Scene, zoom z: CGFloat, seed: UInt64) -> Set<Int>? {
     let raw = drawing(scene.candidate, zoom: z, step: sampleStep, &rng)
     if scene.candidateIsHighlighter { return nil } // the adaptor refuses highlighter scribbles
     guard let shape = ScribbleCore.shape(of: raw, zoomScale: z) else { return nil }
-    let nearby = targets(of: scene, zoom: z, step: sampleStep, &rng).filter { $0.bounds.intersects(shape.reach) }
+    let nearby = targets(of: scene, zoom: z, step: sampleStep, &rng).filter { $0.bounds.intersects(shape.context) }
     return ScribbleCore.strokesToErase(under: shape, among: nearby).map(Set.init)
 }
 
@@ -997,6 +997,49 @@ for c in categories {
 print(String(format: "%.1f s", Date().timeIntervalSince(started)))
 print(failures == 0 ? "ALL PASS" : "\(failures) FAILURES in \(failed.count) scenes")
 
+// MARGINS=1 prints, for every scene a scribble is detected in (zoom 1, 1 pt
+// samples, every seed), how close each rule came: the erased candidates'
+// coverage along/across (rule: both >= 0.5), and the fill evidence: the most
+// of the scribble inside one stroke's hull (>= 0.8) or one closed outline
+// (>= 0.3), and the part ringed by strokes (>= 0.4), each where the scribble
+// covers enough of that shape.
+if ProcessInfo.processInfo.environment["MARGINS"] != nil {
+    func r(_ v: Double) -> String { String(format: "%.2f", v) }
+    print("\nscene" + String(repeating: " ", count: 51) + "seed shape cand  along across  hull outline ring  verdict")
+    for (j, scene) in all.enumerated() {
+        for (s, seed) in seeds.enumerated() {
+            let variant = sceneSets[s][j]
+            var rng = Rng(state: seed &+ 2 &* 977)
+            let raw = drawing(variant.candidate, zoom: 1, step: 1, &rng)
+            guard !variant.candidateIsHighlighter, let shape = ScribbleCore.shape(of: raw, zoomScale: 1) else {
+                print(scene.name.padding(toLength: 56, withPad: " ", startingAt: 0) + " \(seed)    no"); continue
+            }
+            let nearby = targets(of: variant, zoom: 1, step: 1, &rng).filter { $0.bounds.intersects(shape.context) && !$0.isHighlighter }
+            let cand = nearby.filter { t in
+                t.bounds.intersects(shape.reach)
+                    && Double(t.points.filter { shape.covers($0, padding: 3) }.count) >= 0.6 * Double(t.points.count)
+            }
+            let cov = ScribbleCore.coverage(of: cand, under: shape)
+            let area = abs(ScribbleCore.polygonArea(shape.hull))
+            var hullMax = 0.0, outlineMax = 0.0
+            for t in nearby where t.points.count >= 3 {
+                let h = ScribbleCore.convexHull(t.points)
+                guard h.count >= 3 else { continue }
+                let n = Double(shape.points.count)
+                if area >= 0.35 * abs(ScribbleCore.polygonArea(h)) {
+                    hullMax = max(hullMax, Double(shape.points.filter { ScribbleCore.isInside($0, hull: h, padding: 0) }.count) / n)
+                }
+                if ScribbleCore.isClosedOutline(t.points, hull: h), area >= 0.35 * abs(ScribbleCore.polygonArea(t.points)) {
+                    outlineMax = max(outlineMax, Double(shape.points.filter { ScribbleCore.isInside($0, polygon: t.points) }.count) / n)
+                }
+            }
+            let ring = ScribbleCore.ringing(shape, by: nearby)
+            let verdict = ScribbleCore.strokesToErase(under: shape, among: nearby).map { "erase \($0.count)" } ?? "none"
+            print(scene.name.padding(toLength: 56, withPad: " ", startingAt: 0) + " \(seed)    yes   \(String(cand.count).padding(toLength: 4, withPad: " ", startingAt: 0)) \(r(Double(cov.along)))  \(r(Double(cov.across)))    \(r(hullMax))  \(r(outlineMax))   \(r(ring.fraction))\(ring.filled ? "*" : " ") \(verdict)")
+        }
+    }
+}
+
 // Debug: DEBUG_SCENE="name" (DEBUG_SEED=1…3, default all; DEBUG_STEP=1, 3 or 6
 // screen pt between samples, default 1) prints why it erased what it did.
 if let name = ProcessInfo.processInfo.environment["DEBUG_SCENE"], let j = all.firstIndex(where: { $0.name == name }) {
@@ -1031,12 +1074,16 @@ if let name = ProcessInfo.processInfo.environment["DEBUG_SCENE"], let j = all.fi
         let tg = targets(of: scene, zoom: z, step: step, &rng)
         for t in tg where t.bounds.intersects(shape.reach) {
             let tp = t.points
-            let under = tp.filter { ScribbleCore.isInside($0, hull: shape.hull, padding: 3 / z) }.count
+            let under = tp.filter { shape.covers($0, padding: 3 / z) }.count
             let th = ScribbleCore.convexHull(tp)
             let enc = shape.points.filter { ScribbleCore.isInside($0, hull: th, padding: 0) }.count
             print("  ink \(t.index): under \(under)/\(tp.count) enclosed \(enc)/\(shape.points.count) crossings \(ScribbleCore.crossings(shape.points, tp, atLeast: 99)) size \(t.bounds.width * z)x\(t.bounds.height * z) reach \(shape.reach.width * z)x\(shape.reach.height * z)")
         }
-        let nearby = tg.filter { $0.bounds.intersects(shape.reach) }
+        let nearby = tg.filter { $0.bounds.intersects(shape.context) }
+        let cand = nearby.filter { t in t.bounds.intersects(shape.reach) && t.points.filter { shape.covers($0, padding: 3 / z) }.count * 10 >= t.points.count * 6 }
+        let cov = ScribbleCore.coverage(of: cand, under: shape)
+        print("  axis \(shape.axis) bands \(shape.bands.count) coverage of the 60%-under strokes \(cand.map(\.index)): along \(cov.along) across \(cov.across)")
+        print("  shading: \(cand.filter { ScribbleCore.isShading($0, zoomScale: z) }.map(\.index)) fills: \(ScribbleCore.fillsShape(shape, ink: nearby)) ringing: \(ScribbleCore.ringing(shape, by: nearby))")
         print("  erased: \(ScribbleCore.strokesToErase(under: shape, among: nearby) ?? [])")
     } }
 }
