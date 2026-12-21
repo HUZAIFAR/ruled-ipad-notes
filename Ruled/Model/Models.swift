@@ -136,7 +136,9 @@ extension NoteMeta {
         }
         // Entry by entry too: a damaged entry is skipped, not every bookmark.
         let rawBookmarks = c.lenient(LenientPageSet.self, forKey: .bookmarkedPages, in: decoder)?.pages ?? []
-        bookmarkedPages = rawBookmarks.filter { $0 < pageCount }
+        // The editor always shows a page past the ones counted here, and that
+        // one can be bookmarked too: only a page no note can have is damage.
+        bookmarkedPages = rawBookmarks.filter { $0 < PageLayout.maxPages }
         if bookmarkedPages.count != rawBookmarks.count { decoder.noteDamage() }
     }
 }
