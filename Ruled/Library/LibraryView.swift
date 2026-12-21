@@ -407,9 +407,18 @@ struct FolderView: View {
 
     @State private var fold: CGRect?
 
+    @Environment(\.horizontalSizeClass) private var widthClass
+
+    /// Tighter in a narrow window, where two cards still fit side by side at 320 pt.
+    private var grid: (padding: CGFloat, minimum: CGFloat, spacing: CGFloat) {
+        widthClass == .compact ? (20, 131, 18) : (28, 150, 26)
+    }
+
     private var columns: [GridItem] {
-        guard let fold else { return [GridItem(.adaptive(minimum: 150, maximum: 210), spacing: 26, alignment: .top)] }
-        return FoldLayout.columns(beside: fold, padding: 28, minimum: 150, maximum: 210, spacing: 26)
+        guard let fold else {
+            return [GridItem(.adaptive(minimum: grid.minimum, maximum: 210), spacing: grid.spacing, alignment: .top)]
+        }
+        return FoldLayout.columns(beside: fold, padding: grid.padding, minimum: grid.minimum, maximum: 210, spacing: grid.spacing)
     }
 
     var body: some View {
@@ -501,7 +510,7 @@ struct FolderView: View {
                     .accessibilityActions { if !merging && !selecting { moveAction(for: .note(note)) } }
                 }
             }
-            .padding(.horizontal, 28)
+            .padding(.horizontal, grid.padding)
             .padding(.top, 12)
             .readsFold(into: $fold)
             .safeAreaInset(edge: .top, spacing: 0) {
@@ -514,7 +523,7 @@ struct FolderView: View {
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 28)
+                        .padding(.horizontal, grid.padding)
                         .padding(.top, 8)
                 }
             }
