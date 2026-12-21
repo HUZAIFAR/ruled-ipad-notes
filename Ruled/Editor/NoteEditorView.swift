@@ -11,6 +11,7 @@ struct NoteEditorView: View {
     /// The page (from 1) the user asked to delete.
     @State private var pageToDelete = 1
     @State private var showPages = false
+    @State private var fold: CGRect?
     @State private var showAudio = false
     @State private var showPageBadge = false
     /// Counts the badge's flashes; each new one restarts its timer.
@@ -124,6 +125,7 @@ struct NoteEditorView: View {
         VStack(spacing: 0) {
             EditorToolbar(model: model,
                           audio: audio,
+                          fold: fold,
                           onClose: close,
                           onRename: { renameText = model.title; renaming = true },
                           onDeletePage: askToDeletePage,
@@ -172,6 +174,7 @@ struct NoteEditorView: View {
                     }
                 }
                 .padding(.horizontal, 16)
+                .padding(.leading, fold?.maxX ?? 0)
                 .padding(.bottom, 18)
                 .dynamicTypeSize(...DynamicTypeSize.accessibility2)
                 .animation(.easeInOut(duration: 0.18), value: model.statusToast)
@@ -182,12 +185,14 @@ struct NoteEditorView: View {
 
                 if let progress = model.exportProgress {
                     ExportProgressView(progress: progress) { model.exportCancellation?.cancel() }
+                        .padding(.leading, fold?.maxX ?? 0)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(Color.black.opacity(0.12))
                 }
             }
         }
         .background(Color(uiColor: PaperRenderer.deskColor))
+        .readsFold(into: $fold)
         .preferredColorScheme(.light)
         .statusBarHidden(false)
         .onChange(of: model.currentPage) { flashPageBadge() }

@@ -8,6 +8,8 @@ extension Color {
 struct EditorToolbar: View {
     @ObservedObject var model: NoteEditorModel
     @ObservedObject var audio: AudioNotesController
+    /// Where an iPhone Duo's fold crosses the toolbar, which is as wide as the editor.
+    let fold: CGRect?
     let onClose: () -> Void
     let onRename: () -> Void
     let onDeletePage: () -> Void
@@ -21,16 +23,22 @@ struct EditorToolbar: View {
     @State private var barWidth: CGFloat = 0
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            singleRow(titleWidth: 160)
-            singleRow(titleWidth: 100)
-            twoRows(titleWidth: 240)
-            twoRows(titleWidth: 160)
-            // iPad mini portrait: a shorter title keeps the First/Last page
-            // arrows, which the chip-only rows below drop.
-            twoRows(titleWidth: 90)
-            narrowRows
-            narrowestRows
+        Group {
+            if let fold {
+                rows(beside: fold)
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    singleRow(titleWidth: 160)
+                    singleRow(titleWidth: 100)
+                    twoRows(titleWidth: 240)
+                    twoRows(titleWidth: 160)
+                    // iPad mini portrait: a shorter title keeps the First/Last page
+                    // arrows, which the chip-only rows below drop.
+                    twoRows(titleWidth: 90)
+                    narrowRows
+                    narrowestRows
+                }
+            }
         }
         .background(
             Color.white
@@ -82,6 +90,31 @@ struct EditorToolbar: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .frame(height: 44)
                 .padding(.bottom, 4)
+        }
+    }
+
+    /// As tall as `twoRows`, with the title and tools on one side of the fold
+    /// and the actions on the other.
+    private func rows(beside fold: CGRect) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            VStack(spacing: 0) {
+                leading(titleWidth: nil)
+                    .padding(.horizontal, 8)
+                    .padding(.leading, cornerPadding(rowTop: 0))
+                    .frame(height: 46)
+                scrollingTools
+                    .padding(.leading, cornerPadding(rowTop: 46))
+            }
+            .frame(width: fold.minX)
+            ViewThatFits(in: .horizontal) {
+                actions(pages: .buttons)
+                actions(pages: .buttons, tight: true)
+                actions(pages: .chip, tight: true)
+            }
+            .padding(.trailing, 14)
+            .frame(height: 46)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .padding(.leading, fold.width)
         }
     }
 
