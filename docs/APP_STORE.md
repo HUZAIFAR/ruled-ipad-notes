@@ -13,7 +13,7 @@ Apple's privacy-manifest and export-compliance documentation as of December 2026
 | Export compliance: `ITSAppUsesNonExemptEncryption = NO` (build setting `INFOPLIST_KEY_ITSAppUsesNonExemptEncryption`) | The built `Info.plist` has `false`. |
 | Release device builds declare only `_ruledlive._tcp`. The simulator-only test type `_ruledlive-dev._tcp` is removed by the "Strip simulator-only Bonjour type" build phase. | `plutil -p` on the Info.plist of a clean Release-iphoneos build, an incremental one and an archive. Debug builds and simulator builds keep both types. |
 | App icon: a single 1024×1024 RGB PNG with no alpha channel | `sips` |
-| iPad only (`TARGETED_DEVICE_FAMILY = 2`), all four orientations, `UIRequiresFullScreen` not set (so Split View, Slide Over and Stage Manager work), generated launch screen, category Productivity, minimum iPadOS 17.0, version 1.0 (1) | build settings and the built Info.plist |
+| iPhone and iPad (`TARGETED_DEVICE_FAMILY = "1,2"`: an iPad-only app can't be installed on iPhone Duo, and it can't be offered there without the other iPhones), all four orientations on iPad and all but upside down on iPhone, `UIRequiresFullScreen` not set (so Split View, Slide Over and Stage Manager work), generated launch screen, category Productivity, minimum iOS and iPadOS 17.0, version 1.0 (1) | build settings and the built Info.plist |
 | Nothing debug-only ships: no entitlements file; `DEBUG` and testability are set for Debug only | `project.pbxproj` |
 
 ### Notes on the manifest
@@ -34,10 +34,10 @@ Apple's privacy-manifest and export-compliance documentation as of December 2026
 ## Must do before submitting
 
 1. **Privacy policy URL (guideline 5.1.1(i)).** The policy is `docs/PRIVACY.md`, and the library's ••• menu links to it (`RuledLinks.privacyPolicy`). **Push the repository before submitting**, or both links lead nowhere, and enter the same address in App Store Connect.
-2. **Third-party AI disclosure and consent for Live to Computer (5.1.2(i)).** See "Guideline risks". This needs a code change.
+2. **Third-party AI disclosure and consent for Live to Computer (5.1.2(i)).** **Done:** Ruled asks once, before it looks for a computer or sends anything, and names who can read shared notes. Raise `LiveShareService.consentVersion` if that text changes in substance. The background is under "Guideline risks".
 3. **The private PencilKit calls (2.5.1): done.** Release builds leave them out (see below). Before each upload, check that `strings -a Ruled.app/Ruled | grep -E 'PKAttachmentView|PKSelectionGestureView|_initializeRecognition'` prints nothing.
-4. **Companion link.** `LiveShareService.companionRepoURL` points at this source repository on GitHub. Point it at a page made for App Store users: a product page, or a releases repository with plain install steps. Without that, a reviewer who taps "Get Ruled Live for Mac & Windows" lands on an iPad project's source code. The README already plans for this.
-5. **Screenshots and metadata:** App Store Connect requires iPad screenshots (check its current size list; it asks for the largest iPad display). Keep competitor names (CollaNote, Claude Code, Codex, Antigravity) out of the app name, subtitle and keywords (2.3.7). Describing compatibility in the description is fine.
+4. **Companion link.** `LiveShareService.companionRepoURL` points at this source repository on GitHub. Point it at a page made for App Store users: a product page, or a releases repository with plain install steps. Without that, a reviewer who taps "Get Ruled Live for Mac & Windows" lands on an app project's source code. The README already plans for this.
+5. **Screenshots and metadata:** App Store Connect requires iPhone and iPad screenshots (check its current size list; it asks for the largest display of each). Add iPhone Duo ones too, of both displays: they earn a badge on the product page, and every submission needs them from April 2027. Keep competitor names (CollaNote, Claude Code, Codex, Antigravity) out of the app name, subtitle and keywords (2.3.7). Describing compatibility in the description is fine.
 6. **Signing:** archive with your paid team (the personal team can't upload). `DEVELOPMENT_TEAM` stays blank in the repo because the repo is public: set it locally in Xcode when archiving.
 
 ## Decisions for you
@@ -127,7 +127,7 @@ Ruled is a complete notes app without a computer: Live to Computer is optional, 
 
   An optional, plainer local-network string: "Ruled finds Ruled Live on your Mac or PC on this network and sends it the notes you choose to share, so AI assistants you run there can read them." It hasn't been changed in `Ruled-Info.plist` yet.
 - **Photos.** Ruled uses `PHPickerViewController` only, which runs out of process and needs no photo-library permission or purpose string.
-- **Device name.** Pairing sends `UIDevice.current.name`. Since iPadOS 16 that returns a generic "iPad" unless the app has Apple's user-assigned-device-name entitlement, which Ruled doesn't.
+- **Device name.** Pairing sends `UIDevice.current.name`. Since iOS 16 that returns a generic "iPad" or "iPhone" unless the app has Apple's user-assigned-device-name entitlement, which Ruled doesn't.
 - **Background audio.** `UIBackgroundModes = [audio]` keeps a lecture recording going while the iPad is locked. Background audio is an allowed use (2.5.4). The review notes below say why it is there.
 - **One window.** `UIApplicationSupportsMultipleScenes = NO` (so two windows can't overwrite the same note). Without `UIRequiresFullScreen`, Split View, Slide Over and Stage Manager still work with one Ruled window.
 
@@ -139,17 +139,17 @@ Whether to offer it is your call. To let people save exported pages straight to 
 
 ## Suggested App Review notes
 
-> Ruled is a handwriting notes app for iPad. Everything in it works on the iPad alone: notes, PDF import and annotation, audio notes, export and sharing.
+> Ruled is a handwriting notes app for iPad and iPhone. Everything in it works on the device alone: notes, PDF import and annotation, audio notes, export and sharing.
 >
-> No Apple Pencil is needed. On an iPad where a Pencil hasn't been used in Ruled, a finger draws and two fingers scroll and zoom. The first time a Pencil is used, one finger starts to scroll instead, and Ruled says so. "Draw with Finger" in a note's ••• menu turns finger drawing on or off at any time.
+> No Apple Pencil is needed. Where a Pencil hasn't been used in Ruled, a finger draws and two fingers scroll and zoom. The first time a Pencil is used, one finger starts to scroll instead, and Ruled says so. "Draw with Finger" in a note's ••• menu turns finger drawing on or off at any time.
 >
 > **Live to Computer** (the radio-waves button in a note's toolbar) is optional and off by default. It sends the note being written, over the local Wi‑Fi, to a free companion called Ruled Live that the user installs on their own Mac or Windows PC. AI coding assistants the user runs on that computer (such as Claude Code) can then read the handwriting and help. The connection is encrypted with TLS and pinned to the computer the user paired with a 6-digit code shown on that computer. Ruled does not send notes to us or to any server. It has no accounts, no analytics and no internet traffic of its own.
 >
-> Testing without a computer: open any note and tap Live to Computer. The panel lists computers running Ruled Live on the network, or explains how to install it. A screen recording of pairing and use is attached: [link]. The companion is available at [companion URL].
+> Testing without a computer: open any note and tap Live to Computer. Ruled first explains where shared notes go and which AI assistants can read them, and asks for consent. After Continue, the panel lists computers running Ruled Live on the network, or explains how to install it. A screen recording of pairing and use is attached: [link]. The companion is available at [companion URL].
 >
-> Ruled looks for computers on the local network, and so asks for Local Network permission, only once the user opens Live to Computer. The microphone is used only for audio notes.
+> Ruled looks for computers on the local network, and so asks for Local Network permission, only once the user has agreed to that. The microphone is used only for audio notes.
 >
-> The audio background mode keeps a lecture recording going when the iPad locks.
+> The audio background mode keeps a lecture recording going when the device locks.
 
 ## Privacy "nutrition label"
 

@@ -1,6 +1,6 @@
 # Ruled
 
-A lined-paper handwriting notes app for iPad mini, inspired by Colla-style note apps.
+A lined-paper handwriting notes app for iPad and iPhone, made first for iPad mini and at home on iPhone Duo. Inspired by Colla-style note apps.
 
 ## Features
 
@@ -50,7 +50,7 @@ Until you use an Apple Pencil, a finger draws and two fingers scroll and zoom. O
 3. Plug in the iPad, select it as the run destination, and press **Run**.
 4. On the iPad, the first time only: go to **Settings › General › VPN & Device Management** and trust your developer certificate. You may also need **Settings › Privacy & Security › Developer Mode**.
 
-It needs iPadOS 17 or later.
+It needs iPadOS 17 or iOS 17 or later. On an iPhone without Apple Pencil support, draw with a finger.
 
 With a free Apple ID (a personal team), the app's signature lasts 7 days; after that it won't open until you install it again from the Mac, which renews it for another 7 days. Your notes are kept.
 
