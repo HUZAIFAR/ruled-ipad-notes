@@ -49,6 +49,13 @@ enum NoteExporter {
         var errorDescription: String? { "Couldn’t open the PDF background for export." }
     }
 
+    /// The device ran out of room, so the export couldn't be written.
+    struct OutOfSpace: LocalizedError {
+        var errorDescription: String? {
+            "There isn’t enough free space on this device for the export. Free up some space and try again."
+        }
+    }
+
     /// The result of exporting a folder.
     struct FolderExport {
         /// The top folder.
@@ -104,9 +111,25 @@ enum NoteExporter {
                          cancellation: cancellation, progress: progress)
         } catch {
             try? FileManager.default.removeItem(at: folder)
-            throw error
+            throw isOutOfSpace(error) ? OutOfSpace() : error
         }
         return url
+    }
+
+    private static func isOutOfSpace(_ error: Error) -> Bool {
+        if error is OutOfSpace { return true }
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain, ns.code == NSFileWriteOutOfSpaceError { return true }
+        if ns.domain == NSPOSIXErrorDomain, ns.code == Int(ENOSPC) || ns.code == Int(EDQUOT) { return true }
+        return (ns.userInfo[NSUnderlyingErrorKey] as? Error).map(isOutOfSpace) ?? false
+    }
+
+    /// What to throw for a PDF that was cut short while being written.
+    private static func incompleteFile(at url: URL) -> Error {
+        let folder = url.deletingLastPathComponent()
+        let free = (try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity
+        if let free, free < 64 << 20 { return OutOfSpace() }
+        return ExportError(message: "The PDF couldn’t be written completely. Try again.")
     }
 
     /// Writes one PNG per page into a fresh export folder, one page at a
@@ -168,6 +191,7 @@ enum NoteExporter {
                         }
                     }
                     if let failure { throw failure }
+                    guard !data.isEmpty else { throw ExportError(message: "Page \(index + 1) couldn’t be drawn.") }
                     let name = count == 1 ? base : "\(base) - Page \(index + 1)"
                     let url = folder.appendingPathComponent(name + ".png")
                     try data.write(to: url, options: .atomic)
@@ -177,7 +201,7 @@ enum NoteExporter {
             }
         } catch {
             try? FileManager.default.removeItem(at: folder) // no half an export (or one cancelled)
-            throw error
+            throw isOutOfSpace(error) ? OutOfSpace() : error
         }
         return urls
     }
@@ -275,6 +299,11 @@ enum NoteExporter {
                                      checkCancelled: { try cancellation?.check() }, progress: { fraction in
                 progress(pagesShare + (1 - pagesShare) * fraction)
             })
+        } catch let error as PDFChunkMerger.Damaged {
+            // A chunk changed on disk since it was checked: don't draw the
+            // note again on a disk that is failing or full.
+            NSLog("NoteExporter: %@", error.description)
+            throw incompleteFile(at: url)
         } catch let error as PDFChunkMerger.Unsupported {
             // Only for a chunk the merger doesn't understand (CoreGraphics
             // isn't known to write one) or a join past 10 GB. The note is
@@ -310,7 +339,8 @@ enum NoteExporter {
     /// returns how many it wrote: all of them, or fewer (at least one) when
     /// the app's memory has grown by more than `memoryBudget` since the
     /// first. When cancelled, stops at the next page, removes the file and
-    /// throws.
+    /// throws. The file is read back before returning: on a full disk
+    /// `writePDF(to:)` returns normally and leaves it cut short.
     @discardableResult
     private static func writePages(_ pages: Range<Int>, title: String, to url: URL,
                                    memoryBudget: Int?,
@@ -353,6 +383,18 @@ enum NoteExporter {
             try? FileManager.default.removeItem(at: url)
             throw failure ?? CancellationError()
         }
+        do {
+            try PDFChunkMerger.check(url, expectedPageCount: written)
+        } catch let error as PDFChunkMerger.Unsupported {
+            // All there, but not a file the merger reads (CoreGraphics isn't
+            // known to write one). `writePDF` knows what to do.
+            NSLog("NoteExporter: %@", error.description)
+        } catch {
+            NSLog("NoteExporter: %@", "\(error)")
+            let reported = incompleteFile(at: url)
+            try? FileManager.default.removeItem(at: url)
+            throw reported
+        }
         return written
     }
 
@@ -379,9 +421,10 @@ enum NoteExporter {
     /// left out; both are listed in the result so the caller can say so.
     /// `isIncomplete` is asked after a note's parts are loaded, to list notes
     /// with a part that couldn't be read. Throws only when nothing could be
-    /// exported at all, or `CancellationError` (leaving nothing behind) when
-    /// `cancellation` is cancelled. Each note is loaded, written and let go
-    /// before the next.
+    /// exported at all, when the device runs out of space, or
+    /// `CancellationError` when `cancellation` is cancelled (the last two
+    /// leave nothing behind). Each note is loaded, written and let go before
+    /// the next.
     static func exportFolder(_ folderID: UUID?, named name: String, index: LibraryIndex,
                              loadDrawing: (UUID) -> PKDrawing,
                              pdfURL: (UUID) -> URL? = { _ in nil },
@@ -421,8 +464,9 @@ enum NoteExporter {
 
         var result = FolderExport(url: root)
         var firstError: Error?
+        var outOfSpace = false
         var cancelled = cancellation?.isCancelled == true
-        for (i, job) in jobs.enumerated() where !cancelled {
+        for (i, job) in jobs.enumerated() where !cancelled && !outOfSpace {
             autoreleasepool {
                 if cancellation?.isCancelled == true {
                     cancelled = true
@@ -463,6 +507,8 @@ enum NoteExporter {
                     }
                 } catch is CancellationError {
                     cancelled = true
+                } catch where isOutOfSpace(error) {
+                    outOfSpace = true // the notes after it wouldn't fit either
                 } catch {
                     try? fm.removeItem(at: job.url) // no half-written PDF in the export
                     result.skipped.append(job.note.title)
@@ -473,6 +519,10 @@ enum NoteExporter {
         if cancelled || cancellation?.isCancelled == true {
             try? fm.removeItem(at: container)
             throw CancellationError()
+        }
+        if outOfSpace {
+            try? fm.removeItem(at: container)
+            throw OutOfSpace()
         }
         if let firstError, !jobs.isEmpty, result.skipped.count == jobs.count { throw firstError }
         progress(1, "")

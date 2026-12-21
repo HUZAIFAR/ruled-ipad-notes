@@ -25,6 +25,27 @@ enum PDFChunkMerger {
         var description: String { "Can't join PDF chunks: \(reason)" }
     }
 
+    /// The file is cut short or has a hole in it. The PDF context doesn't
+    /// report a failed write (a full disk), so this is the only sign of one.
+    /// Writing the note again wouldn't help, and the file must not be shared.
+    struct Damaged: Error, CustomStringConvertible {
+        let reason: String
+        var description: String { "Damaged PDF: \(reason)" }
+    }
+
+    /// Reads the structure and every object of a PDF CoreGraphics has just
+    /// written: throws `Damaged` if it isn't all there, `Unsupported` if it is
+    /// a kind of file the merger doesn't read.
+    static func check(_ url: URL, expectedPageCount: Int) throws {
+        let file = try PartFile(url: url, partIndex: 0)
+        guard file.pages.count == expectedPageCount else {
+            throw Damaged(reason: "found \(file.pages.count) pages, expected \(expectedPageCount)")
+        }
+        let data = try NSData(contentsOf: url, options: .alwaysMapped)
+        defer { withExtendedLifetime(data) {} }
+        try file.checkObjects(in: Bytes(data))
+    }
+
     /// Writes the pages of `parts`, in order, to `destination` and deletes
     /// each part once it is copied. The first part's document info (title,
     /// creator) is kept. `checkCancelled` is called between objects; whatever
@@ -172,7 +193,7 @@ enum PDFChunkMerger {
             byteCount = data.length
             let bytes = Bytes(data)
 
-            guard bytes.count > 16, bytes.starts(with: "%PDF-", at: 0) else { throw Unsupported(reason: "no PDF header") }
+            guard bytes.count > 16, bytes.starts(with: "%PDF-", at: 0) else { throw Damaged(reason: "no PDF header") }
             var p = 5
             var header = ""
             while p < min(bytes.count, 12), bytes[p] == UInt8(ascii: ".") || Bytes.isDigit(bytes[p]) {
@@ -182,12 +203,17 @@ enum PDFChunkMerger {
 
             // startxref -> xref table -> trailer.
             guard let sx = bytes.lastIndex(of: "startxref", searchingLast: 1024) else {
-                throw Unsupported(reason: "no startxref")
+                throw Damaged(reason: "no startxref")
             }
             var lexer = Lexer(bytes, at: sx + 9)
-            guard case .int(let xrefOffset)? = try? lexer.value(), xrefOffset > 0, xrefOffset < bytes.count,
-                  bytes.starts(with: "xref", at: xrefOffset) else {
-                throw Unsupported(reason: "no classic xref table")
+            guard case .int(let xrefOffset)? = try? lexer.value(), xrefOffset > 0, xrefOffset < bytes.count else {
+                throw Damaged(reason: "bad startxref")
+            }
+            guard bytes.starts(with: "xref", at: xrefOffset) else {
+                // An object there is a cross-reference stream; anything else
+                // means bytes before it are missing.
+                if Bytes.isDigit(bytes[xrefOffset]) { throw Unsupported(reason: "no classic xref table") }
+                throw Damaged(reason: "no xref table at its offset")
             }
             lexer = Lexer(bytes, at: xrefOffset + 4)
             while true {
@@ -205,7 +231,7 @@ enum PDFChunkMerger {
                     let kind = lexer.position < bytes.count ? bytes[lexer.position] : 0
                     lexer.position += 1
                     if kind == UInt8(ascii: "n") {
-                        guard offset >= 0, offset < bytes.count else { throw Unsupported(reason: "xref offset out of range") }
+                        guard offset >= 0, offset < bytes.count else { throw Damaged(reason: "xref offset out of range") }
                         if offset == 0 { unwritten.insert(number) } else { offsets[number] = offset }
                     } else if kind != UInt8(ascii: "f") {
                         throw Unsupported(reason: "bad xref entry type")
@@ -256,6 +282,19 @@ enum PDFChunkMerger {
                 }
             }
             try walk(pagesRoot, inheriting: [])
+        }
+
+        /// Throws unless every object is where the cross-reference table says.
+        func checkObjects(in bytes: Bytes) throws {
+            var unsupported: Unsupported?
+            for number in offsets.keys {
+                do {
+                    _ = try Self.object(number, offsets: offsets, bytes: bytes)
+                } catch let error as Unsupported {
+                    unsupported = error // damage found in a later object matters more
+                }
+            }
+            if let unsupported { throw unsupported }
         }
 
         /// Objects to copy, in file order (keeps related objects together).
@@ -385,10 +424,10 @@ enum PDFChunkMerger {
             guard let offset = offsets[number] else { throw Unsupported(reason: "object \(number) missing") }
             var lexer = Lexer(bytes, at: offset)
             guard case .int(number)? = try? lexer.value(), case .int? = try? lexer.value() else {
-                throw Unsupported(reason: "object \(number) not at its offset")
+                throw Damaged(reason: "object \(number) not at its offset")
             }
             lexer.skipWhitespace()
-            guard bytes.starts(with: "obj", at: lexer.position) else { throw Unsupported(reason: "object \(number) has no obj") }
+            guard bytes.starts(with: "obj", at: lexer.position) else { throw Damaged(reason: "object \(number) has no obj") }
             lexer.position += 3
             lexer.skipWhitespace()
             let start = lexer.position
@@ -396,7 +435,7 @@ enum PDFChunkMerger {
             let valueEnd = lexer.position
             lexer.skipWhitespace()
             guard bytes.starts(with: "stream", at: lexer.position) else {
-                guard bytes.starts(with: "endobj", at: lexer.position) else { throw Unsupported(reason: "object \(number) has no endobj") }
+                guard bytes.starts(with: "endobj", at: lexer.position) else { throw Damaged(reason: "object \(number) has no endobj") }
                 return (value, start..<valueEnd, nil)
             }
             var dataStart = lexer.position + 6
@@ -413,10 +452,10 @@ enum PDFChunkMerger {
                 length = n
             default: throw Unsupported(reason: "stream without length")
             }
-            guard length >= 0, dataStart + length <= bytes.count else { throw Unsupported(reason: "stream runs past the end") }
+            guard length >= 0, dataStart + length <= bytes.count else { throw Damaged(reason: "stream runs past the end") }
             var after = dataStart + length
             while after < bytes.count, Bytes.isWhitespace(bytes[after]) { after += 1 }
-            guard bytes.starts(with: "endstream", at: after) else { throw Unsupported(reason: "stream length is wrong") }
+            guard bytes.starts(with: "endstream", at: after) else { throw Damaged(reason: "stream length is wrong") }
             return (value, start..<valueEnd, dataStart..<(dataStart + length))
         }
     }
