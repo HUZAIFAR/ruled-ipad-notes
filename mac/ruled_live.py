@@ -136,8 +136,8 @@ In Ruled each note is shared with one AI coding session on this computer
   - `page-001.png`, `page-002.png`, ... are every page of the note.
   - `note.json` has the title, `session`, `pageCount`, `currentPage`, `pages` (with
     when each arrived), `ipadState` and `receivedAt`.
-- `live/` is the note used most recently, whatever its session.
-- `notes/` keeps every note that has been shared, one folder each.
+- `notes/` keeps every note that has been shared, one folder each. Read only the note
+  of your own session, or one the user names.
 
 ## Fast delta reading
 
@@ -994,6 +994,11 @@ class Library:
             os.makedirs(path, exist_ok=True)
         os.chmod(self.root, 0o700)
         write_atomic(os.path.join(self.root, "README.md"), README.encode("utf-8"))
+        # Older versions linked `live` to the latest note of any session. A session
+        # reads its own note only, so it goes. (Only ever a link, never a folder.)
+        live = os.path.join(self.root, "live")
+        if self._link_target(live) is not None:
+            self._remove_link(live)
 
     # Per-note state (page fingerprints, folder, session) lives outside ~/RuledLive.
 
@@ -1080,8 +1085,8 @@ class Library:
             self._save_state(note_id, state)
 
     def commit(self, note_id, note):
-        """Writes note.json and current-page.png, and points the note's session
-        (and `live`) at it. Returns the pages still missing."""
+        """Writes note.json and current-page.png, and points the note's session at it.
+        Returns the pages still missing."""
         with self.lock:
             state = self._load_state(note_id)
             name = self._note_folder(note_id, note["title"], state)
@@ -1144,11 +1149,10 @@ class Library:
                          (json.dumps(document, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
             self._save_state(note_id, state)
             self._point(os.path.join(self.sessions, link_name), name)
-            self._point(os.path.join(self.root, "live"), name)
             self._write_index()
             return missing
 
-    # sessions/<title> [<id8>] and live are links to note folders.
+    # sessions/<title> [<id8>] are links to note folders.
 
     def _find_session_link(self, session_id):
         suffixes = (" [%s]" % session_id[:8], " [%s]" % session_id[:13])
@@ -1181,8 +1185,7 @@ class Library:
 
     def _links(self):
         os.makedirs(self.sessions, exist_ok=True)
-        return [os.path.join(self.root, "live")] + [
-            os.path.join(self.sessions, entry) for entry in sorted(os.listdir(self.sessions))]
+        return [os.path.join(self.sessions, entry) for entry in sorted(os.listdir(self.sessions))]
 
     @staticmethod
     def _link_target(link):
@@ -1249,7 +1252,7 @@ class Library:
     def _write_index(self):
         """sessions.json: the note shared with each agent session, keyed by canonical session id."""
         sessions = {}
-        for link in self._links()[1:]:
+        for link in self._links():
             if not (os.path.islink(link) or os.path.isdir(link)):
                 continue
             try:
