@@ -96,15 +96,19 @@ struct LivePanel: View {
                 sessionPicker
                 status
                 macFooter(paired)
+                LivePrivacyLink()
             }
         } else {
             VStack(alignment: .leading, spacing: 12) {
                 macList
                 turnOff
-                Button("Turn Off Live to Computer…") { confirmTurnOff = true }
-                    .font(.footnote)
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
+                HStack(spacing: 16) {
+                    Button("Turn Off Live to Computer…") { confirmTurnOff = true }
+                        .font(.footnote)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    LivePrivacyLink()
+                }
             }
         }
     }
@@ -553,6 +557,21 @@ struct LivePanel: View {
     }
 }
 
+/// The way to the privacy policy from the consent question and the Live panel.
+/// Shows nothing until it has a page to open.
+struct LivePrivacyLink: View {
+    static let policy: URL? = nil
+
+    var body: some View {
+        if let policy = Self.policy {
+            Link("Privacy Policy", destination: policy)
+                .font(.footnote)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+    }
+}
+
 /// Asked once, before Ruled looks for a computer or sends anything: where shared
 /// notes go, and which AI assistants can read them there. Raise
 /// `LiveShareService.consentVersion` if what it says changes in substance.
@@ -565,9 +584,10 @@ struct LiveConsentView: View {
             Text("Share notes with your computer?")
                 .font(.headline)
                 .accessibilityAddTraits(.isHeader)
-            point("laptopcomputer", "Notes you share go over your Wi‑Fi to Ruled Live, the companion on your own Mac or PC. That’s the whole note: its title, handwriting, typed text, images and PDF pages.")
-            point("sparkles", "AI assistants you run on that computer can read them: Claude Code (Anthropic), Codex (OpenAI) and Antigravity (Google). They may send them to those companies, under those companies’ own terms.")
-            point("hand.raised", "Ruled doesn’t send your notes anywhere else. You pick which notes to share. You can turn a note Off, or turn all of this off here, at any time.")
+            point("laptopcomputer", "Notes you share go over your local network to Ruled Live, the companion on your own Mac or PC. It gets the note’s pages (handwriting, typed text, pictures and PDF pages), its title and your iPad’s name.")
+            point("sparkles", "AI assistants you run on that computer can read them: Claude Code (Anthropic), Codex (OpenAI) and Antigravity (Google). They may send them to those companies, under those companies’ own terms and privacy policies.")
+            point("hand.raised", "Ruled doesn’t send your notes anywhere else. You choose which notes to share. You can turn a note Off, or turn off Live to Computer in the Live panel, at any time. Pages already sent stay on the computer until you delete them there.")
+            LivePrivacyLink()
             HStack(spacing: 12) {
                 Button { answer(false) } label: {
                     Text("Not Now").frame(maxWidth: .infinity, minHeight: 30)
