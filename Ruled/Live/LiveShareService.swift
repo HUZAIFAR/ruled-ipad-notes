@@ -472,11 +472,10 @@ final class LiveShareService: ObservableObject {
             if claudeSessions.isEmpty { sessionList = .failed("Looking for \(paired.name)…") }
             return
         }
-        guard sessionsTask == nil else { return }
-        let targetMacID = paired.id
         if claudeSessions.isEmpty { sessionList = .loading }
-        // Only one request at a time (see the guard above), so this task is always
-        // the current one when it ends.
+        // One request at a time, so this task is always the current one when it
+        // ends. After a cancelled one, the list is asked for again (see its end).
+        guard sessionsTask == nil else { return }
         sessionsTask = Task { [weak self] in
             do {
                 guard let self else { return }
@@ -486,7 +485,7 @@ final class LiveShareService: ObservableObject {
                     // `maxReply`: older receivers ignore it, newer ones list more sessions.
                     ["type": "sessions", "protocol": Self.protocolVersion, "token": token,
                      "maxReply": LiveConnection.maxReply], timeout: 10)
-                if self.paired?.id == targetMacID, !Task.isCancelled {
+                if self.isPaired(with: pin), !Task.isCancelled {
                     switch reply.type {
                     case "sessions":
                         let list = (reply.fields["sessions"] as? [[String: Any]] ?? []).compactMap(ClaudeSession.init(fields:))
@@ -502,11 +501,13 @@ final class LiveShareService: ObservableObject {
                     }
                 }
             } catch {
-                if let self, self.paired?.id == targetMacID, !Task.isCancelled {
+                if let self, self.isPaired(with: pin), !Task.isCancelled {
                     self.sessionList = .failed(self.describe(error, mac: mac.name))
                 }
             }
             self?.sessionsTask = nil
+            // Cancelled for another computer, which may be connected already.
+            if Task.isCancelled { self?.refreshSessions() }
         }
     }
 
@@ -972,6 +973,17 @@ final class LiveShareService: ObservableObject {
 
     // MARK: Pairing
 
+    /// Stops everything on its way to the paired Mac, now. The tasks clear
+    /// themselves as they end, so nothing new starts beside them.
+    private func stopSending() {
+        currentRequest = nil
+        finalJobs.removeAll()
+        debounceTask?.cancel()
+        firstUnsentChange = nil
+        syncTask?.cancel()
+        sessionsTask?.cancel()
+    }
+
     /// Step 1: the Mac shows its security code (a new one every day, and after each use).
     func connect(to mac: Mac) {
         pairingTask?.cancel()
@@ -1112,6 +1124,7 @@ final class LiveShareService: ObservableObject {
     private func finishPairing(with mac: Mac, token: String, certificate: String, name: String?) {
         if let previous = paired, previous.id != mac.id { LiveKeychain.delete(previous.id) }
         LiveKeychain.save(token, for: mac.id)
+        stopSending()
         saveLinks()  // with their computers, before the paired one changes
         paired = PairedMac(id: mac.id, name: Self.computerName(name) ?? mac.name, certificate: certificate)
         savePaired()
@@ -1138,6 +1151,7 @@ final class LiveShareService: ObservableObject {
         if let paired { LiveKeychain.delete(paired.id) }
         claudeSessions = []
         sessionList = .idle
+        stopSending()
         saveLinks()  // with their computers, before the paired one changes
         paired = nil
         savePaired()
