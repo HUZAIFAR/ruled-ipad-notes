@@ -104,6 +104,8 @@ LOCKED_FOR_DEVICE = ("Too many wrong codes from this iPad. Wait for tomorrow’s
 LOG_LIMIT = 5 * 1024 * 1024
 ADDRESS_CHECK_SECONDS = 20      # how often zeroconf's announcement follows the network
 
+SPARE_DISK = 1024 * 1024 * 1024  # pages stop coming in when less than this is free
+
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 PAPER_STYLES = ("lined", "blank", "grid", "dotted", "cornell")
 PROVIDERS = ("claude", "antigravity", "codex")
@@ -1102,6 +1104,12 @@ class Library:
             return {key: info.get("fingerprint", "") for key, info in state["pages"].items()
                     if os.path.exists(os.path.join(folder, page_file(int(key))))}
 
+    def has_room(self, size):
+        try:
+            return shutil.disk_usage(self.notes).free - size > SPARE_DISK
+        except OSError:
+            return True  # saving will say what's wrong
+
     def save_page(self, note_id, title, index, fingerprint, png):
         with self.lock:
             state = self._load_state(note_id)
@@ -1901,6 +1909,9 @@ class Receiver:
         width, height = struct.unpack(">II", payload[16:24])
         if not (0 < width <= 6000 and 0 < height <= 8000):
             return {"type": "error", "message": "That page image is too large."}, False
+        if not self.library.has_room(len(payload)):
+            _noise.log("Refused a page: less than 1 GB is free on the disk")
+            return {"type": "error", "message": "The computer’s disk is almost full, so pages can’t be saved there."}, False
         self.library.save_page(conn.note_id, conn.title, index, fingerprint, payload)
         conn.pages_sent += 1
         return {"type": "ok"}, True
