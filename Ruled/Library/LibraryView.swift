@@ -37,6 +37,16 @@ struct LibraryRootView: View {
                 path.removeSubrange(gone...)
             }
         }
+        // It can also move one of them: Back then leads through the folders
+        // it is in now. A folder opened from a search has other folders
+        // behind it, and keeps them.
+        .onChange(of: parents) { old, new in
+            guard let last = path.last else { return }
+            let steps = zip([nil] + path.map(Optional.some), path)
+            if steps.allSatisfy({ old[$1] == .some($0) }), steps.contains(where: { new[$1] != .some($0) }) {
+                path = store.path(to: last).map(\.id)
+            }
+        }
         .overlay {
             if let job = exporter.job {
                 ZStack {
@@ -127,6 +137,11 @@ struct LibraryRootView: View {
 
     static let libraryWarning = "The list of your folders and notes is damaged. The notes themselves haven’t been touched, so don’t delete Ruled. "
         + "Repair Library brings back every folder and note that can still be read, and keeps the damaged list too."
+
+    /// The folder each folder is in.
+    private var parents: [UUID: UUID?] {
+        Dictionary(store.index.folders.map { ($0.id, $0.parentID) }, uniquingKeysWith: { first, _ in first })
+    }
 
     /// Reopens the folder and note from last time, skipping anything deleted since.
     private func restorePlace() {
