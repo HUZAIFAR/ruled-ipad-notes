@@ -342,6 +342,17 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         LiveShareService.shared.attach(self)
     }
 
+    /// A step that rebuilt the ink (a lasso move, Scribble to Erase, a page
+    /// edit) keeps a whole drawing, about 8 MB on a long note. When memory runs
+    /// out the oldest go: better than iOS ending the app.
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        guard !noteUndoManager.isUndoing, !noteUndoManager.isRedoing else { return }
+        noteUndoManager.levelsOfUndo = 5 // drops the older ones at once
+        noteUndoManager.levelsOfUndo = Self.undoLevels
+        updateUndoState()
+    }
+
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         stickyOverlay.dismissKeyboard()
