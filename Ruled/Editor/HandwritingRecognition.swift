@@ -1,5 +1,7 @@
 import Foundation
+#if RULED_PRIVATE_PENCILKIT
 import ObjectiveC
+#endif
 
 /// PencilKit reads all the handwriting on a canvas in the background, for
 /// Apple's auto-refine, proofreading and data detection. Ruled uses none of
@@ -10,7 +12,12 @@ import ObjectiveC
 /// There is no public switch, so this replaces the private method that starts
 /// the reading with one that does nothing. If a later iOS renames the method
 /// or changes its shape, nothing is replaced and PencilKit behaves as before.
+///
+/// App Review doesn't allow private methods (guideline 2.5.1), so only builds
+/// with `RULED_PRIVATE_PENCILKIT` set (Debug) have this. A Release build, the
+/// one for the App Store, holds none of these names and leaves PencilKit alone.
 enum HandwritingRecognition {
+    #if RULED_PRIVATE_PENCILKIT
     private static let starters = [
         "_initializeRecognitionForDrawingIfNecessary:",
         "_initializeRecognitionForDrawingIfNecessary:withVisibleOnscreenStrokes:",
@@ -45,4 +52,7 @@ enum HandwritingRecognition {
         NSLog("Ruled: handwriting recognition starters replaced: \(replaced) of \(starters.count)")
         #endif
     }
+    #else
+    static func turnOff() {}
+    #endif
 }

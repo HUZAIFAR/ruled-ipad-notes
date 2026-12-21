@@ -11,7 +11,11 @@ import UIKit
 /// inside the canvas, so that view is told to ignore touches. Drawing,
 /// scrolling and zooming are handled by other views. If a later iOS renames
 /// the view, nothing is changed and PencilKit behaves as before.
+///
+/// Like `HandwritingRecognition`, only builds with `RULED_PRIVATE_PENCILKIT`
+/// set (Debug) have this; a Release build leaves PencilKit's selection on.
 enum FingerSelection {
+    #if RULED_PRIVATE_PENCILKIT
     /// Safe to call repeatedly: PencilKit may add the view only once the
     /// canvas is on screen, so the editor calls this again when it appears.
     static func turnOff(in canvas: PKCanvasView) {
@@ -35,4 +39,7 @@ enum FingerSelection {
         if found == 0 { NSLog("Ruled: no PKSelectionGestureView in the canvas (yet); finger selection not turned off") }
         #endif
     }
+    #else
+    static func turnOff(in canvas: PKCanvasView) {}
+    #endif
 }
