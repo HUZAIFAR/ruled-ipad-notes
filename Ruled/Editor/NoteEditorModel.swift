@@ -87,7 +87,8 @@ enum Highlighter {
 final class NoteEditorModel: ObservableObject {
     let noteID: UUID
     let store: LibraryStore
-    let initialDrawing: PKDrawing
+    /// The ink read when the note opened, until the canvas takes it.
+    private var openingDrawing: PKDrawing?
     let initialStickies: [StickyNote]
     let initialTextBoxes: [PageTextBox]
     let initialImages: [PageImage]
@@ -237,7 +238,7 @@ final class NoteEditorModel: ObservableObject {
         bookmarkedPages = note.bookmarkedPages
 
         let drawing = store.loadDrawing(for: note.id)
-        initialDrawing = drawing
+        openingDrawing = drawing
         let stickies = store.loadStickies(for: note.id)
         initialStickies = stickies
         initialTextBoxes = store.loadTextBoxes(for: note.id)
@@ -285,6 +286,18 @@ final class NoteEditorModel: ObservableObject {
                 self.saveFailureAlerted = true
                 self.saveFailure = failure
             }
+    }
+
+    /// Hands the note's ink to the canvas and lets go of it: kept here, it
+    /// would pin every stroke of a long note while the canvas edits its own
+    /// copy. Asked again, it reads the file again; it never returns an empty
+    /// drawing in place of real ink, which the next save would write.
+    func takeOpeningDrawing() -> PKDrawing {
+        if let drawing = openingDrawing {
+            openingDrawing = nil
+            return drawing
+        }
+        return store.loadDrawing(for: noteID)
     }
 
     var penColor: PenColor { PenColor.palette[colorIndex] }

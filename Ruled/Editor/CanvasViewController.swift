@@ -145,7 +145,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         canvasView.alwaysBounceVertical = true
         canvasView.showsHorizontalScrollIndicator = false
         canvasView.bouncesZoom = true
-        canvasView.drawing = model.initialDrawing
+        canvasView.drawing = model.takeOpeningDrawing()
         canvasView.delegate = self
         lastEdit = model.store.note(model.noteID)?.modified ?? Date()
 
