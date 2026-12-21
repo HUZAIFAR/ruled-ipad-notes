@@ -1,5 +1,6 @@
 import SwiftUI
 import ImageIO
+import os
 
 /// Cards share the page's A4 proportions so notes, folders and the "new" tile line up.
 private let cardAspect: CGFloat = PageLayout.pageSize.width / PageLayout.pageSize.height
@@ -180,6 +181,10 @@ struct NoteCard: View {
             // older decode overwrite the newer thumbnail.
             if !Task.isCancelled { image = loaded }
         }
+        // The grid keeps cards that scrolled away alive: only the cache, which
+        // has a limit, holds their pictures.
+        .onAppear { if image == nil { image = CardThumbnails.cached(id: note.id, version: version) } }
+        .onDisappear { image = nil }
     }
 
     private var accessibilityText: String {
@@ -215,7 +220,20 @@ enum CardThumbnails {
         let cache = NSCache<NSUUID, Entry>()
         cache.countLimit = 150
         cache.totalCostLimit = 64 * 1024 * 1024
+        for name in [UIApplication.didReceiveMemoryWarningNotification, UIApplication.didEnterBackgroundNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { _ in
+                cache.removeAllObjects()
+            }
+        }
         return cache
+    }()
+    /// Two at a time: a folder full of cards appearing at once would decode
+    /// them all together, with the memory that takes.
+    private static let decodeQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 2
+        queue.qualityOfService = .userInitiated
+        return queue
     }()
     /// Cards are at most about 210 pt wide: 640 px on the long side gives a
     /// 452 px wide A4 card, enough for 2x screens.
@@ -227,15 +245,32 @@ enum CardThumbnails {
         return hit.image
     }
 
+    /// Forgets a note that was deleted.
+    static func forget(_ id: UUID) {
+        cache.removeObject(forKey: id as NSUUID)
+    }
+
     static func load(id: UUID, version: Int, url: URL) async -> UIImage? {
         let key = id as NSUUID
         if let hit = cache.object(forKey: key), hit.version >= version { return hit.image }
         if Task.isCancelled { return nil }
-        let image = await Task.detached(priority: .utility) { downsample(url) }.value
+        // A card that scrolled past before its turn is skipped, so the ones
+        // where the scrolling stops don't wait for it.
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        let image = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                decodeQueue.addOperation {
+                    let isNeeded = !cancelled.withLock { $0 }
+                    continuation.resume(returning: isNeeded ? downsample(url) : nil)
+                }
+            }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
+        }
         guard let image else { return nil }
         // Keep the newest decode; a slower, older one must not replace it.
         if let current = cache.object(forKey: key), current.version > version { return image }
-        let cost = Int(image.size.width * image.scale * image.size.height * image.scale * 4)
+        let cost = image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
         cache.setObject(Entry(version: version, image: image), forKey: key, cost: cost)
         return image
     }
@@ -250,7 +285,19 @@ enum CardThumbnails {
             kCGImageSourceThumbnailMaxPixelSize: maxPixel,
         ] as CFDictionary
         guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { return nil }
-        return UIImage(cgImage: cg)
+        return UIImage(cgImage: eightBit(cg) ?? cg)
+    }
+
+    /// Thumbnails saved by earlier versions can be 16 bits deep, which takes
+    /// twice the memory: those come back as plain sRGB. Nil if it already is
+    /// shallow enough.
+    private static func eightBit(_ image: CGImage) -> CGImage? {
+        guard image.bitsPerComponent > 8, let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return context.makeImage()
     }
 }
 

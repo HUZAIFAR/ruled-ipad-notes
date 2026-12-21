@@ -1739,6 +1739,11 @@ final class LibraryStore: ObservableObject {
     private static let thumbnailPhotos: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
         cache.countLimit = 24
+        for name in [UIApplication.didReceiveMemoryWarningNotification, UIApplication.didEnterBackgroundNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { _ in
+                cache.removeAllObjects()
+            }
+        }
         return cache
     }()
 
@@ -1906,6 +1911,7 @@ final class LibraryStore: ObservableObject {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 2
         format.opaque = true
+        format.preferredRange = .standard // 8 bits: 16 take twice the room and don't show here
         return UIGraphicsImageRenderer(size: thumbnailSize, format: format).image { ctx in
             ctx.cgContext.scaleBy(x: thumbnailScale, y: thumbnailScale)
             ctx.cgContext.setFillColor(paperColor.uiColor.cgColor)
@@ -1929,6 +1935,7 @@ final class LibraryStore: ObservableObject {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 2
         format.opaque = true
+        format.preferredRange = .standard // 8 bits: 16 take twice the room and don't show here
         let page = PageLayout.pageRect(0)
         let pageBounds = CGRect(origin: .zero, size: PageLayout.pageSize)
         var ink: UIImage?
