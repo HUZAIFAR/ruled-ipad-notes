@@ -106,11 +106,12 @@ PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 PAPER_STYLES = ("lined", "blank", "grid", "dotted", "cornell")
 PROVIDERS = ("claude", "antigravity", "codex")
 IPAD_STATES = ("writing", "away", "closed", "stopped")
-HEX = re.compile(r"^[0-9a-f]{1,64}$")
-TOKEN = re.compile(r"^[0-9a-f]{64}$")
-CODE = re.compile(r"^[0-9]{6}$")
-TIMESTAMP = re.compile(r"^[0-9TZ:.+\- ]{10,40}$")
-PAGE_FILE = re.compile(r"^page-(\d{3})\.png$")
+# \Z, not $: that also takes a line break at the end.
+HEX = re.compile(r"^[0-9a-f]{1,64}\Z")
+TOKEN = re.compile(r"^[0-9a-f]{64}\Z")
+CODE = re.compile(r"^[0-9]{6}\Z")
+TIMESTAMP = re.compile(r"^[0-9TZ:.+\- ]{10,40}\Z")
+PAGE_FILE = re.compile(r"^page-(\d{3})\.png\Z")
 SAFE_PUNCTUATION = set(" -_'’.,()&+#!?")
 UPDATE = "Update Ruled on the iPad and Ruled Live on the Mac."
 
@@ -702,7 +703,7 @@ CODEX_DB = os.path.expanduser("~/.codex/state_5.sqlite")
 
 
 SESSION_ROWS = 200  # newest rows read from another app's database
-EPOCH_NUMBER = re.compile(r"^\d{9,19}(\.\d+)?$")
+EPOCH_NUMBER = re.compile(r"^\d{9,19}(\.\d+)?\Z")
 
 
 def _parse_timestamp(value):
