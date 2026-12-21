@@ -71,6 +71,9 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
                 self.notice = "“\(title)” couldn’t be saved properly and may not play."
             }
         }
+        if let active, !recordings.contains(where: { $0.id == active.id }) {
+            shown = "\(reason) Tap Record to continue." // it held no audio, so it's gone
+        }
         lecture?.cutShort = Date()
         notice = shown
     }
@@ -529,6 +532,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
             let rec = try AVAudioRecorder(url: url, settings: settings)
             rec.delegate = self
             guard rec.record() else {
+                RecordingFile.removeIfEmpty(url)
                 try? session.setActive(false, options: .notifyOthersOnDeactivation)
                 errorMessage = "Couldn’t start recording."
                 return false
@@ -606,6 +610,14 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         watch?.stop()
         watch = nil
         activeFileName = nil
+        if RecordingFile.removeIfEmpty(recorder.url) {
+            // Closed before any audio arrived: there is nothing to list.
+            recordings.removeAll { $0.fileName == fileName }
+            activeRecordingID = nil
+            lecture?.parts -= 1
+            store.saveAudioRecordings(recordings, for: noteID)
+            return
+        }
         lecture?.closedDuration += duration
         finishIndexEntry(fileName: fileName, duration: duration)
         if let entry = recordings.first(where: { $0.fileName == fileName }) {

@@ -33,6 +33,16 @@ enum RecordingFile {
         }
         return seconds.isFinite && seconds > 0 ? seconds : nil
     }
+
+    /// Removes a new recording's file if nothing was ever written to it. A
+    /// stream has no header, so any audio at all makes it longer than that.
+    @discardableResult
+    static func removeIfEmpty(_ url: URL) -> Bool {
+        guard isStream(url),
+              let size = try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int,
+              size == 0 else { return false }
+        return (try? FileManager.default.removeItem(at: url)) != nil
+    }
 }
 
 /// Looks after a file while it is being recorded: every few seconds it has the
