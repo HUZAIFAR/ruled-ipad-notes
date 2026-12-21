@@ -245,7 +245,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         imagesEditOverlay.onChange = { [weak self] items, ended in
             guard let self else { return }
             self.imagesDisplay.setItems(items)
-            self.model.imageCount = items.count
+            if self.model.imageCount != items.count { self.model.imageCount = items.count }
             if ended { self.imagesChanged(items) }
         }
         imagesEditOverlay.onUndoableChange = { [weak self] before, after, name in
@@ -1034,7 +1034,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             lastStickies = stickies
             if stickies != stickyOverlay.notes {
                 stickyOverlay.setNotes(stickies)
-                model.stickyCount = stickies.count
+                if model.stickyCount != stickies.count { model.stickyCount = stickies.count }
                 markUnsaved(.stickies)
             }
         }
@@ -1052,7 +1052,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             if images != imagesDisplay.items {
                 imagesDisplay.setItems(images)
                 imagesEditOverlay.setItems(images)
-                model.imageCount = images.count
+                if model.imageCount != images.count { model.imageCount = images.count }
                 markUnsaved(.images)
                 overlayVersion &+= 1
             }
@@ -1068,7 +1068,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             lastTapes = tapes
             if tapes != tapeOverlay.strips {
                 tapeOverlay.setStrips(tapes)
-                model.tapeCount = tapes.count
+                if model.tapeCount != tapes.count { model.tapeCount = tapes.count }
                 markUnsaved(.tapes, edits: false)
             }
         }
@@ -1120,7 +1120,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private func stickiesChanged(_ notes: [StickyNote]) {
         guard notes != lastStickies else { return }
         lastStickies = notes
-        model.stickyCount = notes.count
+        if model.stickyCount != notes.count { model.stickyCount = notes.count }
         markUnsaved(.stickies)
         LiveShareService.shared.noteDidChange()
     }
@@ -1144,7 +1144,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private func tapesChanged(_ strips: [TapeStrip]) {
         guard strips != lastTapes else { return }
         lastTapes = strips
-        model.tapeCount = strips.count
+        if model.tapeCount != strips.count { model.tapeCount = strips.count }
         // Saves the tape alone, peeling included, which isn't an edit.
         markUnsaved(.tapes, edits: false)
         LiveShareService.shared.noteDidChange() // a peel re-sends the page
