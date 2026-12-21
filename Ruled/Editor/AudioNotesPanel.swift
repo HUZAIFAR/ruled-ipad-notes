@@ -31,6 +31,8 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     /// Shown in the editor until tapped when a recording stopped on its own
     /// (phone call, Siri, audio services reset, encoder failure).
     @Published private(set) var notice: String?
+    /// The recording the panel is asking about before deleting it.
+    @Published var confirmingDelete: AudioRecording?
     let clock = AudioNotesClock()
     private var recordingElapsed: TimeInterval {
         get { clock.recordingElapsed }
@@ -935,6 +937,8 @@ struct AudioNotesPanel: View {
                                         Image(systemName: showPause ? "pause.circle.fill" : "play.circle.fill")
                                             .font(.system(size: 26))
                                             .foregroundStyle(Color.accentColor)
+                                            .frame(width: 44, height: 44)
+                                            .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
                                     .accessibilityLabel(showPause ? "Pause \(rec.title)" : "Play \(rec.title)")
@@ -957,12 +961,15 @@ struct AudioNotesPanel: View {
                                         .foregroundStyle(unplayable ? Color.orange : Color.secondary)
                                     }
                                     Spacer()
-                                    Button(role: .destructive) { audio.delete(rec) } label: {
+                                    Button(role: .destructive) { audio.confirmingDelete = rec } label: {
                                         Image(systemName: "trash")
                                             .font(.subheadline)
                                             .foregroundStyle(.secondary)
+                                            .frame(width: 44, height: 44)
+                                            .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
+                                    .accessibilityLabel("Delete \(rec.title)")
                                     .disabled(inProgress)
                                 }
 
@@ -980,5 +987,14 @@ struct AudioNotesPanel: View {
         }
         .padding(18)
         .frame(minWidth: 280, idealWidth: 340, maxWidth: 380)
+        .alert("Delete this recording?",
+               isPresented: Binding(get: { audio.confirmingDelete != nil },
+                                    set: { if !$0 { audio.confirmingDelete = nil } }),
+               presenting: audio.confirmingDelete) { rec in
+            Button("Cancel", role: .cancel) {}
+            Button("Delete Recording", role: .destructive) { audio.delete(rec) }
+        } message: { rec in
+            Text("“\(rec.title)” is deleted from this iPad for good. You can’t undo this.")
+        }
     }
 }

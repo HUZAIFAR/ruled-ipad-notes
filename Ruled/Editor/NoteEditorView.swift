@@ -243,7 +243,7 @@ struct NoteEditorView: View {
                     }
             }
             .presentationDetents([.medium])
-            .editorAlerts(self, active: showAudio)
+            .editorAlerts(self, active: showAudio && audio.confirmingDelete == nil)
         }
     }
 
