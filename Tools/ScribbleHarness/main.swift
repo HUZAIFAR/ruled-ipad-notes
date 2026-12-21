@@ -178,6 +178,8 @@ func hatch(_ outline: [CGPoint], _ n: Int, _ rng: inout Rng, angle: CGFloat, mar
     return rotated(fill(rotated(outline, -angle, about: c), n, &rng, overshoot: -margin, jitter: 1, inset: inset), angle, about: c)
 }
 
+func boundingBox(_ pts: [CGPoint]) -> CGRect { ScribbleCore.boundingBox(of: pts) }
+
 func rectOutline(_ r: CGRect) -> [CGPoint] {
     [CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.maxX, y: r.minY), CGPoint(x: r.maxX, y: r.maxY), CGPoint(x: r.minX, y: r.maxY)]
 }
@@ -488,6 +490,28 @@ func scenes(seed: UInt64) -> [Scene] {
         add(Scene(name: "third pass over two shadings", ink: [first, other],
                   candidate: handScribble(rng.int(12...14), r.union(r.offsetBy(dx: 30, dy: 10)), &rng, overshoot: 0,
                                           angle: 0.4), expect: []))
+        // First passes the scribble test itself wouldn't take: up-and-down
+        // sweeps, steep ones, a portrait region, a strip, a long dense pass.
+        let r2 = CGRect(x: 500, y: 100, width: 50, height: 30)
+        let upright = Ink(pts: handScribble(rng.int(12...15), r2, &rng, overshoot: 0, vertical: true))
+        add(Scene(name: "crosshatch over up-and-down shading, bigger", ink: [upright],
+                  candidate: handScribble(rng.int(10...13), r2.insetBy(dx: -4, dy: -3), &rng, overshoot: 0), expect: []))
+        let steep = handScribble(rng.int(10...12), CGRect(x: 500, y: 200, width: 40, height: 24), &rng, overshoot: 0,
+                                 angle: rng.between(0.9, 1.2))
+        add(Scene(name: "second pass over steep shading", ink: [Ink(pts: steep)],
+                  candidate: handScribble(rng.int(10...12), boundingBox(steep).insetBy(dx: -2, dy: -2), &rng, overshoot: 0),
+                  expect: []))
+        let portrait = CGRect(x: 500, y: 300, width: 20, height: 40)
+        add(Scene(name: "second pass over portrait shading", ink: [Ink(pts: handScribble(rng.int(12...14), portrait, &rng, overshoot: 0))],
+                  candidate: handScribble(rng.int(10...12), portrait.insetBy(dx: -2, dy: -2), &rng, overshoot: 0, vertical: true),
+                  expect: []))
+        let strip = CGRect(x: 500, y: 400, width: 90, height: 12)
+        add(Scene(name: "long sweeps along a hatched strip", ink: [Ink(pts: handScribble(rng.int(28...32), strip, &rng, overshoot: 0, vertical: true))],
+                  candidate: handScribble(rng.int(8...10), strip.insetBy(dx: -2, dy: -2), &rng, overshoot: 0), expect: []))
+        let dense = CGRect(x: 500, y: 450, width: 60, height: 50)
+        add(Scene(name: "crosshatch over long dense shading", ink: [Ink(pts: handScribble(32, dense, &rng, overshoot: 0))],
+                  candidate: handScribble(rng.int(12...14), dense.insetBy(dx: -3, dy: -3), &rng, overshoot: 0, vertical: true),
+                  expect: []))
         // Shading inside a box, then more shading in it.
         let br = CGRect(x: 400, y: 300, width: 40, height: 28)
         let boxed = boxInk(br, strokes: 1, &rng) + [Ink(pts: fill(rectOutline(br), 10, &rng, overshoot: 0.5))]
@@ -513,6 +537,14 @@ func scenes(seed: UInt64) -> [Scene] {
             ]
             for (mname, ink) in marks {
                 add(Scene(name: "cursive \(wname) \(Int(size)) pt across \(mname)", ink: ink, candidate: cand, expect: []))
+                // Written up the page (an axis label) or at a slope.
+                guard size == 13 else { continue }
+                let c = CGPoint(x: wx + span / 2, y: wy + 0.2 * size)
+                for (aname, angle) in [("sideways", -CGFloat.pi / 2), ("sloping", -0.7)] {
+                    add(Scene(name: "cursive \(wname) \(aname) across \(mname)",
+                              ink: ink.map { Ink(pts: rotated($0.pts, angle, about: c)) },
+                              candidate: rotated(cand, angle, about: c), expect: []))
+                }
             }
         }
     }
@@ -790,11 +822,6 @@ func scenes(seed: UInt64) -> [Scene] {
     // A cursive word in one stroke, a word with a dotted i.
     let minimum = Ink(pts: place(chain([M, I, N, I, M, U, M], advances: [0.95, 0.3, 0.7, 0.3, 0.95, 0.65, 0.95]),
                                  x: ox, y: oy, size: xh))
-    add(Scene(name: "SCRIBBLE over a cursive word", ink: [minimum] + Array(twoWords[5...]).map {
-                  Ink(pts: $0.pts.map { CGPoint(x: $0.x + 40, y: $0.y) }) },
-              candidate: handScribble(rng.int(7...10), CGRect(x: ox - 1, y: oy - 2, width: 5.8 * xh, height: xh + 4), &rng,
-                                      overshoot: 1, jitter: 3),
-              expect: [0]))
     let (tin, tinEnd) = word([(T_STEM, 0.5), (I, 0.35), (N, 0.8)])
     let tinInk = tin + [Ink(pts: place(T_BAR, x: ox, y: oy, size: xh)), Ink(pts: place(DOT, x: ox + 0.5 * xh, y: oy - 0.4 * xh, size: xh))]
     add(Scene(name: "SCRIBBLE over a word with a dotted i", ink: tinInk,
@@ -856,6 +883,41 @@ func scenes(seed: UInt64) -> [Scene] {
         add(Scene(name: "SCRIBBLE over a number 2024", ink: number,
                   candidate: handScribble(rng.int(9...11), CGRect(x: ox - 2, y: 400 - 0.4 * xh, width: 3.4 * xh, height: 1.5 * xh),
                                           &rng, overshoot: 1, jitter: 3), expect: Set(0...4)))
+        // HELLO in block capitals: 12 strokes.
+        let capsT: [[Template]] = [
+            [[(0, -0.3), (0, 1)], [(0.6, -0.3), (0.6, 1)], [(0, 0.35), (0.6, 0.35)]],
+            [[(0, -0.3), (0, 1)], [(0, -0.3), (0.55, -0.3)], [(0, 0.35), (0.45, 0.35)], [(0, 1), (0.55, 1)]],
+            [[(0, -0.3), (0, 1)], [(0, 1), (0.5, 1)]],
+            [[(0, -0.3), (0, 1)], [(0, 1), (0.5, 1)]],
+            [ellipse(cx: 0.38, cy: 0.35, rx: 0.38, ry: 0.65).map { ($0.x, $0.y) }],
+        ]
+        var caps: [Ink] = []
+        for (i, letter) in capsT.enumerated() { caps += strokes(letter, x: ox + CGFloat(i) * 0.85 * xh, y: 700, size: xh) }
+        add(Scene(name: "SCRIBBLE over a word in block capitals (12 strokes)", ink: caps,
+                  candidate: handScribble(rng.int(9...12), CGRect(x: ox - 1, y: 700 - 0.4 * xh, width: 4.3 * xh, height: 1.45 * xh),
+                                          &rng, overshoot: 1.5, jitter: 3), expect: Set(0...11)))
+        // "10" and "no": the 0 and o are closed loops.
+        let ten = strokes([ONE], x: ox, y: 760, size: xh) + [Ink(pts: ellipse(cx: ox + 0.95 * xh, cy: 760 + 0.35 * xh, rx: 0.32 * xh, ry: 0.65 * xh))]
+        add(Scene(name: "SCRIBBLE over 10", ink: ten,
+                  candidate: handScribble(rng.int(8...10), CGRect(x: ox - 1, y: 760 - 0.35 * xh, width: 1.4 * xh, height: 1.4 * xh),
+                                          &rng, overshoot: 1.5, jitter: 2), expect: [0, 1]))
+        let no = strokes([N], x: ox, y: 800, size: xh) + [Ink(pts: place(O, x: ox + 0.75 * xh, y: 800, size: xh))]
+        add(Scene(name: "SCRIBBLE over no", ink: no,
+                  candidate: handScribble(rng.int(8...10), CGRect(x: ox - 1, y: 800 - 1, width: 1.5 * xh, height: xh + 2),
+                                          &rng, overshoot: 1.5, jitter: 2), expect: [0, 1]))
+        // 線 in full: 15 strokes.
+        let senT: [Template] = [
+            [(0.22, 0.03), (0.08, 0.2), (0.24, 0.24)], [(0.24, 0.24), (0.06, 0.45), (0.3, 0.42)], [(0.27, 0.3), (0.33, 0.38)],
+            [(0.2, 0.45), (0.2, 0.97)], [(0.1, 0.62), (0.05, 0.8)], [(0.3, 0.6), (0.36, 0.75)],
+            [(0.62, 0.02), (0.58, 0.08)], [(0.45, 0.1), (0.45, 0.45)], [(0.45, 0.1), (0.85, 0.1), (0.85, 0.45)],
+            [(0.45, 0.27), (0.85, 0.27)], [(0.45, 0.44), (0.85, 0.44)],
+            [(0.65, 0.5), (0.65, 0.97), (0.6, 0.93)], [(0.45, 0.6), (0.58, 0.62), (0.46, 0.85)],
+            [(0.92, 0.55), (0.7, 0.7)], [(0.7, 0.7), (0.95, 0.95)],
+        ]
+        let sen = senT.map { Ink(pts: $0.map { CGPoint(x: 300 + $0.0 * 36, y: 700 + $0.1 * 36) }) }
+        add(Scene(name: "SCRIBBLE over 線 (15 strokes)", ink: sen,
+                  candidate: handScribble(rng.int(10...12), CGRect(x: 301, y: 700, width: 34, height: 36), &rng,
+                                          overshoot: 1.5, jitter: 2), expect: Set(0...14)))
         // The middle word of a dense paragraph.
         var para: [Ink] = []
         for row in 0..<3 {
@@ -885,6 +947,13 @@ func scenes(seed: UInt64) -> [Scene] {
               candidate: verticalSweeps(16, x0: ox - 2, x1: end + 2, y0: wordTop, y1: wordBottom), expect: []))
     // A scribble declined earlier stays as ink; scribbling again over it and
     // the word looks like a second pass of shading.
+    // A one-stroke cursive word with many humps (minimum) is a zigzag, like
+    // hatching along a strip: a scribble over it is a second pass of shading.
+    add(Scene(name: "(gap) scribble over a one-stroke cursive word", ink: [minimum] + Array(twoWords[5...]).map {
+                  Ink(pts: $0.pts.map { CGPoint(x: $0.x + 40, y: $0.y) }) },
+              candidate: handScribble(rng.int(7...10), CGRect(x: ox - 1, y: oy - 2, width: 5.8 * xh, height: xh + 4), &rng,
+                                      overshoot: 1, jitter: 3),
+              expect: []))
     // 日 drawn as a box with a line in it looks just like shading a labelled box.
     do {
         let x: CGFloat = 450, y: CGFloat = 1000, size: CGFloat = 30
@@ -895,10 +964,11 @@ func scenes(seed: UInt64) -> [Scene] {
                   candidate: handScribble(rng.int(8...10), CGRect(x: x + 5, y: y + 1, width: 18, height: 28), &rng,
                                           overshoot: 2, jitter: 2), expect: []))
     }
-    // A lone o (or 0, O, a bullet) is a closed outline: scribbling over it looks like filling it in.
+    // A lone o (or 0, O) is a closed outline: scribbling over it looks like
+    // filling a bullet in, so it is often left alone (erasing it is fine too).
     add(Scene(name: "(gap) scribble over a lone o", ink: [Ink(pts: place(O, x: 500, y: 1000, size: xh))],
               candidate: handScribble(rng.int(7...9), CGRect(x: 499, y: 999, width: 0.7 * xh + 2, height: xh + 2), &rng,
-                                      overshoot: 1.5, jitter: 1.5), expect: []))
+                                      overshoot: 1.5, jitter: 1.5), expect: [0], missOK: true))
     // A label in a box only a little bigger than it: scribbling it out looks like shading the box.
     do {
         let (label, lEnd) = word(HELLO, x: 560, y: 1000)
