@@ -1419,38 +1419,34 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         scrollToPage(model.pageCount - 1, animated: true)
     }
 
+    /// Shows the page at `index` (from 0). Animating straight to a far page
+    /// would scroll past, and render, every page in between, so that lands
+    /// just short of it and animates only the last stretch.
     func scrollToPage(_ index: Int, animated: Bool) {
-        let z = canvasView.zoomScale
-        let y = index == 0 ? 0 : (PageLayout.pageRect(index).minY - PageLayout.pageGap / 2) * z
+        let z = max(canvasView.zoomScale, 0.01)
         let maxY = max(0, canvasView.contentSize.height - canvasView.bounds.height)
-        canvasView.setContentOffset(CGPoint(x: canvasView.contentOffset.x, y: min(max(0, y), maxY)), animated: animated)
-        if !animated { savePosition() }
+        let top = index == 0 ? 0 : (PageLayout.pageRect(index).minY - PageLayout.pageGap / 2) * z
+        let target = CGPoint(x: canvasView.contentOffset.x, y: min(max(0, top), maxY))
+        guard animated, !UIAccessibility.isReduceMotionEnabled else {
+            canvasView.setContentOffset(target, animated: false)
+            savePosition()
+            return
+        }
+        let current = PageLayout.pageIndex(atY: canvasView.bounds.midY / z)
+        if abs(index - current) > 2 {
+            let lead = min(canvasView.bounds.height / 2, PageLayout.pageStride * z)
+            let start = index > current ? max(0, target.y - lead) : min(maxY, target.y + lead)
+            canvasView.contentOffset = CGPoint(x: target.x, y: start)
+        }
+        canvasView.setContentOffset(target, animated: true)
     }
 
     func goToFirstPage() {
-        jumpToPage(0)
+        scrollToPage(0, animated: true)
     }
 
     func goToLastPage() {
-        jumpToPage(max(0, model.pageCount - 1))
-    }
-
-    /// Animating straight to a far page scrolls past (and renders) every page
-    /// in between, so land just short of it and animate only the last stretch.
-    private func jumpToPage(_ index: Int) {
-        let z = max(canvasView.zoomScale, 0.01)
-        let current = PageLayout.pageIndex(atY: canvasView.bounds.midY / z)
-        guard abs(index - current) > 2 else {
-            scrollToPage(index, animated: true)
-            return
-        }
-        scrollToPage(index, animated: false)
-        let landed = canvasView.contentOffset.y
-        let maxY = max(0, canvasView.contentSize.height - canvasView.bounds.height)
-        let lead = min(canvasView.bounds.height / 2, PageLayout.pageStride * z)
-        let start = index > current ? max(0, landed - lead) : min(maxY, landed + lead)
-        canvasView.contentOffset = CGPoint(x: canvasView.contentOffset.x, y: start)
-        scrollToPage(index, animated: true)
+        scrollToPage(max(0, model.pageCount - 1), animated: true)
     }
 
     /// Every page-indexed layer as it is now, for the undo side of a page edit.
