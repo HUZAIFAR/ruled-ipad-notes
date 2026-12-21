@@ -915,7 +915,7 @@ enum ScribbleCore {
     /// whether the scribble covers `minFilledArea` of the ring's hull.
     static func ringing(_ shape: Shape, by ink: [ScribbleTarget]) -> (fraction: Double, filled: Bool) {
         let z = shape.zoomScale
-        let margin = ringMargin / z + 0.12 * max(shape.bounds.width, shape.bounds.height)
+        let margin = ringMargin / z + 0.2 * max(shape.bounds.width, shape.bounds.height)
         let zone = shape.bounds.insetBy(dx: -margin - 1, dy: -margin - 1)
         let minWall = minWallSize * max(shape.bounds.width, shape.bounds.height)
         var segments: [(CGPoint, CGPoint, Int)] = []
@@ -935,10 +935,12 @@ enum ScribbleCore {
         let step = max(1, shape.points.count / 40)
         let samples = stride(from: 0, to: shape.points.count, by: step).map { shape.points[$0] }
         var ringed = 0
-        var ring = Set<Int>()
+        /// Where the rays from the ringed points meet the walls.
+        var ring: [CGPoint] = []
         for p in samples {
             var misses = 0
             var hitBy = Set<Int>()
+            var hits: [CGPoint] = []
             for k in 0..<rayCount {
                 let a = CGFloat(k) * 2 * .pi / CGFloat(rayCount)
                 let d = CGPoint(x: cos(a), y: sin(a))
@@ -947,15 +949,19 @@ enum ScribbleCore {
                 for (s0, s1, index) in segments {
                     if let t = rayHit(p, d, s0, s1), t <= best { best = t; by = index }
                 }
-                if by >= 0 { hitBy.insert(by) } else { misses += 1; if misses > maxRayMisses { break } }
+                if by >= 0 {
+                    hitBy.insert(by)
+                    hits.append(CGPoint(x: p.x + d.x * best, y: p.y + d.y * best))
+                } else { misses += 1; if misses > maxRayMisses { break } }
             }
             if misses <= maxRayMisses, hitBy.count >= 2 {
                 ringed += 1
-                ring.formUnion(hitBy)
+                ring += hits
             }
         }
         guard ringed > 0 else { return (0, false) }
-        let ringHull = convexHull(ink.filter { ring.contains($0.index) }.flatMap(\.points))
+        // The space the walls ring, not the walls: a grid's lines run on past the cell.
+        let ringHull = convexHull(ring)
         return (Double(ringed) / Double(samples.count),
                 abs(polygonArea(shape.hull)) >= minFilledArea * abs(polygonArea(ringHull)))
     }

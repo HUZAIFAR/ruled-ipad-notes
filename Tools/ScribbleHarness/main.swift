@@ -1052,6 +1052,25 @@ func scenes(seed: UInt64) -> [Scene] {
         }
     }
 
+    // MARK: Shading a cell of a grid drawn with long lines
+    category = "grid"
+    for (kind, angle, rows) in [("diagonal", 0.7, 4), ("level", 0, 4), ("steep", 1.2, 3), ("diagonal, two columns", 0.7, 2)] as [(String, CGFloat, Int)] {
+        let cellSize = rng.between(18, 21)
+        let x0: CGFloat = 300, y0: CGFloat = 1500
+        let span = cellSize * CGFloat(rows)
+        var grid: [Ink] = []
+        for i in 0...rows {
+            let d = CGFloat(i) * cellSize
+            grid.append(Ink(pts: [CGPoint(x: x0 - 1 + rng.signed(), y: y0 + d + rng.signed()), CGPoint(x: x0 + span + 1, y: y0 + d + rng.signed())]))
+            grid.append(Ink(pts: [CGPoint(x: x0 + d + rng.signed(), y: y0 - 1 + rng.signed()), CGPoint(x: x0 + d + rng.signed(), y: y0 + span + 1)]))
+        }
+        let cellRect = CGRect(x: x0 + cellSize, y: y0 + cellSize, width: cellSize, height: cellSize)
+        let digit = rng.between(10, 12.5)
+        grid.append(Ink(pts: place(TWO, x: cellRect.midX - 0.32 * digit, y: cellRect.midY - 0.35 * digit, size: digit)))
+        add(Scene(name: kind + " shading of a grid cell with a digit", ink: grid,
+                  candidate: hatch(rectOutline(cellRect), rng.int(8...10), &rng, angle: angle, margin: rng.between(0.5, 1.5), inset: 2),
+                  expect: []))
+    }
     return list
 }
 
