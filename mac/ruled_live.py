@@ -62,6 +62,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import unicodedata
 import urllib.parse
 import uuid
@@ -1431,6 +1432,8 @@ def _find_openssl():
     if IS_WINDOWS:
         candidates = [
             r"C:\Program Files\Git\usr\bin\openssl.exe",
+            r"C:\Program Files\Git\mingw64\bin\openssl.exe",
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), r"Programs\Git\usr\bin\openssl.exe"),
             r"C:\Program Files\OpenSSL-Win64\bin\openssl.exe",
             r"C:\Program Files (x86)\OpenSSL-Win32\bin\openssl.exe",
         ]
@@ -2106,6 +2109,18 @@ def load_receiver_id(state_dir):
 
 
 def main():
+    """Runs the receiver, or one of its commands. Without a window (Windows starts it
+    with pythonw) an error would otherwise vanish, so it goes to the log."""
+    if sys.stderr is None:
+        _setup_windows_log()
+    try:
+        return run()
+    except Exception:
+        log("Ruled Live couldn't go on:\n" + traceback.format_exc().rstrip())
+        return 1
+
+
+def run():
     parser = argparse.ArgumentParser(description="Receive live notes from Ruled on your iPad.")
     parser.add_argument("--dir", default=DEFAULT_DIR, help="where pages go (default: ~/RuledLive)")
     parser.add_argument("--port", type=int, default=0, help="TCP port (default: any free port)")

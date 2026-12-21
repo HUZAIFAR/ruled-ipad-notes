@@ -34,10 +34,13 @@ if (-not $Python) {
 # Check OpenSSL (needed once to generate the pinned TLS certificate).
 $HasOpenSSL = [bool](Get-Command openssl -ErrorAction SilentlyContinue) -or `
               (Test-Path "C:\Program Files\Git\usr\bin\openssl.exe") -or `
+              (Test-Path "C:\Program Files\Git\mingw64\bin\openssl.exe") -or `
+              (Test-Path (Join-Path $env:LOCALAPPDATA "Programs\Git\usr\bin\openssl.exe")) -or `
               (Test-Path "C:\Program Files\OpenSSL-Win64\bin\openssl.exe") -or `
               (Test-Path "C:\Program Files (x86)\OpenSSL-Win32\bin\openssl.exe")
-if (-not $HasOpenSSL) {
-    Write-Warning "OpenSSL not found. Install Git for Windows (https://git-scm.com/download/win) so Ruled Live can create its TLS certificate."
+$HasCertificate = Test-Path (Join-Path $InstallDir "state\tls\cert.pem")
+if (-not $HasOpenSSL -and -not $HasCertificate) {
+    Write-Error "OpenSSL not found, and Ruled Live needs it once to create its certificate. Install Git for Windows (https://git-scm.com/download/win), which includes it, and re-run."
 }
 
 # Install zeroconf for automatic local-network discovery from the iPad, pinned to
@@ -54,7 +57,12 @@ if ($LASTEXITCODE -ne 0) {
 $PythonW = Join-Path (Split-Path $Python) "pythonw.exe"
 $Runner = if (Test-Path $PythonW) { $PythonW } else { $Python }
 
+# An earlier copy still running would keep the new one from starting.
+Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null
 Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and $_.CommandLine.Contains($ScriptDst) } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
 $Action   = New-ScheduledTaskAction -Execute $Runner -Argument "`"$ScriptDst`"" -WorkingDirectory $InstallDir
 $CurrentUser = if ($env:USERDOMAIN) { "$env:USERDOMAIN\$env:USERNAME" } else { $env:USERNAME }
@@ -62,6 +70,9 @@ $Trigger  = New-ScheduledTaskTrigger -AtLogOn -User $CurrentUser
 $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Description "Ruled Live receiver for iPad notes" | Out-Null
 
+# Only what this start writes to the log says whether it worked.
+$Log = Join-Path $InstallDir "RuledLive.log"
+$LogStart = if (Test-Path -LiteralPath $Log) { @(Get-Content -LiteralPath $Log -Encoding UTF8).Count } else { 0 }
 Start-ScheduledTask -TaskName $TaskName
 
 # Install the ruled-live skill for each agent that's set up here (its own folder
@@ -95,7 +106,23 @@ Install-RuledSkill -Src $SharedSkillSrc -AgentHome (Join-Path $env:USERPROFILE "
 Install-RuledSkill -Src $SharedSkillSrc -AgentHome $CodexHome `
     -Dst (Join-Path $CodexHome "skills\ruled-live") -Label "Codex"
 
+$NewLines = @()
+$Ready = $false
+for ($i = 0; $i -lt 40 -and -not $Ready; $i++) {
+    Start-Sleep -Milliseconds 500
+    if (Test-Path -LiteralPath $Log) {
+        $Lines = @(Get-Content -LiteralPath $Log -Encoding UTF8)
+        if ($Lines.Count -lt $LogStart) { $LogStart = 0 }  # it starts afresh once it's big
+        $NewLines = @($Lines | Select-Object -Skip $LogStart)
+        $Ready = [bool]($NewLines -match "Ruled Live is ready")
+    }
+}
 Write-Host ""
+if (-not $Ready) {
+    Write-Host "Ruled Live is installed but didn't start. The end of its log ($Log):"
+    $NewLines | Select-Object -Last 20 | ForEach-Object { Write-Host "  $_" }
+    exit 1
+}
 Write-Host "Ruled Live is installed and running!"
 Write-Host "Logs: $InstallDir\RuledLive.log"
 Write-Host "If prompted, allow Python through Windows Defender Firewall (Private networks)."
