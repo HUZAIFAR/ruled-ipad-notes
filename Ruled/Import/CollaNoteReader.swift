@@ -42,6 +42,9 @@ enum CollaNoteReader {
         var pageCount: Int
         /// Pages written on top of a PDF. The PDF itself isn't brought across.
         var pdfPageCount: Int
+        /// Pages with something on them that couldn't be read. They are in the
+        /// note, with the ink that could be.
+        var unreadPageCount: Int
     }
 
     struct ReadError: LocalizedError {
@@ -133,19 +136,40 @@ enum CollaNoteReader {
         var strokes: [PKStroke] = []
         var inkLeft = maxInk
         var pdfPages = 0
+        var unreadPages = 0
         for (index, (_, name)) in pages.enumerated() {
             try autoreleasepool {
-                let page = try object(from: load(name))
+                // One bad page or piece of ink costs only itself. Going over
+                // a limit ends the import of the note.
+                let page: [String: Any]
+                do {
+                    page = try object(from: load(name))
+                } catch let error as TooLarge {
+                    throw error
+                } catch {
+                    unreadPages += 1
+                    return
+                }
                 if page["pdfPointer"] != nil { pdfPages += 1 }
                 let origin = PageLayout.pageRect(index).origin
                 let placement = Placement(
                     transform: CGAffineTransform(translationX: origin.x + insetX, y: origin.y).scaledBy(x: scale, y: scale),
                     scale: scale)
-                for blob in page["_dkDrawing"] as? [String] ?? [] {
-                    guard !blob.isEmpty, let bytes = Data(base64Encoded: blob) else { continue }
-                    try decodeStrokes(bytes, placement: placement, into: &strokes, inkLeft: &inkLeft)
+                var isWhole = true
+                let blobs = page["_dkDrawing"].flatMap { $0 is NSNull ? nil : $0 }
+                if blobs != nil, !(blobs is [Any]) { isWhole = false }
+                for blob in blobs as? [Any] ?? [] {
+                    guard let text = blob as? String, let bytes = Data(base64Encoded: text) else {
+                        isWhole = false
+                        continue
+                    }
+                    if try !decodeStrokes(bytes, placement: placement, into: &strokes, inkLeft: &inkLeft) { isWhole = false }
                 }
+                if !isWhole { unreadPages += 1 }
             }
+        }
+        if strokes.isEmpty, unreadPages == pages.count {
+            throw ReadError(message: "No page could be read")
         }
 
         let name = (base["name"] as? String).flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
@@ -161,10 +185,11 @@ enum CollaNoteReader {
             paper: .blank,
             drawing: PKDrawing(strokes: strokes),
             pageCount: min(PageLayout.maxPages, pages.count),
-            pdfPageCount: pdfPages)
+            pdfPageCount: pdfPages,
+            unreadPageCount: unreadPages)
     }
 
-    /// Going over one of the limits above.
+    /// Going over one of the limits above, unlike a part that can't be read.
     private struct TooLarge: LocalizedError {
         var errorDescription: String? { "Note is too large" }
     }
@@ -197,73 +222,92 @@ enum CollaNoteReader {
         let scale: CGFloat
     }
 
-    /// Adds the strokes in `bytes` to `strokes`.
+    /// Adds the strokes in `bytes` to `strokes`. Returns false when some of
+    /// it couldn't be read; throws only when the note's ink passes the limit.
     static func decodeStrokes(_ bytes: Data, placement: Placement, into strokes: inout [PKStroke],
-                              inkLeft: inout Int) throws {
-        try bytes.withUnsafeBytes { raw in
-            try Protobuf.forEachField(raw) { number, value in
-                guard number == 1, case .bytes(let message) = value else { return }
-                try autoreleasepool {
-                    if let stroke = try stroke(from: message, placement: placement, inkLeft: &inkLeft) { strokes.append(stroke) }
+                              inkLeft: inout Int) throws -> Bool {
+        var isWhole = true
+        do {
+            try bytes.withUnsafeBytes { raw in
+                try Protobuf.forEachField(raw) { number, value in
+                    guard number == 1 else { return }
+                    guard case .bytes(let message) = value else { throw Protobuf.Malformed() }
+                    try autoreleasepool {
+                        let (stroke, whole) = try stroke(from: message, placement: placement, inkLeft: &inkLeft)
+                        if let stroke { strokes.append(stroke) }
+                        if !whole { isWhole = false }
+                    }
                 }
             }
+        } catch is Protobuf.Malformed {
+            isWhole = false
         }
+        return isWhole
     }
 
     private struct RawPoint {
         var x: Float, y: Float, width: Float, time: Double
     }
 
+    /// The stroke, or as much of it as could be read, and whether that is all of it.
     private static func stroke(from message: UnsafeRawBufferPointer, placement: Placement,
-                               inkLeft: inout Int) throws -> PKStroke? {
+                               inkLeft: inout Int) throws -> (stroke: PKStroke?, isWhole: Bool) {
         var points: [RawPoint] = []
         var width: Float = 3
         var rgba: [CGFloat] = [0, 0, 0, 0]
         var tool = 1
         var created = Date()
+        var isWhole = true
 
         inkLeft -= strokeCost
-        try Protobuf.forEachField(message) { number, value in
-            switch (number, value) {
-            case (2, .bytes(let p)):
-                // Counted before it is kept. The format leaves zeros out,
-                // but a point with neither coordinate isn't one.
-                var x: Float?, y: Float?, pointWidth: Float = 0, time = 0.0
-                try Protobuf.forEachField(p) { number, value in
-                    switch (number, value) {
-                    case (1, .fixed32(let v)): x = v
-                    case (2, .fixed32(let v)): y = v
-                    case (3, .fixed32(let v)): pointWidth = v
-                    case (4, .fixed64(let v)): time = v
-                    default: break
-                    }
-                }
-                guard points.count < maxStrokePoints, x != nil || y != nil,
-                      (x ?? 0).isFinite, (y ?? 0).isFinite else { return }
-                inkLeft -= 1
-                guard inkLeft >= 0 else { throw TooLarge() }
-                points.append(RawPoint(x: x ?? 0, y: y ?? 0, width: pointWidth, time: time))
-            case (3, .bytes(let s)):
-                try Protobuf.forEachField(s) { number, value in
-                    switch (number, value) {
-                    case (1, .fixed32(let v)) where v.isFinite && v > 0: width = v
-                    case (2, .bytes(let c)):
-                        try Protobuf.forEachField(c) { number, value in
-                            if case .fixed32(let v) = value, (1...4).contains(number), v.isFinite {
-                                rgba[number - 1] = CGFloat(min(max(v, 0), 1))
-                            }
+        do {
+            try Protobuf.forEachField(message) { number, value in
+                switch (number, value) {
+                case (2, .bytes(let p)):
+                    // Counted before it is kept. The format leaves zeros out,
+                    // but a point with neither coordinate isn't one.
+                    var x: Float?, y: Float?, pointWidth: Float = 0, time = 0.0
+                    try Protobuf.forEachField(p) { number, value in
+                        switch (number, value) {
+                        case (1, .fixed32(let v)): x = v
+                        case (2, .fixed32(let v)): y = v
+                        case (3, .fixed32(let v)): pointWidth = v
+                        case (4, .fixed64(let v)): time = v
+                        default: break
                         }
-                    case (3, .varint(let v)): tool = Int(truncatingIfNeeded: v)
-                    default: break
                     }
+                    guard points.count < maxStrokePoints, x != nil || y != nil,
+                          (x ?? 0).isFinite, (y ?? 0).isFinite else {
+                        isWhole = false
+                        return
+                    }
+                    inkLeft -= 1
+                    guard inkLeft >= 0 else { throw TooLarge() }
+                    points.append(RawPoint(x: x ?? 0, y: y ?? 0, width: pointWidth, time: time))
+                case (3, .bytes(let s)):
+                    try Protobuf.forEachField(s) { number, value in
+                        switch (number, value) {
+                        case (1, .fixed32(let v)) where v.isFinite && v > 0: width = v
+                        case (2, .bytes(let c)):
+                            try Protobuf.forEachField(c) { number, value in
+                                if case .fixed32(let v) = value, (1...4).contains(number), v.isFinite {
+                                    rgba[number - 1] = CGFloat(min(max(v, 0), 1))
+                                }
+                            }
+                        case (3, .varint(let v)): tool = Int(truncatingIfNeeded: v)
+                        default: break
+                        }
+                    }
+                case (4, .fixed64(let v)):
+                    created = date(v) ?? created
+                default: break
                 }
-            case (4, .fixed64(let v)):
-                created = date(v) ?? created
-            default: break
             }
+        } catch is Protobuf.Malformed {
+            isWhole = false
         }
         guard inkLeft >= 0 else { throw TooLarge() }
-        guard let first = points.first, let last = points.last else { return nil }
+        guard let first = points.first, let last = points.last else { return (nil, isWhole) }
 
         let highlighter = tool == highlighterTool
         let alpha = highlighter ? CGFloat(0.5) : (rgba[3] > 0 ? rgba[3] : 1)
@@ -283,7 +327,7 @@ enum CollaNoteReader {
                                  size: CGSize(width: w, height: w),
                                  opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
         }
-        return PKStroke(ink: ink, path: PKStrokePath(controlPoints: strokePoints, creationDate: created))
+        return (PKStroke(ink: ink, path: PKStrokePath(controlPoints: strokePoints, creationDate: created)), isWhole)
     }
 }
 

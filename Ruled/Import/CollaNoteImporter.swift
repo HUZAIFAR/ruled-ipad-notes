@@ -16,6 +16,20 @@ final class CollaNoteImporter: ObservableObject {
         /// Imported notes that were written on a PDF, which isn't brought across.
         var onPDF: [String] = []
         var folders = 0
+        /// Imported notes with pages that couldn't be read in full, and how
+        /// many pages that is.
+        var partial: [String] = []
+        var partialPages = 0
+
+        /// What to tell the user about notes that came across incomplete.
+        var incompleteLines: [String] {
+            func names(_ all: [String]) -> String { all.prefix(5).joined(separator: ", ") + (all.count > 5 ? "…" : "") }
+            var lines: [String] = []
+            if !partial.isEmpty {
+                lines.append("\(partialPages == 1 ? "1 page" : "\(partialPages) pages") couldn’t be read in full, in: \(names(partial))")
+            }
+            return lines
+        }
     }
 
     @Published private(set) var job: LibraryExporter.Job?
@@ -59,6 +73,10 @@ final class CollaNoteImporter: ObservableObject {
                         if let id = note.sourceID { known.insert(id) }
                         summary.imported += 1
                         if note.pdfPageCount > 0 { summary.onPDF.append(note.name) }
+                        if note.unreadPageCount > 0 {
+                            summary.partial.append(note.name)
+                            summary.partialPages += note.unreadPageCount
+                        }
                     } catch {
                         summary.failed.append(item.url.deletingPathExtension().lastPathComponent)
                     }

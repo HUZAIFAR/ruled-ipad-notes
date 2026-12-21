@@ -341,7 +341,7 @@ extension LibraryRootView {
             let names = s.failed.prefix(5).joined(separator: ", ") + (s.failed.count > 5 ? "…" : "")
             lines.append("Couldn’t read \(s.failed.count): \(names)")
         }
-        return lines.joined(separator: "\n\n")
+        return (lines + s.incompleteLines).joined(separator: "\n\n")
     }
 }
 
