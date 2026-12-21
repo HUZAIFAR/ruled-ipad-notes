@@ -530,6 +530,12 @@ struct EditorToolbar: View {
         model.tapesHidden = false
     }
 
+    /// Shows the layer a tool works on: on a hidden one it would do nothing.
+    private func show(_ hidden: ReferenceWritableKeyPath<NoteEditorModel, Bool>) {
+        model.annotationsHidden = false
+        model[keyPath: hidden] = false
+    }
+
     /// A per-layer toggle. While Hide All is on every layer is hidden anyway, so
     /// the switch reads on and is locked until Hide All is turned off.
     private func layerToggle(_ title: String, symbol: String, isOn: Binding<Bool>) -> some View {
@@ -558,14 +564,20 @@ struct EditorToolbar: View {
                 Button { model.canvas?.selectAll() } label: {
                     Label("Select All Ink", systemImage: "checkmark.rectangle")
                 }
-                Button { model.tool = .space } label: {
+                Button {
+                    show(\.inkHidden)
+                    model.tool = .space
+                } label: {
                     Label("Insert Space", systemImage: "arrow.up.and.down.text.horizontal")
                 }
             }
 
             // Tools
             Section("Tools") {
-                Button { model.tool = .tape } label: {
+                Button {
+                    show(\.tapesHidden)
+                    model.tool = .tape
+                } label: {
                     Label("Study Tape", systemImage: "rectangle.fill.on.rectangle.angled.fill")
                 }
                 if model.tapeCount > 0 {
@@ -576,7 +588,10 @@ struct EditorToolbar: View {
                         Label("Reveal All Tape", systemImage: "eye")
                     }
                 }
-                Button { model.tool = .laser } label: {
+                Button {
+                    model.annotationsHidden = false
+                    model.tool = .laser
+                } label: {
                     Label("Laser Pointer", systemImage: "cursorarrow.rays")
                 }
                 Toggle(isOn: $model.rulerActive) {
@@ -586,7 +601,10 @@ struct EditorToolbar: View {
                                      set: { on in
                     // Arranging is its own mode: leave Tape, Select, Space or
                     // Laser first so only one exit is ever needed.
-                    if on { model.backToInk() }
+                    if on {
+                        show(\.imagesHidden)
+                        model.backToInk()
+                    }
                     model.arrangingImages = on
                 })) {
                     Label("Arrange Images", systemImage: "photo.on.rectangle.angled")
