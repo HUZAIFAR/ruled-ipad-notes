@@ -198,6 +198,9 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         super.viewDidLoad()
         overrideUserInterfaceStyle = .light // ink must stay dark on light paper
         view.backgroundColor = PaperRenderer.deskColor
+        // The overlays draw past their edges: without this, a text box scrolled
+        // half off the top would cover the toolbar.
+        view.clipsToBounds = true
 
         canvasView.frame = view.bounds
         canvasView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
