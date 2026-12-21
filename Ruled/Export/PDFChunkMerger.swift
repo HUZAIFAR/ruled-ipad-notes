@@ -39,6 +39,10 @@ enum PDFChunkMerger {
         guard pageCount == expectedPageCount else {
             throw Unsupported(reason: "found \(pageCount) pages, expected \(expectedPageCount)")
         }
+        // The joined file is about as big as its parts together.
+        guard files.reduce(0, { $0 + $1.byteCount }) < maxXrefOffset else {
+            throw Unsupported(reason: "too big for a cross-reference table")
+        }
 
         // New object numbers: 1 = page tree root, 2 = catalog, 3 = info,
         // 4 = null (for objects a part lists but never wrote), then every
@@ -73,6 +77,7 @@ enum PDFChunkMerger {
                     let bytes = Bytes(data)
                     for number in file.objectsToCopy {
                         try checkCancelled()
+                        guard out.offset <= maxXrefOffset else { throw Unsupported(reason: "too big for a cross-reference table") }
                         let newNumber = file.map[number]!
                         offsets[newNumber] = out.offset
                         try file.copyObject(number, as: newNumber, from: bytes, to: out)
@@ -104,7 +109,7 @@ enum PDFChunkMerger {
             let xrefOffset = out.offset
             var xref = "xref\n0 \(next)\n0000000000 65535 f \n"
             for number in 1..<next {
-                xref += String(format: "%010d 00000 n \n", offsets[number])
+                xref += try xrefEntry(offset: offsets[number])
             }
             let id = UUID().uuidString.replacingOccurrences(of: "-", with: "")
             xref += "trailer\n<< /Size \(next) /Root \(catalogNumber) 0 R /Info \(infoNumber) 0 R /ID [ <\(id)> <\(id)> ] >>\n"
@@ -115,6 +120,18 @@ enum PDFChunkMerger {
             try? FileManager.default.removeItem(at: destination)
             throw error
         }
+    }
+
+    /// Largest byte offset a classic cross-reference entry can hold (ten digits).
+    static let maxXrefOffset = 9_999_999_999
+
+    /// One in-use cross-reference entry: the offset as ten digits.
+    /// (`String(format: "%010d")` reads only 32 bits of an `Int`, so past
+    /// 2 GiB it wrote wrong or negative offsets.)
+    static func xrefEntry(offset: Int) throws -> String {
+        guard offset >= 0, offset <= maxXrefOffset else { throw Unsupported(reason: "offset \(offset) doesn't fit the cross-reference table") }
+        let digits = String(offset)
+        return String(repeating: "0", count: 10 - digits.count) + digits + " 00000 n \n"
     }
 
     // MARK: Reading one part
