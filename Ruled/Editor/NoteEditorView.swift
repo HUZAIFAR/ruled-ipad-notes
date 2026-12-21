@@ -16,6 +16,10 @@ struct NoteEditorView: View {
     @State private var holdingAlerts = false
     /// Parts that Start Fresh couldn't open for saving, to say so.
     @State private var stillReadOnly: Set<NoteLayer>?
+    /// Waiting for the last changes to be saved before leaving.
+    @State private var closing = false
+    /// The note was to be closed, but these parts couldn't be saved.
+    @State private var unsavedAtClose: NoteParts?
 
     private var unreadableTitle: String {
         model.unreadableLayers.contains(.drawing) ? "This note’s handwriting couldn’t be read"
@@ -258,13 +262,16 @@ struct NoteEditorView: View {
         case unreadable
         /// Start Fresh left these parts read-only: no copy of them was kept.
         case stillReadOnly(Set<NoteLayer>)
+        /// The note was to be closed with these parts not on disk.
+        case unsavedAtClose(NoteParts)
         case saveFailure(LibraryStore.SaveFailure)
     }
 
     fileprivate var editorAlert: EditorAlert? {
         if !model.unreadableLayers.isEmpty && !unreadableAnswered { return .unreadable }
         if let layers = stillReadOnly { return .stillReadOnly(layers) }
-        if let failure = model.saveFailures.first { return .saveFailure(failure) }
+        if let parts = unsavedAtClose { return .unsavedAtClose(parts) }
+        if !closing, let failure = model.saveFailures.first { return .saveFailure(failure) }
         return nil
     }
 
@@ -287,6 +294,7 @@ struct NoteEditorView: View {
         switch alert {
         case .unreadable: return unreadableTitle
         case .stillReadOnly: return "Part of this note stays read-only"
+        case .unsavedAtClose: return "This note isn’t saved"
         case .saveFailure: return "Couldn’t save"
         }
     }
@@ -298,9 +306,11 @@ struct NoteEditorView: View {
         case .stillReadOnly(let layers):
             return "No copy of this note’s \(Self.list(layers)) could be kept, so they can’t be started fresh: "
                 + "changes to them, and new ones you add, won’t be saved."
+        case .unsavedAtClose(let parts):
+            return "Ruled couldn’t save the \(parts.label). The iPad may be out of space. "
+                + "If you close the note, Ruled keeps your changes and tries again, but they are lost if the app quits first."
         case .saveFailure(let failure):
             return failure.description
-                + (failure.isRetried ? " Your changes are still here, and Ruled keeps trying to save them." : "")
         }
     }
 
@@ -335,6 +345,20 @@ struct NoteEditorView: View {
             Button("OK", role: .cancel) {
                 settleAlert { stillReadOnly = nil }
             }
+        case .unsavedAtClose:
+            // Any of them also answers the alert about the failure itself.
+            Button("Retry") {
+                settleAlert { (unsavedAtClose, model.saveFailures) = (nil, []) }
+                close()
+            }
+            Button("Export") {
+                settleAlert { (unsavedAtClose, model.saveFailures) = (nil, []) }
+                model.canvas?.share(.pdf)
+            }
+            Button("Close Anyway", role: .destructive) {
+                settleAlert { (unsavedAtClose, model.saveFailures) = (nil, []) }
+                leave()
+            }
         case .saveFailure:
             Button("OK", role: .cancel) {
                 settleAlert { model.saveFailures = Array(model.saveFailures.dropFirst()) }
@@ -350,11 +374,32 @@ struct NoteEditorView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { holdingAlerts = false }
     }
 
+    /// Closes the note once its last changes are on disk, which normally is
+    /// at once. When they can't be saved the note stays open and asks.
     private func close() {
+        guard !closing else { return }
         audio.stopRecording()
         audio.stopPlayback()
-        model.stopShowingSaveFailures()
         model.canvas?.flushSave()
+        let store = model.store, id = model.noteID
+        guard store.hasUnsavedChanges(id) else { return leave() }
+        closing = true
+        store.finishSaving(id) { saved in
+            guard closing else { return }
+            if saved { return leave() }
+            closing = false
+            unsavedAtClose = store.failingParts[id] ?? .ink
+        }
+        // A long note may take longer than anyone should wait. The store has
+        // the changes, and the library tells if they can't be saved after all.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+            if closing, store.failingParts[id] == nil { leave() }
+        }
+    }
+
+    private func leave() {
+        closing = false
+        model.stopShowingSaveFailures()
         dismiss()
     }
 

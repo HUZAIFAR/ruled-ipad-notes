@@ -294,8 +294,8 @@ final class NoteEditorModel: ObservableObject {
             .store(in: &storeWatch)
     }
 
-    /// The note is closing: leaves a save that fails from here on (the last
-    /// one, usually) for the library to show, as this editor no longer can.
+    /// The note is closing: leaves a save that fails from here on for the
+    /// library to show, as this editor no longer can.
     func stopShowingSaveFailures() {
         storeWatch = []
     }

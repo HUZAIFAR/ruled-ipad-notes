@@ -70,6 +70,7 @@ final class LibraryStore: ObservableObject {
 
         var description: String {
             "Ruled couldn’t save the \(what): \(message)"
+                + (isRetried ? " Your changes are kept, and Ruled tries again while it’s running." : "")
         }
     }
 
@@ -1234,6 +1235,20 @@ final class LibraryStore: ObservableObject {
             if changed, !libraryLoadFailed { file.isBehind = true }
         }
         startSave(of: id)
+    }
+
+    /// Whether a note has changes that aren't on disk yet.
+    func hasUnsavedChanges(_ id: UUID) -> Bool {
+        unsavedChanges(of: id) != nil
+    }
+
+    /// Writes what a note still has unsaved, now, and then says on the main
+    /// thread whether everything is on disk.
+    func finishSaving(_ id: UUID, done: @escaping (_ saved: Bool) -> Void) {
+        startSave(of: id)
+        saveQueue.async { [self] in
+            DispatchQueue.main.async { done(!self.hasUnsavedChanges(id)) }
+        }
     }
 
     /// Writes a note's waiting changes, and then library.json if it is behind.
