@@ -156,6 +156,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
         imagesDisplay.frame = view.bounds
         imagesDisplay.setItems(model.initialImages)
+        // Images Live couldn't draw yet were opened: their pages go again.
+        imagesDisplay.onFullImagesOpened = { LiveShareService.shared.noteDidChange() }
         view.addSubview(imagesDisplay)
 
         view.addSubview(canvasView)
@@ -1416,7 +1418,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         let newBoxes = duplicated(textOverlay.boxes, page: \.pageIndex,
                                   copy: { var d = $0; d.id = UUID(); d.pageIndex = index + 1; return d },
                                   shift: { var d = $0; d.pageIndex += 1; return d })
-        let sourcePictures = imagesDisplay.items.contains { $0.pageIndex == index } ? imagesDisplay.cachedImages : [:]
+        let sourcePictures = imagesDisplay.fullResolutionImages(of: imagesDisplay.items.filter { $0.pageIndex == index })
         let newImages = duplicated(imagesDisplay.items, page: \.pageIndex,
                                    copy: { img in
                                        let dupID = UUID()
@@ -1959,7 +1961,7 @@ extension CanvasViewController: LiveNoteSource {
                             pdfPageMap: model.pdfPageMap,
                             textBoxes: textOverlay.boxes,
                             pageImages: imagesDisplay.items,
-                            cachedImages: imagesDisplay.items.isEmpty ? [:] : imagesDisplay.cachedImages.compactMapValues(\.cgImage),
+                            cachedImages: imagesDisplay.items.isEmpty ? [:] : imagesDisplay.liveImages,
                             overlayVersion: overlayVersion,
                             stickies: model.annotationsHidden || model.stickiesHidden ? [] : stickyOverlay.notes,
                             tapes: model.annotationsHidden || model.tapesHidden ? [] : tapeOverlay.strips)

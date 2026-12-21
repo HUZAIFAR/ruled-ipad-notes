@@ -143,6 +143,7 @@ final class PageImagesDisplayView: UIView {
         }
         items = newItems
         pendingImages = pendingImages.filter { keep.contains($0.key) }
+        openedFiles = openedFiles.filter { keep.contains($0.key) }
         failures = [:]  // retry anything that failed before (e.g. a file that was still being written)
         updateVisibleLayers()
     }
@@ -156,21 +157,87 @@ final class PageImagesDisplayView: UIView {
         updateVisibleLayers()
     }
 
-    /// Full-resolution images for export, Live and page duplication: an image
-    /// read lazily from the file (decoded only when drawn, off the main thread)
-    /// or, while its file is still being written, the upright inserted image.
-    /// Never the reduced display bitmaps.
-    var cachedImages: [UUID: UIImage] {
-        var result: [UUID: UIImage] = [:]
+    // MARK: Full-resolution images (Live, page duplication)
+    //
+    // An image read lazily from its file (decoded only when drawn, off the
+    // main thread, and not kept) or, while its file is still being written,
+    // the upright inserted image. Never the reduced display bitmaps.
+
+    /// Images opened from their files, with the file each came from.
+    private var openedFiles: [UUID: (fileName: String, image: CGImage)] = [:]
+    private var opening: Set<UUID> = []
+    private var openFailedAt: [UUID: CFTimeInterval] = [:]
+    private let openQueue = DispatchQueue(label: "ruled.page-images.open", qos: .utility)
+    /// Called on the main thread when images opened for `liveImages` are
+    /// ready, so Live can send their pages.
+    var onFullImagesOpened: (() -> Void)?
+
+    /// Full-resolution images for Live, without opening files on the main
+    /// thread: those opened already, or the inserted image while its file is
+    /// still being written. The others are opened off the main thread and
+    /// reported through `onFullImagesOpened`; Live leaves them out until then.
+    var liveImages: [UUID: CGImage] {
+        var result: [UUID: CGImage] = [:]
+        var toOpen: [PageImage] = []
         for item in items {
-            if let url = SafeFileName.url(in: folderURL, item.fileName),
-               let cg = PageImageLoader.lazyImage(at: url) {
+            if let opened = openedFiles[item.id], opened.fileName == item.fileName {
+                result[item.id] = opened.image
+                continue
+            }
+            if let pending = pendingImages[item.id]?.cgImage { result[item.id] = pending }
+            toOpen.append(item)
+        }
+        openSoon(toOpen)
+        return result
+    }
+
+    /// Full-resolution images of `wanted`, opening their files now if need be
+    /// (to duplicate one page's images).
+    func fullResolutionImages(of wanted: [PageImage]) -> [UUID: UIImage] {
+        var result: [UUID: UIImage] = [:]
+        for item in wanted {
+            if let opened = openedFiles[item.id], opened.fileName == item.fileName {
+                result[item.id] = UIImage(cgImage: opened.image)
+            } else if let url = SafeFileName.url(in: folderURL, item.fileName),
+                      let cg = PageImageLoader.lazyImage(at: url) {
                 result[item.id] = UIImage(cgImage: cg)
             } else if let pending = pendingImages[item.id] {
                 result[item.id] = pending
             }
         }
         return result
+    }
+
+    private func openSoon(_ wanted: [PageImage]) {
+        let now = CACurrentMediaTime()
+        let jobs = wanted.compactMap { item -> (id: UUID, fileName: String, url: URL)? in
+            // A file that wasn't there (yet) is tried again after a moment.
+            guard !opening.contains(item.id), now - (openFailedAt[item.id] ?? 0) > 2,
+                  let url = SafeFileName.url(in: folderURL, item.fileName) else { return nil }
+            return (item.id, item.fileName, url)
+        }
+        guard !jobs.isEmpty else { return }
+        for job in jobs { opening.insert(job.id) }
+        openQueue.async { [weak self] in
+            let opened = jobs.map { (id: $0.id, fileName: $0.fileName, image: PageImageLoader.lazyImage(at: $0.url)) }
+            DispatchQueue.main.async { self?.finishOpening(opened) }
+        }
+    }
+
+    private func finishOpening(_ opened: [(id: UUID, fileName: String, image: CGImage?)]) {
+        var added = false
+        for entry in opened {
+            opening.remove(entry.id)
+            guard let image = entry.image else {
+                openFailedAt[entry.id] = CACurrentMediaTime()
+                continue
+            }
+            openFailedAt[entry.id] = nil
+            guard items.contains(where: { $0.id == entry.id && $0.fileName == entry.fileName }) else { continue }
+            openedFiles[entry.id] = (entry.fileName, image)
+            added = true
+        }
+        if added { onFullImagesOpened?() }
     }
 
     // MARK: Per-frame layout
@@ -371,6 +438,7 @@ final class PageImagesDisplayView: UIView {
     @objc private func releaseMemory() {
         releaseCachedBitmaps()
         reusableLayers.removeAll()
+        openedFiles.removeAll()
         // The inserted image is only needed until its file exists.
         for (id, _) in pendingImages {
             if let item = items.first(where: { $0.id == id }),
