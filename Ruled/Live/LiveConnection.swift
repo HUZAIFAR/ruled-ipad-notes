@@ -55,6 +55,9 @@ extension String {
 /// so nothing else on the network can pose as the Mac and collect the key.
 /// With no pin yet (first contact), the certificate is accepted and recorded.
 final class LiveConnection: @unchecked Sendable {
+    /// The longest reply taken. A list of many sessions with long titles passes 64 KB.
+    static let maxReply = 512 * 1024
+
     private let connection: NWConnection
     private let queue = DispatchQueue(label: "app.ruled.live.connection")
     private let seen: Seen
@@ -133,7 +136,7 @@ final class LiveConnection: @unchecked Sendable {
             let prefix = try await self.receive(exactly: 8, step)
             let headerLength = Int(prefix.bigEndianUInt32(at: 0))
             let payloadLength = Int(prefix.bigEndianUInt32(at: 4))
-            guard headerLength > 0, headerLength <= 64 * 1024, payloadLength <= 1 << 20 else {
+            guard headerLength > 0, headerLength <= Self.maxReply, payloadLength <= 1 << 20 else {
                 throw LiveError.badReply
             }
             let body = try await self.receive(exactly: headerLength, step)

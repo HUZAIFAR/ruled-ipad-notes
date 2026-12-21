@@ -426,7 +426,9 @@ final class LiveShareService: ObservableObject {
                 let connection = try await self.openPinned(mac, pin: pin, timeout: 6)
                 defer { connection.close() }
                 let reply = try await connection.request(
-                    ["type": "sessions", "protocol": Self.protocolVersion, "token": token], timeout: 10)
+                    // `maxReply`: older receivers ignore it, newer ones list more sessions.
+                    ["type": "sessions", "protocol": Self.protocolVersion, "token": token,
+                     "maxReply": LiveConnection.maxReply], timeout: 10)
                 if self.paired?.id == targetMacID, !Task.isCancelled {
                     switch reply.type {
                     case "sessions":
