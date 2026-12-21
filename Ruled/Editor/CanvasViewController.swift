@@ -819,13 +819,26 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         refreshKnownStrokeCount(force: true)
     }
 
-    /// Empties the redo stack: registering any step does, so register one on a
-    /// throwaway target and take it off again.
+    /// Empties the redo stack: registering any step does, so register one that
+    /// does nothing in a group of its own, and undo it without a redo. (Only
+    /// removing its action would leave the empty group: an Undo doing nothing.)
     private func clearRedoStack() {
-        guard noteUndoManager.canRedo else { return }
+        let manager = noteUndoManager
+        guard manager.canRedo else { return }
         let token = NSObject()
-        noteUndoManager.registerUndo(withTarget: token) { _ in }
-        noteUndoManager.removeAllActions(withTarget: token)
+        if manager.groupingLevel == 0 {
+            manager.groupsByEvent = false
+            manager.beginUndoGrouping()
+            manager.registerUndo(withTarget: token) { _ in }
+            manager.endUndoGrouping()
+            manager.disableUndoRegistration()
+            manager.undoNestedGroup()
+            manager.enableUndoRegistration()
+            manager.groupsByEvent = true
+        } else {
+            manager.registerUndo(withTarget: token) { _ in }
+            manager.removeAllActions(withTarget: token)
+        }
         updateUndoState()
     }
 
