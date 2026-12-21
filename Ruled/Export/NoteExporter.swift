@@ -35,6 +35,40 @@ final class ExportCancellation: @unchecked Sendable {
     }
 }
 
+/// The strokes on each page of a drawing, sorted out once instead of going
+/// through the whole note for every page. A page drawn from its own strokes
+/// looks the same and takes about half the time in a long note.
+struct PageInk {
+    private var pages: [Int: [PKStroke]] = [:]
+
+    init(_ drawing: PKDrawing) {
+        for stroke in drawing.strokes {
+            // A little more than its bounds, so no edge of it can be missed.
+            let bounds = stroke.renderBounds.insetBy(dx: -8, dy: -8)
+            let first = PageLayout.pageIndex(atY: bounds.minY)
+            let last = min(PageLayout.pageIndex(atY: bounds.maxY), PageLayout.maxPages - 1)
+            // Ink past the last page a note can have isn't exported (and an
+            // empty range would crash).
+            guard first <= last else { continue }
+            for page in first...last where bounds.intersects(PageLayout.pageRect(page)) {
+                pages[page, default: []].append(stroke)
+            }
+        }
+    }
+
+    /// The page's ink at `scale` pixels per point, or nil if it has none.
+    func image(ofPage page: Int, scale: CGFloat) -> UIImage? {
+        guard let strokes = pages[page] else { return nil }
+        var image: UIImage?
+        UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+            image = PKDrawing(strokes: strokes).image(from: PageLayout.pageRect(page), scale: scale)
+        }
+        return image
+    }
+
+    func isEmpty(page: Int) -> Bool { pages[page] == nil }
+}
+
 /// Turns notes into PDFs or PNGs, and whole folders into a folder of PDFs (or a ZIP).
 /// Pages are rendered one at a time so even a 500-page note stays light on memory.
 enum NoteExporter {
@@ -201,7 +235,7 @@ enum NoteExporter {
         let layerCount = exportPageCount(for: drawing, stickies: stickies, textBoxes: textBoxes,
                                          pageImages: pageImages, tapes: tapes)
         let count = min(PageLayout.maxPages, max(layerCount, pageCount ?? 1))
-        let inked = inkedPages(drawing)
+        let ink = PageInk(drawing)
         let folder = try freshExportFolder()
         let reader: PDFBackdrop.PageReader?
         if let pdfURL {
@@ -231,12 +265,12 @@ enum NoteExporter {
                     var failure: Error?
                     let data = renderer.pngData { ctx in
                         do {
-                            try drawPage(index, of: drawing, style: style, paperColor: paperColor,
+                            try drawPage(index, ink: ink, style: style, paperColor: paperColor,
                                          pdfReader: reader, pdfPageIndex: pdfPageIndex,
                                          stickies: pageStickies, textBoxes: pageTexts,
                                          pageImages: imgs, imagesFolder: imagesFolder,
                                          tapes: pageTapes,
-                                         inked: inked, in: ctx.cgContext, inkScale: pngScale,
+                                         in: ctx.cgContext, inkScale: pngScale,
                                          cancellation: cancellation)
                         } catch {
                             failure = error
@@ -283,7 +317,7 @@ enum NoteExporter {
         let layerCount = exportPageCount(for: drawing, stickies: stickies, textBoxes: textBoxes,
                                          pageImages: pageImages, tapes: tapes)
         let count = min(PageLayout.maxPages, max(layerCount, pageCount ?? 1))
-        let inked = inkedPages(drawing)
+        let ink = PageInk(drawing)
         var chunk = pagesPerChunk(backgroundBytesPerPage: 0)
         // The background, opened afresh for every chunk (see below).
         var reader: PDFBackdrop.PageReader?
@@ -313,12 +347,12 @@ enum NoteExporter {
             let pageTexts = textBoxes.filter { $0.pageIndex == index }
             let imgs = pageImages.filter { $0.pageIndex == index }
             let pageTapes = tapes.filter { $0.pageIndex == index }
-            try drawPage(index, of: drawing, style: style, paperColor: paperColor,
+            try drawPage(index, ink: ink, style: style, paperColor: paperColor,
                          pdfReader: reader, pdfPageIndex: pdfPageIndex,
                          stickies: pageStickies, textBoxes: pageTexts,
                          pageImages: imgs, imagesFolder: imagesFolder,
                          tapes: pageTapes,
-                         inked: inked, in: cg, inkScale: inkScale,
+                         in: cg, inkScale: inkScale,
                          cancellation: cancellation)
         }
 
@@ -605,6 +639,7 @@ enum NoteExporter {
     /// One page as a PNG, as the PNG export draws it (used by Live), except that
     /// study tape shows as it does on screen: covered tape is opaque, peeled-back
     /// tape a faint dashed outline. Overlays that are empty cost nothing.
+    /// For several pages of one drawing, make its `PageInk` once and pass it.
     static func pagePNG(_ index: Int, of drawing: PKDrawing, style: PaperStyle,
                         paperColor: PaperColor = .white,
                         pdfURL: URL? = nil, pdfPageIndex: Int? = nil,
@@ -613,14 +648,14 @@ enum NoteExporter {
                         cachedImages: [UUID: CGImage] = [:],
                         stickies: [StickyNote] = [],
                         tapes: [TapeStrip] = [],
+                        ink: PageInk? = nil,
                         scale: CGFloat = pngScale) -> Data {
         let format = UIGraphicsImageRendererFormat()
         format.scale = scale
         format.opaque = true
         format.preferredRange = .standard
         let renderer = UIGraphicsImageRenderer(size: PageLayout.pageSize, format: format)
-        let rect = PageLayout.pageRect(index)
-        let inked: Set<Int> = drawing.strokes.contains { $0.renderBounds.intersects(rect) } ? [index] : []
+        let ink = ink ?? PageInk(drawing)
         let pageTexts = textBoxes.isEmpty ? [] : textBoxes.filter { $0.pageIndex == index }
         let pageImgs = pageImages.isEmpty ? [] : pageImages.filter { $0.pageIndex == index }
         let pageTapes = tapes.isEmpty ? [] : tapes.filter { $0.pageIndex == index }
@@ -662,13 +697,7 @@ enum NoteExporter {
                 }
                 UIGraphicsPopContext()
             }
-            if inked.contains(index) {
-                var ink: UIImage?
-                UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
-                    ink = drawing.image(from: rect, scale: scale)
-                }
-                ink?.draw(in: CGRect(origin: .zero, size: PageLayout.pageSize))
-            }
+            ink.image(ofPage: index, scale: scale)?.draw(in: CGRect(origin: .zero, size: PageLayout.pageSize))
             for box in pageTexts {
                 box.drawInExportContext(ctx.cgContext)
             }
@@ -686,7 +715,7 @@ enum NoteExporter {
     /// Paper or PDF background first, then images, then ink, then text boxes, then tape, then sticky notes.
     /// Throws `BackgroundUnavailable` if the PDF background had to be opened
     /// again and couldn't be; a page the PDF doesn't have is drawn on paper.
-    private static func drawPage(_ index: Int, of drawing: PKDrawing, style: PaperStyle,
+    private static func drawPage(_ index: Int, ink: PageInk, style: PaperStyle,
                                  paperColor: PaperColor,
                                  pdfReader: PDFBackdrop.PageReader?, pdfPageIndex: Int?,
                                  stickies: [StickyNote],
@@ -694,7 +723,7 @@ enum NoteExporter {
                                  pageImages: [PageImage] = [],
                                  imagesFolder: URL? = nil,
                                  tapes: [TapeStrip] = [],
-                                 inked: Set<Int>, in ctx: CGContext, inkScale: CGFloat,
+                                 in ctx: CGContext, inkScale: CGFloat,
                                  cancellation: ExportCancellation?) throws {
         let page: CGPDFPage?
         do {
@@ -713,15 +742,11 @@ enum NoteExporter {
         if let imagesFolder {
             for img in pageImages { img.drawInExportContext(ctx, folderURL: imagesFolder) }
         }
-        if inked.contains(index) {
-            let ink = try ExportActivity.shared.drawInForeground(cancellation) {
-                var image: UIImage?
-                UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
-                    image = drawing.image(from: PageLayout.pageRect(index), scale: inkScale)
-                }
-                return image
+        if !ink.isEmpty(page: index) {
+            let image = try ExportActivity.shared.drawInForeground(cancellation) {
+                ink.image(ofPage: index, scale: inkScale)
             }
-            ink?.draw(in: CGRect(origin: .zero, size: PageLayout.pageSize))
+            image?.draw(in: CGRect(origin: .zero, size: PageLayout.pageSize))
         }
         for box in textBoxes {
             box.drawInExportContext(ctx)
@@ -732,21 +757,6 @@ enum NoteExporter {
         for sticky in stickies {
             sticky.drawInExportContext(ctx)
         }
-    }
-
-    /// Pages touched by at least one stroke, so blank pages skip ink rendering.
-    private static func inkedPages(_ drawing: PKDrawing) -> Set<Int> {
-        var pages = Set<Int>()
-        for stroke in drawing.strokes {
-            let b = stroke.renderBounds
-            let first = PageLayout.pageIndex(atY: b.minY)
-            let last = min(PageLayout.pageIndex(atY: b.maxY), PageLayout.maxPages - 1)
-            // Ink past the last page a note can have isn't exported (and an
-            // empty range would crash).
-            guard first <= last else { continue }
-            for p in first...last { pages.insert(p) }
-        }
-        return pages
     }
 
     // MARK: Files
