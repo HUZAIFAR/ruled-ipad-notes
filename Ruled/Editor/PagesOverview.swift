@@ -20,14 +20,14 @@ struct PagesOverview: View {
 
     init(model: NoteEditorModel) {
         self.model = model
-        let drawing = model.canvas?.activeDrawing ?? PKDrawing()
-        let stickies = model.canvas?.currentStickies ?? []
-        _thumbnails = StateObject(wrappedValue: PageThumbnails(drawing: drawing,
+        // The editor makes this view again whenever it updates; the note is
+        // only read for the first one, when SwiftUI asks for the object.
+        _thumbnails = StateObject(wrappedValue: PageThumbnails(drawing: model.canvas?.activeDrawing ?? PKDrawing(),
                                                                style: model.paperStyle,
                                                                paperColor: model.paperColor,
                                                                pdfURL: model.pdfURL,
                                                                pdfPageMap: model.pdfPageMap,
-                                                               stickies: stickies))
+                                                               stickies: model.canvas?.currentStickies ?? []))
     }
 
     var body: some View {
