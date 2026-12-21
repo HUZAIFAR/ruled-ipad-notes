@@ -244,6 +244,9 @@ final class NoteEditorModel: ObservableObject {
         initialTapes = tapes
         tapeCount = tapes.count
         stickyCount = stickies.count
+        // The audio controller loads audio.json later; read it now so an
+        // unreadable index is already marked when the layers are snapshotted.
+        _ = store.loadAudioRecordings(for: note.id)
         unreadableLayers = store.unreadableLayers(for: note.id)
         let minPages = max(note.pageCount, note.pdfPageMap?.count ?? 1)
         pageCount = max(minPages, PageLayout.pagesNeeded(for: drawing.bounds))

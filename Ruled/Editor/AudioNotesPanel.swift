@@ -197,10 +197,12 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys,
                                                                   options: [.skipsHiddenFiles])) ?? []
         var adopted: [AudioRecording] = []
+        var seen = Set(indexed.map { $0.lowercased() })
         for url in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
             let name = url.lastPathComponent
             guard Self.audioExtensions.contains(url.pathExtension.lowercased()),
-                  !indexed.contains(name), SafeFileName.isValid(name) else { continue }
+                  !seen.contains(name.lowercased()), SafeFileName.isValid(name) else { continue }
+            seen.insert(name.lowercased())
             let values = try? url.resourceValues(forKeys: Set(keys))
             guard (values?.fileSize ?? 0) > 0 else { continue }
             let title = nextRecordingTitle(extra: adopted.count) + " (recovered)"
@@ -210,7 +212,12 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         if !adopted.isEmpty {
             recordings.append(contentsOf: adopted)
             recordings.sort { $0.created > $1.created }
-            store.saveAudioRecordings(recordings, for: noteID)
+            // While audio.json is protected (unreadable) nothing can be written:
+            // the files show in memory only, and are adopted again (never
+            // duplicated on disk) the next time the note opens.
+            if !store.unreadableLayers(for: noteID).contains(.audio) {
+                store.saveAudioRecordings(recordings, for: noteID)
+            }
         }
         for rec in recordings where !(rec.duration.isFinite && rec.duration > 0) {
             measure(rec)
