@@ -71,7 +71,7 @@ This copies `mac/ruled_live.py` (uses only system Python) to `~/Library/Applicat
 powershell -ExecutionPolicy Bypass -File windows\install.ps1
 ```
 
-This installs `mac/ruled_live.py` into `%LOCALAPPDATA%\RuledLive\`, installs `zeroconf` for automatic Wi‑Fi discovery, and registers a silent background startup task (`RuledLive`). Allow Python through Windows Defender Firewall (Private networks) if prompted. Run `windows\uninstall.ps1` to stop and remove the startup task. Note: OpenSSL (bundled with Git for Windows) is used once to create the pinned TLS certificate.
+This installs `mac/ruled_live.py` into `%LOCALAPPDATA%\RuledLive\`, installs `zeroconf` for automatic Wi‑Fi discovery, and registers a silent background startup task (`RuledLive`). Allow Python through Windows Defender Firewall (Private networks) if prompted. Run `windows\uninstall.ps1` to stop and remove the startup task. Note: OpenSSL (bundled with Git for Windows) is used once to create the pinned TLS certificate, so the installer stops if it can't find it.
 
 > Long-term App Store plan: the companion receiver scripts (`mac/` and `windows/`) are self-contained so they can be hosted in a dedicated public GitHub repo that App Store users install on their computer. Update `LiveShareService.companionRepoURL` once that repo is published.
 
@@ -85,7 +85,7 @@ On a follow-up check, each agent compares `receivedAt` and `pages[].receivedAt` 
 
 ### Connect the iPad (once)
 
-1. Open a note and tap the radio-waves button in its toolbar. The first time, allow **Local Network** access.
+1. Open a note and tap the radio-waves button in its toolbar. The first time, Ruled explains where shared notes go and which AI assistants can read them there. Nothing is sent or looked for until you tap **Continue**. Then allow **Local Network** access.
 2. Tap **Connect** next to your Mac. The Mac shows a dialog with its **security code**.
 3. Type the 6 digits on the iPad. That's it: the iPad keeps a key of its own, so you never need the code again on this iPad.
 
@@ -98,7 +98,9 @@ In the same panel, under **Share this note with**, pick a Claude session (the li
 - blue: sending
 - orange: something needs attention (open the panel to see what)
 
-The page on screen goes first, other changed pages follow, and your last stroke goes out the moment you switch apps, so the copy on the Mac is current by the time you ask. Turning a note **Off** marks the Mac's copy as the last one.
+The page on screen goes first, other changed pages follow, and your last stroke goes out the moment you switch apps, so the copy on the Mac is current by the time you ask. Turning a note **Off** stops sending at once and marks the Mac's copy as the last one.
+
+A note's session belongs to the computer it was picked on. If you connect another computer, notes shared with the first one aren't sent to it until you pick a session there. **Turn Off Live to Computer** in the panel (under ••• when a computer is connected) takes your permission back: it stops everything and sets every note to Off.
 
 ### Ask Claude
 
@@ -126,14 +128,14 @@ shows today's code. `--new-code` makes a new one now (and unlocks connecting aft
 ### If something's off
 
 - **"Looking for <Mac>…"**: the Mac is asleep, on a different Wi‑Fi, or Ruled Live isn't running. Check with `launchctl print gui/$(id -u)/app.ruled.live | grep state`; the log is `~/Library/Logs/RuledLive.log`.
-- **"<Mac> didn't prove it's the Mac you connected"**: the Mac's certificate changed, usually because Ruled Live was uninstalled and installed again (that makes a new one). Choose **Forget This Mac** under ••• in the panel, then connect again with the code.
+- **"Something on this network says it's <Mac> but isn't the computer you connected"**: if you uninstalled and installed Ruled Live again, it has a new certificate: choose **Forget This Mac** under ••• in the panel, then connect again with the code. If you didn't, another device may be posing as your Mac; nothing was sent to it.
 - **"Ruled isn't allowed on the local network"**: turn on **Settings › Ruled › Local Network** on the iPad.
 - **Too many wrong codes**: run the command above with `--new-code`.
 - **"<Mac> needs its security code again"**: the Mac forgot this iPad (`--forget-devices`, or it was reinstalled). Tap **Connect** and type the code.
 
 ### Development
 
-- Test the receiver without touching the real one: `/usr/bin/python3 mac/ruled_live.py --dir /tmp/somewhere --test-mode`. A test receiver writes its codes to its log instead of showing a dialog, and advertises `_ruledlive-dev._tcp`, which only the **simulator** build looks for; real iPads only look for `_ruledlive._tcp`.
+- Test the receiver without touching the real one: `/usr/bin/python3 mac/ruled_live.py --dir /tmp/somewhere --test-mode`. A test receiver writes its codes to its log instead of showing a dialog, and advertises `_ruledlive-dev._tcp`, which only the **simulator** build looks for; real iPads only look for `_ruledlive._tcp`. Its keys and codes go in a hidden folder beside `--dir` (`/tmp/.somewhere-state`).
 - Protocol (version 2): TLS; each message is `[u32 header length][u32 payload length][JSON header][payload]`. `pair` (no code: the Mac shows its code; with `code`: returns a key), then `hello` (key, note, Claude session), `page` (one PNG), `commit` (title, pages, page on screen, `ipadState`), and `sessions` (the Mac's Claude Code sessions, from `~/.claude/projects`).
 
 ## Project layout
