@@ -150,6 +150,7 @@ enum PenGestures {
         let context = shape.context, reach = shape.reach
         var targets: [ScribbleTarget] = []
         var pieces: [Int: Int] = [:]
+        var covered = Set<Int>()
         var underIt = 0
         for (index, stroke) in existing.enumerated() {
             let bounds = stroke.renderBounds
@@ -159,7 +160,7 @@ enum PenGestures {
                 // So much ink under one stroke is never a mistake to erase.
                 if underIt > ScribbleCore.maxNearby { return nil }
             }
-            if visibleSamples(of: stroke).contains(where: isCovered) { continue }
+            if visibleSamples(of: stroke).contains(where: isCovered) { covered.insert(index) }
             let path = stroke.path, isMasked = stroke.mask != nil
             for range in visibleRanges(of: stroke) {
                 // Points on the curve every couple of screen points, so a long
@@ -175,7 +176,13 @@ enum PenGestures {
                                               isHighlighter: stroke.ink.inkType == .marker))
             }
         }
-        guard let hits = ScribbleCore.strokesToErase(under: shape, among: targets) else { return nil }
+        guard var hits = ScribbleCore.strokesToErase(under: shape, among: targets) else { return nil }
+        if !covered.isEmpty {
+            // Ink partly under tape still shows this to be shading (a box
+            // around it), but it isn't a reason to erase what can be seen.
+            guard let visible = ScribbleCore.strokesToErase(under: shape, among: targets.filter { !covered.contains($0.index) }) else { return nil }
+            hits.removeAll { !visible.contains($0) }
+        }
         let erased = Dictionary(grouping: hits, by: { $0 }).filter { $0.value.count == pieces[$0.key] }.keys.sorted()
         return erased.isEmpty ? nil : erased
     }
