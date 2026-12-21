@@ -220,7 +220,7 @@ struct LivePanel: View {
                         .padding(.top, 8)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                row("Off", detail: "Stays on this iPad", selected: live.currentSession == nil) {
+                row("Off", detail: "Stays on this \(ThisDevice.name)", selected: live.currentSession == nil) {
                     live.share(with: nil)
                 }
                 let all = sessions
@@ -420,7 +420,7 @@ struct LivePanel: View {
             Button("Forget This Mac", role: .destructive) { live.forgetMac() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This iPad stops sending notes to it. To connect again, you’ll need the security code it shows.")
+            Text("This \(ThisDevice.name) stops sending notes to it. To connect again, you’ll need the security code it shows.")
         }
     }
 
@@ -445,7 +445,7 @@ struct LivePanel: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Enter the security code")
                         .font(.subheadline.weight(.semibold))
-                    Text("\(mac.name) is showing a 6-digit code. It changes every day; this iPad only needs it once.")
+                    Text("\(mac.name) is showing a 6-digit code. It changes every day; this \(ThisDevice.name) only needs it once.")
                         .font(.footnote)
                         .foregroundStyle(Color.liveDetail)
                         .fixedSize(horizontal: false, vertical: true)
@@ -528,7 +528,7 @@ struct LivePanel: View {
                         .font(.footnote)
                         .foregroundStyle(Color.liveDetail)
                 }
-                Text("Install and start the Ruled Live companion on your Mac or Windows PC on the same Wi‑Fi. Until then, notes stay on this iPad.")
+                Text("Install and start the Ruled Live companion on your Mac or Windows PC on the same Wi‑Fi. Until then, notes stay on this \(ThisDevice.name).")
                     .font(.footnote)
                     .foregroundStyle(Color.liveDetail)
                     .fixedSize(horizontal: false, vertical: true)
@@ -585,7 +585,7 @@ struct LiveConsentView: View {
             Text("Share notes with your computer?")
                 .font(.headline)
                 .accessibilityAddTraits(.isHeader)
-            point("laptopcomputer", "Notes you share go over your local network to Ruled Live, the companion on your own Mac or PC. It gets the note’s pages (handwriting, typed text, pictures and PDF pages), its title and your iPad’s name.")
+            point("laptopcomputer", "Notes you share go over your local network to Ruled Live, the companion on your own Mac or PC. It gets the note’s pages (handwriting, typed text, pictures and PDF pages), its title and your \(ThisDevice.name)’s name.")
             point("sparkles", "AI assistants you run on that computer can read them: Claude Code (Anthropic), Codex (OpenAI) and Antigravity (Google). They may send them to those companies, under those companies’ own terms and privacy policies.")
             point("hand.raised", "Ruled doesn’t send your notes anywhere else. You choose which notes to share. You can turn a note Off, or turn off Live to Computer in the Live panel, at any time. Pages already sent stay on the computer until you delete them there.")
             LivePrivacyLink()

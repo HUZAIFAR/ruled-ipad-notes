@@ -326,7 +326,7 @@ extension LibraryRootView {
     static func importMessage(_ s: CollaNoteImporter.Summary) -> String {
         var lines: [String] = []
         if s.imported == 0 && s.skipped == 0 && s.failed.isEmpty {
-            lines.append("Pick the CollaNote folder in On My iPad, or folders or notes inside it.")
+            lines.append("Pick the CollaNote folder in On My \(ThisDevice.name), or folders or notes inside it.")
         }
         if s.folders > 0 { lines.append(s.folders == 1 ? "1 folder was made." : "\(s.folders) folders were made.") }
         if s.skipped > 0 {

@@ -1028,7 +1028,7 @@ final class LibraryStore: ObservableObject {
             case .encrypted: return "Password-protected PDFs aren’t supported yet."
             case .tooManyPages(let count):
                 return "This PDF has \(count) pages; a note can hold up to \(PageLayout.maxPages) pages."
-            case .diskFull: return "There isn’t enough free space on this iPad to import this PDF."
+            case .diskFull: return "There isn’t enough free space on this \(ThisDevice.name) to import this PDF."
             case .copyFailed(let reason): return "This PDF couldn’t be copied into Ruled: \(reason)"
             }
         }

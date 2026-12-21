@@ -1354,7 +1354,7 @@ final class LiveShareService: ObservableObject {
     private func finishPairing(with mac: Mac, token: String, certificate: String, name: String?) {
         guard LiveKeychain.save(token, for: mac.id) else {
             pairing = nil
-            pairingError = "This iPad couldn’t store its key for \(mac.name), so it isn’t connected. Try again."
+            pairingError = "This \(ThisDevice.name) couldn’t store its key for \(mac.name), so it isn’t connected. Try again."
             // Connecting the same Mac again replaced the old key, on the Mac too.
             if paired?.id == mac.id { forget(message: pairingError) }
             return

@@ -17,7 +17,7 @@ enum LiveError: LocalizedError {
         case .timedOut: return "The Mac took too long to answer."
         case .closed: return "The connection to the Mac closed."
         case .badReply: return "The Mac sent something Ruled doesn't understand."
-        case .notThatMac: return "That isn't the Mac this iPad connected to."
+        case .notThatMac: return "That isn't the Mac this \(ThisDevice.name) connected to."
         case .refused(let message): return message
         }
     }

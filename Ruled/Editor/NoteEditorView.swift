@@ -318,7 +318,7 @@ struct NoteEditorView: View {
             return "No copy of this note’s \(Self.list(layers)) could be kept, so they can’t be started fresh: "
                 + "changes to them, and new ones you add, won’t be saved."
         case .unsavedAtClose(let parts):
-            return "Ruled couldn’t save the \(parts.label). The iPad may be out of space. "
+            return "Ruled couldn’t save the \(parts.label). The \(ThisDevice.name) may be out of space. "
                 + "If you close the note, Ruled keeps your changes and tries again, but they are lost if the app quits first."
         case .saveFailure(let failure):
             return failure.description

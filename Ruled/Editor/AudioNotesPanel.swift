@@ -642,7 +642,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     private func recordingStalled(_ stalled: AVAudioRecorder?) {
         guard isRecording, !isPaused, let recorder, recorder === stalled else { return }
         if recorder.isRecording {
-            notice = "New audio isn’t being saved. This iPad’s storage may be full."
+            notice = "New audio isn’t being saved. This \(ThisDevice.name)’s storage may be full."
         } else {
             stopRecordingUnexpectedly("Recording stopped.")
         }
@@ -1128,7 +1128,7 @@ struct AudioNotesPanel: View {
             Button("Cancel", role: .cancel) {}
             Button("Delete Recording", role: .destructive) { audio.delete(rec) }
         } message: { rec in
-            Text("“\(rec.title)” is deleted from this iPad for good. You can’t undo this.")
+            Text("“\(rec.title)” is deleted from this \(ThisDevice.name) for good. You can’t undo this.")
         }
     }
 }
