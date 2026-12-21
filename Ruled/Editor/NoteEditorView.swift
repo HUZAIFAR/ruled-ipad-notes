@@ -7,6 +7,8 @@ struct NoteEditorView: View {
     @State private var renaming = false
     @State private var renameText = ""
     @State private var confirmDeletePage = false
+    /// The page (from 1) the user asked to delete.
+    @State private var pageToDelete = 1
     @State private var showPages = false
     @State private var showAudio = false
     @State private var showPageBadge = false
@@ -123,7 +125,7 @@ struct NoteEditorView: View {
                           audio: audio,
                           onClose: close,
                           onRename: { renameText = model.title; renaming = true },
-                          onDeletePage: { confirmDeletePage = true },
+                          onDeletePage: { pageToDelete = model.currentPage; confirmDeletePage = true },
                           onShowPages: { showPages = true },
                           onShowAudio: { showAudio = true })
             ZStack(alignment: .bottom) {
@@ -243,9 +245,9 @@ struct NoteEditorView: View {
             Button("Cancel", role: .cancel) {}
             Button("Save") { model.rename(to: renameText) }
         }
-        .alert("Delete page \(model.currentPage)?", isPresented: $confirmDeletePage) {
+        .alert("Delete page \(pageToDelete)?", isPresented: $confirmDeletePage) {
             Button("Cancel", role: .cancel) {}
-            Button("Delete Page", role: .destructive) { model.canvas?.deleteCurrentPage() }
+            Button("Delete Page", role: .destructive) { model.canvas?.deletePage(pageToDelete - 1) }
         } message: {
             Text("The ink on this page is removed and the pages after it move up. You can undo this.")
         }

@@ -35,6 +35,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private var unreachedPosition: CGFloat?
     /// Something was handed to the store since the note opened.
     private var hasSaved = false
+    /// The page (from 1) at the middle of the screen when last worked out.
+    private var pageInView = 1
     private var isLoading = true
     private var isApplyingInternalChange = false
     /// What changed since the last save; only those parts are written.
@@ -413,11 +415,13 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         stickyOverlay.layoutNotes()
 
         let centerY = canvasView.bounds.midY / max(canvasView.zoomScale, 0.01)
-        let page = min(model.pageCount, PageLayout.pageIndex(atY: centerY) + 1)
-        if page != model.currentPage {
+        pageInView = min(model.pageCount, PageLayout.pageIndex(atY: centerY) + 1)
+        if pageInView != model.currentPage {
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.model.currentPage != page else { return }
-                self.model.currentPage = page
+                // The page by now, not when this was queued: a zoom bouncing
+                // back passes other pages on its way.
+                guard let self, self.model.currentPage != self.pageInView else { return }
+                self.model.currentPage = self.pageInView
                 LiveShareService.shared.noteDidChange()
             }
         }
@@ -1605,10 +1609,6 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         scrollToPage(index + 1, animated: true)
     }
 
-    func deleteCurrentPage() {
-        deletePage(model.currentPage - 1)
-    }
-
     func deletePage(_ index: Int) {
         guard model.pageCount > 1, index >= 0, index < model.pageCount else { return }
         let old = activeDrawing
@@ -1769,6 +1769,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     }
 
     func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+        refreshPaper()
         savePosition()
     }
 
