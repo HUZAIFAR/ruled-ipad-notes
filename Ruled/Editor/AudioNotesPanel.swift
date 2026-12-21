@@ -48,12 +48,24 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     }
 
     /// Finalizes a recording the user didn't stop and tells them it ended.
-    private func stopRecordingUnexpectedly(_ reason: String) {
+    /// `finishedOK` is the recorder's own verdict when it has one. The notice
+    /// starts out from that and is corrected once the file has been checked.
+    private func stopRecordingUnexpectedly(_ reason: String, finishedOK: Bool = true) {
         guard isRecording else { return }
-        let fileName = activeFileName
-        stopRecording()
+        guard let fileName = activeFileName else {
+            stopRecording()
+            notice = reason
+            return
+        }
+        stopRecording { [weak self] playable in
+            guard let self,
+                  let title = self.recordings.first(where: { $0.fileName == fileName })?.title else { return }
+            self.notice = playable ? "\(reason) “\(title)” was saved."
+                : "\(reason) “\(title)” couldn’t be saved properly and may not play."
+        }
         if let title = recordings.first(where: { $0.fileName == fileName })?.title {
-            notice = "\(reason) “\(title)” was saved."
+            notice = finishedOK ? "\(reason) “\(title)” was saved."
+                : "\(reason) “\(title)” may be incomplete."
         } else {
             notice = reason
         }
@@ -225,9 +237,11 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     }
 
     /// Reads the real duration off the main thread; marks files that can't play.
-    private func measure(_ rec: AudioRecording) {
+    /// `completion` (main thread) says whether the file plays and has audio.
+    private func measure(_ rec: AudioRecording, completion: ((Bool) -> Void)? = nil) {
         guard let url = SafeFileName.url(in: store.audioFolderURL(for: noteID), rec.fileName) else {
             unplayableIDs.insert(rec.id)
+            completion?(false)
             return
         }
         let id = rec.id
@@ -237,7 +251,9 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
             let seconds = playable ? ((try? await asset.load(.duration))?.seconds ?? 0) : 0
             await MainActor.run {
                 guard let self, id != self.activeRecordingID else { return }
-                if playable, seconds.isFinite, seconds > 0 {
+                let good = playable && seconds.isFinite && seconds > 0
+                defer { completion?(good) }
+                if good {
                     self.unplayableIDs.remove(id)
                     if let i = self.recordings.firstIndex(where: { $0.id == id }) {
                         self.recordings[i].duration = seconds
@@ -362,10 +378,14 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         }
     }
 
-    func stopRecording() {
+    /// `onMeasured` is called with whether the finished file plays, once its
+    /// real length has been read back (that length replaces the live count,
+    /// which can be stale after time in the background or an interruption).
+    func stopRecording(onMeasured: ((Bool) -> Void)? = nil) {
         isRequestingPermission = false
         guard isRecording, let recorder, let fileName = activeFileName else { return }
         let duration = max(recorder.currentTime, recordingElapsed)
+        recorder.delegate = nil
         recorder.stop()
         self.recorder = nil
         activeFileName = nil
@@ -377,6 +397,11 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
 
         finishIndexEntry(fileName: fileName, duration: duration)
         recordingElapsed = 0
+        if let entry = recordings.first(where: { $0.fileName == fileName }) {
+            measure(entry, completion: onMeasured)
+        } else {
+            onMeasured?(false)
+        }
     }
 
     /// Plays a recording, or pauses/resumes the one already loaded.
@@ -479,15 +504,19 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     }
 
     func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
-        DispatchQueue.main.async { [weak self] in
-            // After a user stop, isRecording is already false and this is a no-op.
-            self?.stopRecordingUnexpectedly(flag ? "Recording stopped." : "Recording ended unexpectedly.")
+        DispatchQueue.main.async { [weak self, weak recorder] in
+            // After a user stop, isRecording is already false and this is a no-op;
+            // a late callback from an earlier recorder is ignored.
+            guard let self, let recorder, recorder === self.recorder else { return }
+            self.stopRecordingUnexpectedly(flag ? "Recording stopped." : "Recording ended unexpectedly.",
+                                           finishedOK: flag)
         }
     }
 
     func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: Error?) {
-        DispatchQueue.main.async { [weak self] in
-            self?.stopRecordingUnexpectedly("Recording stopped: the audio couldn’t be encoded.")
+        DispatchQueue.main.async { [weak self, weak recorder] in
+            guard let self, let recorder, recorder === self.recorder else { return }
+            self.stopRecordingUnexpectedly("Recording stopped: the audio couldn’t be encoded.", finishedOK: false)
         }
     }
 
