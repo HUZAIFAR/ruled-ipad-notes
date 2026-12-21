@@ -1513,10 +1513,29 @@ final class LibraryStore: ObservableObject {
             if now == entry.before, now != entry.after { try write(FileContents(entry.contents), to: url) }
         }
         if let error = writeLibraryFile() { throw error }
-        do {
-            try FileManager.default.removeItem(at: journalURL(for: journal.note))
-        } catch where Self.isMissingFile(error) {}
+        guard isOnlyInDeletedList(journal.note) else {
+            do {
+                try FileManager.default.removeItem(at: journalURL(for: journal.note))
+            } catch where Self.isMissingFile(error) {}
+            openJournals[journal.note] = nil
+            return
+        }
+        // The note was deleted meanwhile, so its pages are in
+        // recently-deleted.json, which the main thread writes: the journal
+        // goes once they are there.
         openJournals[journal.note] = nil
+        DispatchQueue.main.async { [self] in
+            guard (try? writeDeletedList(deletedEntries)) != nil else { return }
+            enqueue { [self] in
+                guard openJournals[journal.note] == nil else { return }
+                try? FileManager.default.removeItem(at: journalURL(for: journal.note))
+            }
+        }
+    }
+
+    /// Whether a note is in Recently Deleted and not in the library. Safe from any thread.
+    private func isOnlyInDeletedList(_ id: UUID) -> Bool {
+        !noteIDs.withLock { $0.contains(id) } && deletedIDs.withLock { $0.all.contains(id) }
     }
 
     private func listURL(_ layer: NoteLayer, of id: UUID) -> URL? {
@@ -1594,25 +1613,27 @@ final class LibraryStore: ObservableObject {
     /// so that it comes back whole. If this can't be done now, the journal
     /// stays for the note's next save or the next launch.
     private func finishInterruptedSave(ofDeletedNote journal: SaveJournal) {
+        /// Gives the deleted note the pages that go with the ink on disk.
+        func change(_ old: NotePages?, to new: NotePages?) throws {
+            guard let old, let new else { return }
+            var entries = deletedEntries
+            for i in entries.indices {
+                for n in entries[i].notes.indices
+                where entries[i].notes[n].id == journal.note && entries[i].notes[n].pages == old {
+                    entries[i].notes[n].pages = new
+                }
+            }
+            guard entries != deletedEntries else { return }
+            try writeDeletedList(entries)
+            deletedEntries = entries
+        }
         do {
             if let ink = journal.ink, try Self.fingerprint(of: drawingURL(for: journal.note)) != ink {
-                // The new ink never landed, so its pages don't fit either.
-                if let pages = journal.pages, let before = journal.pagesBefore {
-                    var entries = deletedEntries
-                    for i in entries.indices {
-                        for n in entries[i].notes.indices
-                        where entries[i].notes[n].id == journal.note && entries[i].notes[n].pages == pages {
-                            entries[i].notes[n].pages = before
-                        }
-                    }
-                    if entries != deletedEntries {
-                        try writeDeletedList(entries)
-                        deletedEntries = entries
-                    }
-                }
+                try change(journal.pages, to: journal.pagesBefore) // the new ink never landed
                 try FileManager.default.removeItem(at: journalURL(for: journal.note))
                 return
             }
+            try change(journal.pagesBefore, to: journal.pages)
             openJournals[journal.note] = journal
             try finish(journal)
         } catch {
@@ -1677,6 +1698,8 @@ final class LibraryStore: ObservableObject {
     private func saveEnded(of id: UUID, failed: NoteParts, _ error: Error?) {
         let before = failingParts[id] ?? []
         let failed = noteExists(id) ? failed : []
+        // Its pages in recently-deleted.json waited for its ink (see `writeDeletedList`).
+        if isOnlyInDeletedList(id) { try? writeDeletedList(deletedEntries) }
         if failed != before { failingParts[id] = failed.isEmpty ? nil : failed }
         guard !failed.isEmpty else {
             if failingParts.isEmpty { saveRetries = 0 }
@@ -2571,6 +2594,16 @@ extension LibraryStore {
                 try FileManager.default.removeItem(at: deletedListURL)
             } catch where Self.isMissingFile(error) {}
             return
+        }
+        // As in library.json, new pages wait for the ink they belong to.
+        var entries = entries
+        let pagesOnDisk = unsavedNotes.withLockUnchecked { $0.pagesOnDisk }
+        if !pagesOnDisk.isEmpty {
+            for i in entries.indices {
+                for n in entries[i].notes.indices {
+                    if let pages = pagesOnDisk[entries[i].notes[n].id] { entries[i].notes[n].pages = pages }
+                }
+            }
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
