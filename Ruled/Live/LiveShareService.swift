@@ -23,6 +23,7 @@ struct LiveSnapshot {
     /// As on screen: pass none while they're hidden.
     var stickies: [StickyNote] = []
     var tapes: [TapeStrip] = []
+    let ink = SharedPageInk()
 }
 
 /// Where Live gets the open note from: the editor.
@@ -944,7 +945,7 @@ final class LiveShareService: ObservableObject {
     private func render(_ page: Int, of snapshot: LiveSnapshot) async -> Data? {
         guard !inBackground else { return nil }
         let before = timesInBackground
-        let drawing = snapshot.drawing, style = snapshot.style
+        let drawing = snapshot.drawing, ink = snapshot.ink, style = snapshot.style
         let paperColor = snapshot.paperColor
         let pdfURL = snapshot.pdfURL
         let textBoxes = snapshot.textBoxes
@@ -957,7 +958,8 @@ final class LiveShareService: ObservableObject {
             NoteExporter.pagePNG(idx, of: drawing, style: style, paperColor: paperColor,
                                  pdfURL: pdfURL, pdfPageIndex: pdfPageIndex,
                                  textBoxes: textBoxes, pageImages: pageImages,
-                                 cachedImages: cachedImages, stickies: stickies, tapes: tapes)
+                                 cachedImages: cachedImages, stickies: stickies, tapes: tapes,
+                                 ink: ink.of(drawing))
         }.value
         return timesInBackground == before ? png : nil
     }

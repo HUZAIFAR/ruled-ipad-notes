@@ -69,6 +69,21 @@ struct PageInk {
     func isEmpty(page: Int) -> Bool { pages[page] == nil }
 }
 
+/// One drawing's `PageInk`, made when the first of its pages is drawn, off the
+/// main thread, and kept for the others.
+final class SharedPageInk: @unchecked Sendable {
+    private let lock = NSLock()
+    private var made: PageInk?
+
+    func of(_ drawing: PKDrawing) -> PageInk {
+        lock.lock(); defer { lock.unlock() }
+        if let made { return made }
+        let ink = PageInk(drawing)
+        made = ink
+        return ink
+    }
+}
+
 /// Turns notes into PDFs or PNGs, and whole folders into a folder of PDFs (or a ZIP).
 /// Pages are rendered one at a time so even a 500-page note stays light on memory.
 enum NoteExporter {
