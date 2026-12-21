@@ -670,7 +670,13 @@ final class PaperBackgroundView: UIView {
         let idle = now - lastMotion >= Self.heavyDelay
         let contents = visible.map { range in range.map { content(ofPage: $0) } } ?? []
         let paperAt = paperScale()
-        let signature: [AnyHashable] = [visible?.lowerBound ?? -1, visible?.upperBound ?? -1, bucket, still ? paperAt : 0,
+        let paperWanted = paperKey(scale: paperAt)
+        let paperMissing = style != .blank && contents.contains(.paper) && !renderQueue.cache.contains(paperWanted)
+        // While zooming, the exact paper scale doesn't matter, only that a new
+        // bitmap will be needed (so that a check is planned for when the view
+        // is still).
+        let signature: [AnyHashable] = [visible?.lowerBound ?? -1, visible?.upperBound ?? -1, bucket,
+                                        still ? paperAt : 0, paperMissing,
                                         bounds.width, bounds.height,
                                         detail ?? 0, still, idle, style, paperColor, paperLineWidth(),
                                         pdfBackdrop.map(ObjectIdentifier.init),
@@ -705,8 +711,7 @@ final class PaperBackgroundView: UIView {
         var nextCheck = CFTimeInterval.infinity
         let (style, color, lineWidth) = (style, paperColor, paperLineWidth())
 
-        let paperWanted = paperKey(scale: paperAt)
-        if style != .blank, contents.contains(.paper), !renderQueue.cache.contains(paperWanted) {
+        if paperMissing {
             if still || lastPaper.map({ $0.style != style || $0.color != color }) ?? true {
                 paperJobs.append(PageRenderQueue.Job(key: paperWanted, lane: .preview) {
                     Self.renderPaper(style: style, color: color, scale: paperAt, lineWidth: lineWidth)
