@@ -137,7 +137,10 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
                 guard hypot(point.x - start.x, point.y - start.y) * host.zoomScale > 3 else { return }
                 if let rect = selectionRect {
                     let handleCenter = CGPoint(x: rect.maxX, y: rect.maxY)
-                    if hypot(start.x - handleCenter.x, start.y - handleCenter.y) * host.zoomScale <= 24 {
+                    // The handle is hidden when the selection is too tall to
+                    // resize by hand; its corner then moves it like the rest.
+                    if !resizeHandle.isHidden,
+                       hypot(start.x - handleCenter.x, start.y - handleCenter.y) * host.zoomScale <= 24 {
                         beginResize(at: start, rect: rect)
                         handlePress(g)
                         return
