@@ -859,9 +859,11 @@ final class LiveShareService: ObservableObject {
     private func openPinned(_ mac: Mac, pin: String, timeout: TimeInterval,
                             preferred: NWEndpoint? = nil) async throws -> LiveConnection {
         guard consent == .given else { throw LiveError.closed }
-        let known = mac.endpoints.filter { $0 == preferred || Self.serviceName($0) == paired?.service }
+        let known = mac.endpoints.filter { endpoint in
+            endpoint == preferred || Self.serviceName(endpoint).map { $0 == paired?.service } == true
+        }.prefix(Self.advertsAtOnce)
         let others = mac.endpoints.filter { !known.contains($0) }.shuffled()
-        var batches = known.isEmpty ? [] : [Array(known.prefix(Self.advertsAtOnce))]
+        var batches = known.isEmpty ? [] : [Array(known)]
         batches += stride(from: 0, to: others.count, by: Self.advertsAtOnce).map {
             Array(others[$0..<min($0 + Self.advertsAtOnce, others.count)])
         }
