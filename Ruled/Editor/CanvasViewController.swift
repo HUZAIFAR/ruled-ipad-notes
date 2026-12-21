@@ -29,6 +29,12 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private var cancellables = Set<AnyCancellable>()
     private var lastLayoutWidth: CGFloat = 0
     private var positionRestored = false
+    /// The opening ink's measure is still on its way, and still wanted.
+    private var isMeasuringOpeningInk = false
+    /// Where the note was left, when that is past the pages known so far.
+    private var unreachedPosition: CGFloat?
+    /// Something was handed to the store since the note opened.
+    private var hasSaved = false
     private var isLoading = true
     private var isApplyingInternalChange = false
     /// What changed since the last save; only those parts are written.
@@ -210,7 +216,9 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         canvasView.alwaysBounceVertical = true
         canvasView.showsHorizontalScrollIndicator = false
         canvasView.bouncesZoom = true
-        canvasView.drawing = model.takeOpeningDrawing()
+        let openingDrawing = model.takeOpeningDrawing()
+        canvasView.drawing = openingDrawing
+        if model.opensUnmeasured { measureOpeningInk(openingDrawing) }
         canvasView.delegate = self
         lastEdit = model.store.note(model.noteID)?.modified ?? Date()
 
@@ -360,6 +368,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                                   : min(maxX, max(-canvasView.contentInset.left, leftX * canvasView.zoomScale - canvasView.contentInset.left))
         canvasView.contentOffset = CGPoint(x: targetX,
                                            y: min(maxY, max(0, topY * canvasView.zoomScale)))
+        if firstLayout, isMeasuringOpeningInk, topY * canvasView.zoomScale > maxY + 1 { unreachedPosition = topY }
         positionRestored = true
         if !firstLayout || canvasView.contentOffset.y > 0 { refreshInkTiles() }
     }
@@ -819,6 +828,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     /// ink. `newInk` is the bounds of a stroke just added to ink that already
     /// fits; without it the whole drawing is measured.
     private func growPagesIfNeeded(newInk: CGRect? = nil) {
+        if newInk == nil { isMeasuringOpeningInk = false }
         let needed = PageLayout.pagesNeeded(for: newInk ?? activeDrawing.bounds)
         guard needed > model.pageCount else { return }
         model.pageCount = needed
@@ -829,6 +839,37 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         markUnsaved(.pages)
         updateContentSize()
         refreshPaper()
+    }
+
+    /// Checks away from the main thread that the note has pages for all of
+    /// its ink. The saved count is only short if it couldn't be saved.
+    private func measureOpeningInk(_ drawing: PKDrawing) {
+        isMeasuringOpeningInk = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let needed = PageLayout.pagesNeeded(for: drawing.bounds)
+            DispatchQueue.main.async { self?.openingInkMeasured(needed) }
+        }
+    }
+
+    private func openingInkMeasured(_ needed: Int) {
+        let position = unreachedPosition
+        unreachedPosition = nil
+        // Measured again meanwhile, after a page was moved, say.
+        guard isMeasuringOpeningInk else { return }
+        isMeasuringOpeningInk = false
+        guard needed > model.pageCount else { return }
+        model.pageCount = needed
+        // Opening a note writes nothing; but a save made since then has
+        // stored the count that was too small.
+        if hasSaved { markUnsaved(.pages, edits: false) }
+        updateContentSize()
+        if let position, !canvasView.isTracking, !canvasView.isDecelerating {
+            let maxY = max(0, canvasView.contentSize.height - canvasView.bounds.height)
+            canvasView.contentOffset.y = min(maxY, position * canvasView.zoomScale)
+            refreshInkTiles()
+        }
+        refreshPaper()
+        LiveShareService.shared.noteDidChange()
     }
 
     // MARK: Undoable edits
@@ -1700,6 +1741,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         if parts.contains(.ink) || cardIsStale || pageZero != thumbnailOverlays { save.cardInk = activeDrawing }
         cardIsStale = false
         thumbnailOverlays = pageZero
+        hasSaved = true
         model.store.save(save, for: model.noteID)
     }
 
@@ -1731,7 +1773,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     }
 
     private func savePosition() {
-        guard positionRestored else { return }
+        guard positionRestored, unreachedPosition == nil else { return }
         NoteViewState.save(canvasView.contentOffset.y / max(canvasView.zoomScale, 0.01), for: model.noteID)
     }
 

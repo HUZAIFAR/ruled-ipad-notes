@@ -95,6 +95,10 @@ final class NoteEditorModel: ObservableObject {
     let initialTapes: [TapeStrip]
     /// Pictures of this note whose files aren't written yet, by file name.
     let unwrittenPictures: [String: UIImage]
+    /// The ink is too long to measure while the note opens (a third of a
+    /// second for 24,000 strokes): `pageCount` is the saved one until the
+    /// canvas has checked that the ink fits.
+    let opensUnmeasured: Bool
     let hasPDF: Bool
     let pdfURL: URL?
 
@@ -262,7 +266,8 @@ final class NoteEditorModel: ObservableObject {
         _ = store.loadAudioRecordings(for: note.id)
         unreadableLayers = store.unreadableLayers(for: note.id)
         let minPages = max(note.pageCount, note.pdfPageMap?.count ?? 1)
-        pageCount = max(minPages, PageLayout.pagesNeeded(for: drawing.bounds))
+        opensUnmeasured = store.inkSize(of: note.id) > 500_000
+        pageCount = opensUnmeasured ? minPages : max(minPages, PageLayout.pagesNeeded(for: drawing.bounds))
 
         selectionMode = SelectionMode(rawValue: defaults.string(forKey: Keys.selectionMode) ?? "") ?? .lasso
         colorIndex = max(0, min(defaults.integer(forKey: Keys.color), PenColor.palette.count - 1))
