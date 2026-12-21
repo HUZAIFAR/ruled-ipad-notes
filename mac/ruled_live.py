@@ -80,6 +80,7 @@ DEFAULT_STATE = (
 
 MAX_HEADER = 64 * 1024
 MAX_HEADER_BEFORE_KEY = 4 * 1024
+MAX_REPLY = 64 * 1024
 MAX_PAYLOAD = 25 * 1024 * 1024
 MAX_PAGES = 500
 MAX_CONNECTIONS = 16
@@ -651,8 +652,14 @@ def _session_details(path):
     return title, cwd
 
 
-def recent_claude_sessions(limit=25, days=30):
-    """The user's Claude Code sessions, most recently active first."""
+SESSIONS_LISTED = 100     # of each assistant, at most
+SESSION_SECONDS = 4       # reading transcripts for a list; the iPad waits 10 s for all of it
+_details_seen = {}        # transcript path -> (size, time changed, title, folder)
+
+
+def recent_claude_sessions(limit=SESSIONS_LISTED, days=30):
+    """The user's Claude Code sessions, most recently active first. Transcripts that
+    didn't change aren't read again, so a list cut short by time is longer next time."""
     cutoff = time.time() - days * 86400
     found = []
     try:
@@ -678,9 +685,19 @@ def recent_claude_sessions(limit=25, days=30):
                 found.append((mtime, session_id, path))
     found.sort(reverse=True)
     sessions = []
+    deadline = time.monotonic() + SESSION_SECONDS
+    if len(_details_seen) > 5000:
+        _details_seen.clear()
     for mtime, session_id, path in found:
         try:
-            title, cwd = _session_details(path)
+            info = os.stat(path)
+            seen = _details_seen.get(path)
+            if seen is None or seen[:2] != (info.st_size, info.st_mtime_ns):
+                if time.monotonic() > deadline:
+                    break
+                seen = (info.st_size, info.st_mtime_ns) + _session_details(path)
+                _details_seen[path] = seen
+            title, cwd = seen[2:]
         except OSError:
             continue
         if cwd and cwd.startswith(TEMP_FOLDERS):
@@ -829,7 +846,7 @@ def _untitled(dt):
     return "Untitled conversation, %s %d" % (local.strftime("%b"), local.day)
 
 
-def recent_antigravity_sessions(limit=25, days=30):
+def recent_antigravity_sessions(limit=SESSIONS_LISTED, days=30):
     """The user's top-level Gemini Antigravity conversations, most recently active first."""
     if not os.path.exists(ANTIGRAVITY_DB):
         return []
@@ -885,7 +902,7 @@ def recent_antigravity_sessions(limit=25, days=30):
     return [entry for _, entry in parsed_rows[:limit]]
 
 
-def recent_codex_sessions(limit=25, days=30):
+def recent_codex_sessions(limit=SESSIONS_LISTED, days=30):
     """The user's Codex sessions, most recently active first."""
     cutoff = time.time() - days * 86400
     titles = {}
@@ -972,13 +989,24 @@ def recent_codex_sessions(limit=25, days=30):
     return sessions
 
 
-def recent_all_sessions(limit=25, days=30):
+def recent_all_sessions(limit=SESSIONS_LISTED, days=30):
     """Returns recent eligible sessions across Claude Code, Antigravity, and Codex."""
     return (
         recent_claude_sessions(limit=limit, days=days)
         + recent_antigravity_sessions(limit=limit, days=days)
         + recent_codex_sessions(limit=limit, days=days)
     )
+
+
+def sessions_that_fit(sessions, room):
+    """The most recently active sessions whose JSON fits in `room` bytes, in the same order."""
+    kept = set()
+    for index in sorted(range(len(sessions)), key=lambda i: sessions[i]["lastActive"], reverse=True):
+        room -= len(encoded(sessions[index])) + 1
+        if room < 0:
+            break
+        kept.add(index)
+    return [session for index, session in enumerate(sessions) if index in kept]
 
 
 # ---------------------------------------------------------------------------
@@ -1660,8 +1688,12 @@ def read_frame(sock, has_key):
     return header, payload
 
 
+def encoded(header):
+    return json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "replace")
+
+
 def send_frame(sock, header, payload=b""):
-    raw = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    raw = encoded(header)
     sock.sendall(struct.pack(">II", len(raw), len(payload)) + raw + payload)
 
 
@@ -1703,7 +1735,7 @@ class Receiver:
             if device is None:
                 return {"type": "unauthorized"}, False
             conn.device = device
-            return self.hello(conn, header) if kind == "hello" else self.list_sessions()
+            return self.hello(conn, header) if kind == "hello" else self.list_sessions(header)
         if conn.device is None:
             return {"type": "error", "message": "Connect first."}, False
         if not self.devices.still_allowed(conn.device):
@@ -1847,9 +1879,12 @@ class Receiver:
         return {"type": "ready", "pages": pages, "receiverName": self.name}, True
 
     @staticmethod
-    def list_sessions():
-        """Claude Code, Gemini Antigravity, and Codex sessions on this computer."""
-        return {"type": "sessions", "sessions": recent_all_sessions(),
+    def list_sessions(header):
+        """Claude Code, Gemini Antigravity, and Codex sessions on this computer. The
+        iPad may say how long a reply it takes; without that it takes 64 KB."""
+        most = header.get("maxReply")
+        most = max(MAX_REPLY, min(most, 1 << 20)) if is_int(most) else MAX_REPLY
+        return {"type": "sessions", "sessions": sessions_that_fit(recent_all_sessions(), most - 1024),
                 "providers": list(PROVIDERS)}, False
 
     def page(self, conn, header, payload):
