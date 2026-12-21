@@ -102,33 +102,51 @@ private final class LaserTrailView: UIView {
     private var displayLink: CADisplayLink?
     private var activeTip: CGPoint?
     private let lifetime: CFTimeInterval = 0.95
+    /// Where the last redraw put something, to wipe with the next one.
+    private var drawnRect = CGRect.null
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .clear
         isOpaque = false
+        contentMode = .redraw // redrawn, not stretched, when the screen turns
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    /// Redraws only where the trail and tip are, or were last time: the view
+    /// covers the screen, and this runs on every frame.
+    private func redraw() {
+        var box = CGRect.null
+        for p in samples.map(\.point) + [activeTip].compactMap({ $0 }) {
+            box = box.union(CGRect(x: p.x - 16, y: p.y - 16, width: 32, height: 32)) // the glow round a point
+        }
+        let dirty = box.union(drawnRect)
+        drawnRect = box
+        if !dirty.isNull { setNeedsDisplay(dirty) }
+    }
 
     func beginStroke(at point: CGPoint) {
         let now = CACurrentMediaTime()
         samples.append(Sample(point: point, timestamp: now, isStart: true))
         activeTip = point
         startDisplayLink()
-        setNeedsDisplay()
+        redraw()
     }
 
     func addPoint(_ point: CGPoint) {
+        // A Pencil held still keeps reporting; that draws nothing new.
+        if let tip = activeTip, hypot(point.x - tip.x, point.y - tip.y) < 0.5 { return }
         let now = CACurrentMediaTime()
         samples.append(Sample(point: point, timestamp: now, isStart: false))
         activeTip = point
-        setNeedsDisplay()
+        startDisplayLink()
+        redraw()
     }
 
     func endStroke() {
         activeTip = nil
-        setNeedsDisplay()
+        redraw()
     }
 
     func clear() {
@@ -136,7 +154,7 @@ private final class LaserTrailView: UIView {
         guard !samples.isEmpty || activeTip != nil else { return }
         samples.removeAll()
         activeTip = nil
-        setNeedsDisplay()
+        redraw()
     }
 
     override func didMoveToWindow() {
@@ -165,10 +183,9 @@ private final class LaserTrailView: UIView {
     @objc private func tick() {
         let cutoff = CACurrentMediaTime() - lifetime
         samples.removeAll { $0.timestamp < cutoff }
-        if samples.isEmpty && activeTip == nil {
-            stopDisplayLink()
-        }
-        setNeedsDisplay()
+        // A tip on its own doesn't change until the next point.
+        if samples.isEmpty { stopDisplayLink() }
+        redraw()
     }
 
     override var isHidden: Bool {
