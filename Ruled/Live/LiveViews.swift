@@ -83,6 +83,7 @@ struct LivePanel: View {
                 }
                 .font(.subheadline.weight(.semibold))
                 turnOff
+                turnOffLive
             }
         } else if let pairing = live.pairing {
             pairingView(pairing)
@@ -102,14 +103,19 @@ struct LivePanel: View {
             VStack(alignment: .leading, spacing: 12) {
                 macList
                 turnOff
-                HStack(spacing: 16) {
-                    Button("Turn Off Live to Computer…") { confirmTurnOff = true }
-                        .font(.footnote)
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                    LivePrivacyLink()
-                }
+                turnOffLive
             }
+        }
+    }
+
+    /// Takes the consent back. With a computer connected it's under ••• instead.
+    private var turnOffLive: some View {
+        HStack(spacing: 16) {
+            Button("Turn Off Live to Computer…") { confirmTurnOff = true }
+                .font(.footnote)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            LivePrivacyLink()
         }
     }
 
