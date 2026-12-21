@@ -41,8 +41,13 @@ enum NoteLayer: String, CaseIterable, Hashable {
 ///       recently-deleted.json   deleted folders + notes, once there are any
 final class LibraryStore: ObservableObject {
     @Published private(set) var index = LibraryIndex() {
-        didSet { refreshNoteIDs() }
+        didSet {
+            indexVersion &+= 1
+            refreshNoteIDs()
+        }
     }
+    /// Changes with every change of `index`.
+    private(set) var indexVersion = 0
     /// What was deleted and can still be restored, newest first, along with
     /// anything still being deleted for good (see `recentlyDeleted`).
     @Published private(set) var deletedEntries: [DeletedEntry] = [] {
@@ -1167,11 +1172,25 @@ final class LibraryStore: ObservableObject {
     /// the answer current.
     func hasAudio(for id: UUID) -> Bool {
         if let known = audioPresence.withLock({ $0[id] }) { return known }
+        if !audioFoldersListed {
+            // The first search can ask about every note at once: most have no
+            // folder of recordings, which one look at the folders tells.
+            audioFoldersListed = true
+            if let names = try? FileManager.default.contentsOfDirectory(atPath: audioURL.path) {
+                let without = Set(index.notes.map(\.id)).subtracting(names.compactMap(UUID.init))
+                audioPresence.withLock { presence in
+                    for note in without where presence[note] == nil { presence[note] = false }
+                }
+                if without.contains(id) { return audioPresence.withLock { $0[id] ?? false } }
+            }
+        }
         let exists = FileManager.default.fileExists(atPath: audioIndexURL(for: id).path)
         audioPresence.withLock { $0[id] = exists }
         return exists
     }
 
+    /// Whether `hasAudio(for:)` has looked at the folders. Main thread.
+    private var audioFoldersListed = false
     /// Known answers for `hasAudio(for:)`.
     private let audioPresence = OSAllocatedUnfairLock(initialState: [UUID: Bool]())
 

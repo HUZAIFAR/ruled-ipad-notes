@@ -213,12 +213,14 @@ private struct DerivedLibrary {
     var notes: [NoteMeta] = []
     var itemCounts: [UUID: Int] = [:]
     var audioNotes: Set<UUID> = []
+    /// Folders with a note somewhere inside them.
+    var foldersWithNotes: Set<UUID> = []
 }
 
 /// Memoises `DerivedLibrary`. Reference type on purpose: filling it during a
-/// render must not invalidate the view. While `frozen` (a note is open over
-/// the library) it keeps serving the last result, and recomputes when the
-/// note closes.
+/// render must not invalidate the view. It works things out again only when
+/// the index has changed. While `frozen` (a note is open over the library) it
+/// keeps serving the last result, and recomputes when the note closes.
 private final class DerivedCache {
     private struct Key: Equatable {
         var folderID: UUID?
@@ -226,12 +228,18 @@ private final class DerivedCache {
         var query: String
     }
     private var key: Key?
-    private var cached = DerivedLibrary()
+    private var version = 0
+    private var wasFrozen = false
+    private(set) var cached = DerivedLibrary()
 
     func value(folderID: UUID?, sort: LibrarySort, query: String, frozen: Bool,
                store: LibraryStore) -> DerivedLibrary {
         let newKey = Key(folderID: folderID, sort: sort, query: query)
-        if frozen, key == newKey { return cached }
+        // A note that was open may have got its first recording, which the
+        // index doesn't tell.
+        let isCurrent = frozen || (version == store.indexVersion && !wasFrozen)
+        wasFrozen = frozen
+        if isCurrent, key == newKey { return cached }
 
         var result = DerivedLibrary()
         result.searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -246,9 +254,15 @@ private final class DerivedCache {
         // One pass over the index instead of one per folder card.
         for folder in store.index.folders { if let p = folder.parentID { result.itemCounts[p, default: 0] += 1 } }
         for note in store.index.notes { if let f = note.folderID { result.itemCounts[f, default: 0] += 1 } }
+        let parents = Dictionary(store.index.folders.map { ($0.id, $0.parentID) }, uniquingKeysWith: { first, _ in first })
+        for note in store.index.notes {
+            var next = note.folderID
+            while let id = next, result.foldersWithNotes.insert(id).inserted { next = parents[id] ?? nil }
+        }
         result.audioNotes = Set(result.notes.filter { store.hasAudio(for: $0.id) }.map(\.id))
 
         key = newKey
+        version = store.indexVersion
         cached = result
         return result
     }
@@ -976,7 +990,7 @@ struct FolderView: View {
 
     private func hasNotes(in folderID: UUID?) -> Bool {
         guard let folderID else { return !store.index.notes.isEmpty }
-        return store.noteCount(inTreeOf: folderID) > 0
+        return derivedCache.cached.foldersWithNotes.contains(folderID)
     }
 
     @ViewBuilder
