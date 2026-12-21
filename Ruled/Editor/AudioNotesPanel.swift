@@ -269,7 +269,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     }
 
     /// Recording keeps going in the background and with the screen locked
-    /// (UIBackgroundModes: audio), so a lecture isn't cut off. Playback stops:
+    /// (UIBackgroundModes: audio), so a lecture isn't cut off. Playback pauses:
     /// there are no lock-screen controls to pause it from. A paused recording's
     /// file is closed: the app may be suspended now, and what a recorder does
     /// after that isn't certain. Resume carries on in a new part.
@@ -277,7 +277,10 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.isRequestingPermission = false
-            if self.playingID != nil { self.stopPlayback() }
+            if self.playingID != nil {
+                self.pausePlayback()
+                self.deactivateSession()
+            }
             if self.isPaused {
                 self.finishPart()
                 self.deactivateSession()
