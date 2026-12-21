@@ -142,8 +142,11 @@ enum PenGestures {
         // The shape is checked first, without looking at any other stroke.
         guard let shape = ScribbleCore.shape(of: raw, zoomScale: zoomScale) else { return nil }
         // Every stroke near it: those it may erase, and any shape around it.
+        // What the pixel eraser left of a stroke can be several pieces, each
+        // a target of its own; the stroke goes only if they all do.
         let context = shape.context, reach = shape.reach
         var targets: [ScribbleTarget] = []
+        var pieces: [Int: Int] = [:]
         var underIt = 0
         for (index, stroke) in existing.enumerated() {
             let bounds = stroke.renderBounds
@@ -153,17 +156,39 @@ enum PenGestures {
                 // So much ink under one stroke is never a mistake to erase.
                 if underIt > ScribbleCore.maxNearby { return nil }
             }
-            let path = stroke.path
-            // Points on the curve every couple of screen points, so a long
-            // zigzag keeps its corners (at most a few hundred).
-            var pts = ScribbleCore.downsample(
-                path.interpolatedPoints(by: .distance(ScribbleCore.targetSpacing / z)).map { $0.location.applying(stroke.transform) },
-                maxCount: ScribbleCore.maxTargetPoints)
-            if let last = path.last { pts.append(last.location.applying(stroke.transform)) }
-            targets.append(ScribbleTarget(index: index, points: pts, bounds: bounds,
-                                          isHighlighter: stroke.ink.inkType == .marker))
+            let path = stroke.path, isMasked = stroke.mask != nil
+            for range in isMasked ? stroke.maskedPathRanges : [0...CGFloat(max(path.count - 1, 0))] {
+                // Points on the curve every couple of screen points, so a long
+                // zigzag keeps its corners (at most a few hundred).
+                let samples = Array(path.interpolatedPoints(in: range, by: .distance(ScribbleCore.targetSpacing / z)))
+                var pts = ScribbleCore.downsample(samples.map { $0.location.applying(stroke.transform) },
+                                                  maxCount: ScribbleCore.maxTargetPoints)
+                if !path.isEmpty { pts.append(path.interpolatedLocation(at: range.upperBound).applying(stroke.transform)) }
+                pieces[index, default: 0] += 1
+                let half = (samples.map { max($0.size.width, $0.size.height) }.max() ?? 0) / 2
+                targets.append(ScribbleTarget(index: index, points: pts,
+                                              bounds: isMasked ? boundingBox(of: pts).insetBy(dx: -half, dy: -half) : bounds,
+                                              isHighlighter: stroke.ink.inkType == .marker))
+            }
         }
-        return ScribbleCore.strokesToErase(under: shape, among: targets)
+        guard let hits = ScribbleCore.strokesToErase(under: shape, among: targets) else { return nil }
+        let erased = Dictionary(grouping: hits, by: { $0 }).filter { $0.value.count == pieces[$0.key] }.keys.sorted()
+        return erased.isEmpty ? nil : erased
+    }
+
+    /// Up to about 40 points along what can be seen of a stroke: the pixel
+    /// eraser hides parts of its path without removing them.
+    static func visibleSamples(of stroke: PKStroke) -> [CGPoint] {
+        let path = stroke.path, t = stroke.transform
+        guard stroke.mask != nil else {
+            return stride(from: 0, to: path.count, by: max(1, path.count / 40)).map { path[$0].location.applying(t) }
+        }
+        let ranges = stroke.maskedPathRanges
+        let total = ranges.reduce(0) { $0 + $1.upperBound - $1.lowerBound }
+        let step = max(total / 40, 0.05)
+        return ranges.flatMap { range in
+            stride(from: range.lowerBound, through: range.upperBound, by: step).map { path.interpolatedLocation(at: $0).applying(t) }
+        }
     }
 
     // MARK: - Circle to Lasso
@@ -214,18 +239,9 @@ enum PenGestures {
         for (i, stroke) in strokes.enumerated() {
             let bounds = stroke.renderBounds
             guard !bounds.isNull, bounds.intersects(polyBox) else { continue }
-            var inside = 0
-            var total = 0
-            let t = stroke.transform
-            let strideStep = max(1, stroke.path.count / 40)
-            var idx = 0
-            while idx < stroke.path.count {
-                let p = stroke.path[idx].location.applying(t)
-                total += 1
-                if point(p, isInside: polygon) { inside += 1 }
-                idx += strideStep
-            }
-            if total > 0 && Double(inside) / Double(total) >= minimumFraction {
+            let samples = visibleSamples(of: stroke)
+            let inside = samples.filter { point($0, isInside: polygon) }.count
+            if !samples.isEmpty, Double(inside) / Double(samples.count) >= minimumFraction {
                 indices.append(i)
             }
         }

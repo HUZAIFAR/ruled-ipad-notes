@@ -320,16 +320,9 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         let bounds = stroke.renderBounds
         guard !bounds.isNull, bounds.intersects(box) else { return false }
         if box.contains(bounds) { return true }
-        var inside = 0
-        var total = 0
-        let strideStep = max(1, stroke.path.count / 40)
-        var i = 0
-        while i < stroke.path.count {
-            total += 1
-            if box.contains(stroke.path[i].location.applying(stroke.transform)) { inside += 1 }
-            i += strideStep
-        }
-        return total > 0 && Double(inside) / Double(total) >= 0.5
+        let samples = PenGestures.visibleSamples(of: stroke)
+        let inside = samples.filter(box.contains).count
+        return !samples.isEmpty && Double(inside) / Double(samples.count) >= 0.5
     }
 
     /// Selects every stroke in the note.
