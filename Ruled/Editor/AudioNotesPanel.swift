@@ -801,8 +801,8 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     }
 
     func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
+        DispatchQueue.main.async { [weak self, weak player] in
+            guard let self, let player, player === self.player else { return }
             self.stopPlayback()
             self.errorMessage = "Couldn’t play this recording."
         }
