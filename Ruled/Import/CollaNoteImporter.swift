@@ -1,4 +1,5 @@
 import Foundation
+import os
 import UniformTypeIdentifiers
 
 /// Brings CollaNote notes into the library: pick the CollaNote folder (or any
@@ -22,11 +23,14 @@ final class CollaNoteImporter: ObservableObject {
         var partialPages = 0
         /// Imported notes that had more pages than a note can have.
         var shortened: [String] = []
+        /// The user stopped it before the end.
+        var stopped = false
 
         /// What to tell the user about notes that came across incomplete.
         var incompleteLines: [String] {
             func names(_ all: [String]) -> String { all.prefix(5).joined(separator: ", ") + (all.count > 5 ? "…" : "") }
             var lines: [String] = []
+            if stopped { lines.append("It was stopped before the end. Import the same folder again to add the rest.") }
             if !partial.isEmpty {
                 lines.append("\(partialPages == 1 ? "1 page" : "\(partialPages) pages") couldn’t be read in full, in: \(names(partial))")
             }
@@ -39,6 +43,7 @@ final class CollaNoteImporter: ObservableObject {
 
     @Published private(set) var job: LibraryExporter.Job?
     @Published var summary: Summary?
+    private let isStopping = OSAllocatedUnfairLock(initialState: false)
 
     /// What the file picker offers: folders, plus CollaNote notes on their own.
     static var pickerTypes: [UTType] {
@@ -48,6 +53,8 @@ final class CollaNoteImporter: ObservableObject {
     func start(_ urls: [URL], into folderID: UUID?, store: LibraryStore) {
         guard job == nil, !urls.isEmpty else { return }
         job = LibraryExporter.Job(title: "Importing from CollaNote", detail: "Looking for notes…", progress: 0)
+        isStopping.withLock { $0 = false }
+        let isStopping = isStopping
         let known = store.importedSourceIDs
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
@@ -57,6 +64,10 @@ final class CollaNoteImporter: ObservableObject {
             var known = known
             let plan = urls.flatMap { Self.plan($0, path: []) }
             for (i, item) in plan.enumerated() {
+                if isStopping.withLock({ $0 }) {
+                    summary.stopped = true
+                    break
+                }
                 DispatchQueue.main.async {
                     self?.job?.progress = Double(i) / Double(max(1, plan.count))
                     self?.job?.detail = item.url.deletingPathExtension().lastPathComponent
@@ -90,9 +101,16 @@ final class CollaNoteImporter: ObservableObject {
             }
             DispatchQueue.main.async {
                 self?.job = nil
-                self?.summary = summary
+                // Stopped before anything happened: there is nothing to tell.
+                self?.summary = summary.stopped && summary.imported + summary.skipped + summary.failed.count == 0 ? nil : summary
             }
         }
+    }
+
+    /// Stops after the note being read. The notes imported so far stay.
+    func cancel() {
+        isStopping.withLock { $0 = true }
+        job?.detail = "Cancelling…"
     }
 
     // MARK: Walking the picked folders

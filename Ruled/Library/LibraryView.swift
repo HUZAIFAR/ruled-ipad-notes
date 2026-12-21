@@ -66,7 +66,7 @@ struct LibraryRootView: View {
             if let job = importer.job {
                 ZStack {
                     Color.black.opacity(0.15).ignoresSafeArea()
-                    ExportProgressCard(job: job)
+                    ExportProgressCard(job: job, onCancel: importer.cancel)
                         .accessibilityAddTraits(.isModal)
                 }
                 .transition(.opacity)
