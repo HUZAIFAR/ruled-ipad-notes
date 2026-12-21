@@ -617,7 +617,7 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
         collapsedButton.isHidden = !collapsed
         collapsedButton.backgroundColor = bg
         collapsedIcon.tintColor = accent
-        let preview = Self.preview(title: note.title, text: note.text)
+        let preview = note.preview
         collapsedLabel.text = preview
         collapsedLabel.isHidden = preview.isEmpty
         accessibilityLabel = collapsed ? "Sticky note: \(preview.isEmpty ? "empty" : preview). Tap to expand." : "Sticky note"
@@ -629,24 +629,9 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
 
     func pillSize(for note: StickyNote) -> CGSize {
         if let m = collapsedMeasure, m.title == note.title, m.text == note.text { return m.size }
-        let preview = Self.preview(title: note.title, text: note.text)
-        let size: CGSize
-        if preview.isEmpty {
-            size = CGSize(width: StickyNote.collapsedSize, height: StickyNote.collapsedSize)
-        } else {
-            let textW = (preview as NSString).size(withAttributes: [.font: UIFont.systemFont(ofSize: 12, weight: .semibold)]).width
-            size = CGSize(width: min(148, max(StickyNote.collapsedSize + 24, textW + 42)), height: StickyNote.collapsedSize)
-        }
+        let size = note.pillSize
         collapsedMeasure = (note.title, note.text, size)
         return size
-    }
-
-    static func preview(title: String, text: String) -> String {
-        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmedTitle.isEmpty else { return trimmedTitle }
-        // Only the first line matters; don't split a long note into all its lines.
-        let firstLine = text.drop(while: { $0.isWhitespace || $0.isNewline }).prefix(while: { !$0.isNewline })
-        return String(firstLine.prefix(200)).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var lastAppliedSize: CGSize = .zero

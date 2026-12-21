@@ -78,10 +78,28 @@ struct StickyNote: Codable, Identifiable, Equatable {
         if !y.isFinite { y = 40 }
         width = min(max(width, Self.minSize.width), Self.maxSize.width)
         height = min(max(height, Self.minSize.height), Self.maxSize.height)
-        let w = isCollapsed ? Self.collapsedSize : width
-        let h = isCollapsed ? Self.collapsedSize : height
+        let pill = isCollapsed ? pillSize : nil
+        let w = pill?.width ?? width
+        let h = pill?.height ?? height
         x = min(max(x, 8), max(8, PageLayout.pageSize.width - w - 8))
         y = min(max(y, 8), max(8, PageLayout.pageSize.height - h - 8))
+    }
+
+    /// What a collapsed note shows: its title, or else its first line.
+    var preview: String {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmedTitle.isEmpty else { return trimmedTitle }
+        // Only the first line matters; don't split a long note into all its lines.
+        let firstLine = text.drop(while: { $0.isWhitespace || $0.isNewline }).prefix(while: { !$0.isNewline })
+        return String(firstLine.prefix(200)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The size of the collapsed note, which is wider when it shows a preview.
+    var pillSize: CGSize {
+        let preview = preview
+        guard !preview.isEmpty else { return CGSize(width: Self.collapsedSize, height: Self.collapsedSize) }
+        let textW = (preview as NSString).size(withAttributes: [.font: UIFont.systemFont(ofSize: 12, weight: .semibold)]).width
+        return CGSize(width: min(148, max(Self.collapsedSize + 24, textW + 42)), height: Self.collapsedSize)
     }
 
     /// Layout shared by the on-screen note and export, so an exported note
