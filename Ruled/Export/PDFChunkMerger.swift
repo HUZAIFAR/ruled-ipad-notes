@@ -379,7 +379,10 @@ enum PDFChunkMerger {
                     var name = bytes.slice(i..<j)
                     if partIndex > 0, name.count >= 8, name[7] == UInt8(ascii: "+"),
                        name[1...6].allSatisfy({ $0 >= UInt8(ascii: "A") && $0 <= UInt8(ascii: "Z") }) {
-                        name[1] = UInt8(ascii: "A") + UInt8((partIndex / 26) % 26)
+                        // Never "D": MuPDF takes a name starting with "DF" for
+                        // a DynaLab font and leaves glyphs out.
+                        let letter = UInt8((partIndex / 26) % 25)
+                        name[1] = UInt8(ascii: "A") + (letter < 3 ? letter : letter + 1)
                         name[2] = UInt8(ascii: "A") + UInt8(partIndex % 26)
                     }
                     out.append(contentsOf: name); i = j; pending.removeAll()
