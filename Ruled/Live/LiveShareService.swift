@@ -380,9 +380,7 @@ final class LiveShareService: ObservableObject {
             // Closed a moment ago and open again: its next pass covers the last one.
             finalJobs.removeAll { $0.snapshot.noteID == source.liveNoteID }
         }
-        lastSent = nil
-        lastError = nil
-        retryDelay = 2
+        resetStatus()
         updateBrowsing()
         guard currentSession != nil else { return }
         startHeartbeat()
@@ -424,9 +422,7 @@ final class LiveShareService: ObservableObject {
         }
         saveLinks()
         linksChanged()
-        lastSent = nil
-        lastError = nil
-        retryDelay = 2
+        resetStatus()
         if session != nil {
             startHeartbeat()
             requestSync()
@@ -437,6 +433,22 @@ final class LiveShareService: ObservableObject {
             pump()
         }
         updateBrowsing()
+    }
+
+    /// The status starts afresh for the note, or the session, chosen now.
+    private func resetStatus() {
+        isSending = false
+        pagesLeft = 0
+        lastSent = nil
+        lastError = nil
+        retryDelay = 2
+    }
+
+    /// The status in the toolbar and panel is the open note's. A pass still running
+    /// for the note before it, or a closed note's last one, leaves it alone.
+    private func showsStatus(_ job: Job) -> Bool {
+        job.state == .writing && isPaired(with: job.computer)
+            && source?.liveNoteID == job.snapshot.noteID && currentSession?.id == job.session.id
     }
 
     private func saveLinks() {
@@ -620,15 +632,16 @@ final class LiveShareService: ObservableObject {
         // Another computer may have been connected since the job was queued.
         guard let paired, isPaired(with: pin), let token = LiveKeychain.token(for: paired.id) else { return }
         guard let mac = macs.first(where: { $0.id == paired.id }) else {
-            lastError = "Looking for \(paired.name)…"
-            if job.state == .writing { retryLater() }
+            if showsStatus(job) {
+                lastError = "Looking for \(paired.name)…"
+                retryLater()
+            }
             return
         }
         let started = Date()
-        let isFinal = job.state != .writing
-        if !isFinal { isSending = true }
+        if showsStatus(job) { isSending = true }
         defer {
-            if !isFinal {
+            if showsStatus(job) {
                 isSending = false
                 pagesLeft = 0
             }
@@ -687,18 +700,18 @@ final class LiveShareService: ObservableObject {
             }
             var queue = LivePages.sendOrder(pageCount: pageCount, current: snapshot.currentPage)
                 .filter { stored[String($0)] != fingerprints[$0] }
-            if !isFinal { pagesLeft = queue.count }
+            if showsStatus(job) { pagesLeft = queue.count }
 
             if queue.first == snapshot.currentPage {
                 let page = queue.removeFirst()
                 try await sendPage(page, of: snapshot, fingerprint: fingerprints[page] ?? "0", over: connection)
-                if !isFinal { pagesLeft = queue.count }
+                if showsStatus(job) { pagesLeft = queue.count }
             }
             // "Away" and "closed" tell the computer the pages are complete, so say
             // so only once they are. Until then, and if this pass ends early, the
             // note counts as still being written and goes stale by itself.
             try await commit(job, state: queue.isEmpty ? job.state : .writing, over: connection)
-            if !isFinal && isPaired(with: pin) {
+            if showsStatus(job) {
                 lastSent = Date()
                 lastError = nil
             }
@@ -708,20 +721,18 @@ final class LiveShareService: ObservableObject {
                 if givesWay(job, started: started) || Task.isCancelled || !isPaired(with: pin) { break }
                 try await sendPage(page, of: snapshot, fingerprint: fingerprints[page] ?? "0", over: connection)
                 queue.removeFirst()
-                if !isFinal { pagesLeft = queue.count }
+                if showsStatus(job) { pagesLeft = queue.count }
                 sentMore = true
             }
             if sentMore {
                 try await commit(job, state: queue.isEmpty ? job.state : .writing, over: connection)
-                if !isFinal && isPaired(with: pin) { lastSent = Date() }
+                if showsStatus(job) { lastSent = Date() }
             }
             retryDelay = 2
         } catch {
-            guard !Task.isCancelled, isPaired(with: pin) else { return }
-            if !isFinal {
-                lastError = describe(error, mac: mac.name)
-                if job.state == .writing { retryLater() }
-            }
+            guard !Task.isCancelled, showsStatus(job) else { return }
+            lastError = describe(error, mac: mac.name)
+            retryLater()
         }
     }
 
@@ -1160,8 +1171,7 @@ final class LiveShareService: ObservableObject {
         linksChanged()
         pairing = nil
         pairingError = nil
-        lastSent = nil
-        lastError = nil
+        resetStatus()
         claudeSessions = []
         sessionList = .idle
         refreshSessions()
@@ -1185,8 +1195,7 @@ final class LiveShareService: ObservableObject {
         paired = nil
         savePaired()
         linksChanged()
-        lastSent = nil
-        lastError = nil
+        resetStatus()
         pairingError = message
         updateBrowsing()
     }
