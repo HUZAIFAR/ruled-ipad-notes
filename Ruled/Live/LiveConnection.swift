@@ -322,7 +322,8 @@ enum LiveKeychain {
         return String(data: data, encoding: .utf8)
     }
 
-    static func save(_ token: String, for mac: String) {
+    /// False when the Keychain didn't take it: without its key, nothing can be sent to the Mac.
+    static func save(_ token: String, for mac: String) -> Bool {
         delete(mac)
         let attributes: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -335,6 +336,7 @@ enum LiveKeychain {
         if status != errSecSuccess {
             NSLog("LiveKeychain.save failed: %d", status)
         }
+        return status == errSecSuccess
     }
 
     static func delete(_ mac: String) {
