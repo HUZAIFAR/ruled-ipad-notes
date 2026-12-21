@@ -136,7 +136,7 @@ enum PenGestures {
     /// points of the drawing) are left alone: nobody can see them go.
     static func detectScribble(stroke candidate: PKStroke, in existing: [PKStroke], zoomScale: CGFloat = 1.0,
                                isCovered: (CGPoint) -> Bool = { _ in false }) -> [Int]? {
-        guard !existing.isEmpty, candidate.ink.inkType != .marker else { return nil }
+        guard !existing.isEmpty, !candidate.path.isEmpty, candidate.ink.inkType != .marker else { return nil }
         let z = max(zoomScale, 0.25)
         // Points on the drawn curve about every screen point (a path's own
         // points are its spline's control points, sparser and off the curve).
@@ -161,7 +161,7 @@ enum PenGestures {
             }
             if visibleSamples(of: stroke).contains(where: isCovered) { continue }
             let path = stroke.path, isMasked = stroke.mask != nil
-            for range in isMasked ? stroke.maskedPathRanges : [0...CGFloat(max(path.count - 1, 0))] {
+            for range in visibleRanges(of: stroke) {
                 // Points on the curve every couple of screen points, so a long
                 // zigzag keeps its corners (at most a few hundred).
                 let samples = Array(path.interpolatedPoints(in: range, by: .distance(ScribbleCore.targetSpacing / z)))
@@ -180,6 +180,17 @@ enum PenGestures {
         return erased.isEmpty ? nil : erased
     }
 
+    /// The parts of a stroke's path that the pixel eraser left.
+    private static func visibleRanges(of stroke: PKStroke) -> [ClosedRange<CGFloat>] {
+        let path = stroke.path
+        guard !path.isEmpty else { return [] }
+        let whole = 0...CGFloat(path.count - 1)
+        guard stroke.mask != nil else { return [whole] }
+        let ranges = stroke.maskedPathRanges
+        // PencilKit gives none for a dot of a single point.
+        return ranges.isEmpty && path.count == 1 ? [whole] : ranges
+    }
+
     /// Up to about 40 points along what can be seen of a stroke: the pixel
     /// eraser hides parts of its path without removing them.
     static func visibleSamples(of stroke: PKStroke) -> [CGPoint] {
@@ -187,7 +198,7 @@ enum PenGestures {
         guard stroke.mask != nil else {
             return stride(from: 0, to: path.count, by: max(1, path.count / 40)).map { path[$0].location.applying(t) }
         }
-        let ranges = stroke.maskedPathRanges
+        let ranges = visibleRanges(of: stroke)
         let total = ranges.reduce(0) { $0 + $1.upperBound - $1.lowerBound }
         let step = max(total / 40, 0.05)
         return ranges.flatMap { range in
