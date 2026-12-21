@@ -571,6 +571,34 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
         collapsedButton.addSubview(collapsedIcon)
         collapsedButton.addSubview(collapsedLabel)
         addSubview(collapsedButton)
+        setupAccessibility()
+    }
+
+    private func setupAccessibility() {
+        let moves = OverlayAccessibility.moves { [weak self] delta in
+            guard let self else { return }
+            self.onMove?(self.note.id, delta, true)
+        }
+        let resizes = OverlayAccessibility.resizes { [weak self] delta in
+            guard let self else { return }
+            self.onResize?(self.note.id, delta, true)
+        }
+        let delete = OverlayAccessibility.action("Delete") { [weak self] in
+            guard let self else { return }
+            self.onDelete?(self.note.id)
+        }
+        accessibilityContainerType = .semanticGroup
+        accessibilityLabel = "Sticky note"
+        titleField.accessibilityLabel = "Sticky note title"
+        titleField.accessibilityCustomActions = moves + resizes + [delete]
+        bodyView.accessibilityLabel = "Sticky note text"
+        bodyView.accessibilityCustomActions = moves + resizes + [delete]
+        moreButton.accessibilityLabel = "Color and delete"
+        resizeHandle.isAccessibilityElement = true
+        resizeHandle.accessibilityLabel = "Resize sticky note"
+        resizeHandle.accessibilityCustomActions = resizes
+        collapsedButton.accessibilityHint = "Opens the note"
+        collapsedButton.accessibilityCustomActions = moves + [delete]
     }
 
     func configure(with note: StickyNote) {
@@ -620,7 +648,7 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
         let preview = note.preview
         collapsedLabel.text = preview
         collapsedLabel.isHidden = preview.isEmpty
-        accessibilityLabel = collapsed ? "Sticky note: \(preview.isEmpty ? "empty" : preview). Tap to expand." : "Sticky note"
+        collapsedButton.accessibilityLabel = "Sticky note: \(preview.isEmpty ? "empty" : preview)"
     }
 
     /// Measured collapsed-pill size, keyed by the title/text it was measured

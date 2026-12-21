@@ -179,6 +179,37 @@ final class OverlayTextField: UITextField {
     }
 }
 
+/// Actions that move or resize an item in steps, for VoiceOver and Switch
+/// Control, where it can't be dragged. Distances are in screen points.
+enum OverlayAccessibility {
+    private static let step: CGFloat = 40
+
+    static func moves(_ move: @escaping (CGPoint) -> Void) -> [UIAccessibilityCustomAction] {
+        actions([("Move Up", 0, -step), ("Move Down", 0, step), ("Move Left", -step, 0), ("Move Right", step, 0)], move)
+    }
+
+    static func resizes(_ resize: @escaping (CGPoint) -> Void) -> [UIAccessibilityCustomAction] {
+        actions([("Make Wider", step, 0), ("Make Narrower", -step, 0), ("Make Taller", 0, step), ("Make Shorter", 0, -step)], resize)
+    }
+
+    /// For images, which keep their shape.
+    static func scales(_ resize: @escaping (CGPoint) -> Void) -> [UIAccessibilityCustomAction] {
+        actions([("Make Larger", step, step), ("Make Smaller", -step, -step)], resize)
+    }
+
+    static func action(_ name: String, _ perform: @escaping () -> Void) -> UIAccessibilityCustomAction {
+        UIAccessibilityCustomAction(name: name) { _ in
+            perform()
+            return true
+        }
+    }
+
+    private static func actions(_ steps: [(name: String, dx: CGFloat, dy: CGFloat)],
+                                _ perform: @escaping (CGPoint) -> Void) -> [UIAccessibilityCustomAction] {
+        steps.map { step in action(step.name) { perform(CGPoint(x: step.dx, y: step.dy)) } }
+    }
+}
+
 /// The text view of a text box or sticky, which is made as tall as its text.
 /// While typing, UITextView scrolls to the caret before the box has grown;
 /// this scrolls it back, so the text sits where exports draw it. Only text
@@ -193,6 +224,12 @@ final class OverlayTextView: UITextView {
     func forgetTyping() {
         editingUndo.typing = super.undoManager  // nothing may have asked for it yet
         editingUndo.forgetTyping()
+    }
+
+    /// A box that isn't being edited takes no touches (they go to the canvas),
+    /// so VoiceOver's double tap has to start editing itself.
+    override func accessibilityActivate() -> Bool {
+        isFirstResponder ? super.accessibilityActivate() : becomeFirstResponder()
     }
 
     override func layoutSubviews() {

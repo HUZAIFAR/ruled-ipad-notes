@@ -699,6 +699,18 @@ private final class ImageHandleView: UIView {
         let resizePan = UIPanGestureRecognizer(target: self, action: #selector(handleResize(_:)))
         resizeKnob.addGestureRecognizer(resizePan)
         addSubview(resizeKnob)
+
+        deleteButton.accessibilityLabel = "Delete image"
+        resizeKnob.isAccessibilityElement = true
+        resizeKnob.accessibilityLabel = "Image"
+        resizeKnob.accessibilityHint = "Use the actions to move or resize it"
+        resizeKnob.accessibilityCustomActions = OverlayAccessibility.moves { [weak self] delta in
+            guard let self else { return }
+            self.onMove?(self.imageID, delta, true)
+        } + OverlayAccessibility.scales { [weak self] delta in
+            guard let self else { return }
+            self.onResize?(self.imageID, delta, true)
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }

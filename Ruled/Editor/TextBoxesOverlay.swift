@@ -453,6 +453,7 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
                 v.onMove = { [weak self] id, delta, ended in self?.move(id, deltaScreen: delta, ended: ended) }
                 v.onResize = { [weak self] id, delta, ended in self?.resize(id, deltaScreen: delta, ended: ended) }
                 v.onDelete = { [weak self] id in self?.delete(id) }
+                v.onStep = { [weak self] id, name, change in self?.step(id, name, change) }
                 addSubview(v)
                 views[box.id] = v
                 rasterScheduler.invalidate()
@@ -540,6 +541,18 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         boxes[i].height = shown.height
     }
 
+    /// A move or resize made as an accessibility action. On a box that isn't
+    /// open it is an undo step of its own.
+    private func step(_ id: UUID, _ actionName: String, _ change: () -> Void) {
+        guard activeID != id else { return change() }
+        commitPendingUndoStep()
+        let before = boxes
+        change()
+        session?.before = boxes  // another box may be open
+        guard before != boxes else { return }
+        onUndoableChange?(before, boxes, actionName)
+    }
+
     private func delete(_ id: UUID) {
         isEndingEditing = true
         endEditing(true)
@@ -562,6 +575,8 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         if activeID == id {
             activeID = nil
             session = nil
+        } else {
+            session?.before = boxes  // another box is open
         }
         typingSaver.cancel()
         onChange?(boxes, true)
@@ -592,6 +607,7 @@ private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteracti
     var onMove: ((UUID, CGPoint, _ ended: Bool) -> Void)?
     var onResize: ((UUID, CGPoint, _ ended: Bool) -> Void)?
     var onDelete: ((UUID) -> Void)?
+    var onStep: ((UUID, _ actionName: String, _ change: () -> Void) -> Void)?
 
     private let borderLayer = CAShapeLayer()
     private let textView = OverlayTextView()
@@ -629,6 +645,7 @@ private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteracti
         // Pencil strokes over it are ink, not Scribble text.
         textView.addInteraction(UIScribbleInteraction(delegate: self))
         addSubview(textView)
+        setupAccessibility()
 
         // Compact floating style bar above the box when editing.
         toolbar.backgroundColor = UIColor(white: 0.14, alpha: 0.94)
@@ -695,6 +712,7 @@ private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteracti
         colorBtn.setImage(UIImage(systemName: "paintpalette", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)), for: .normal)
         colorBtn.tintColor = .white
         colorBtn.showsMenuAsPrimaryAction = true
+        colorBtn.accessibilityLabel = "Text color"
         colorBtn.widthAnchor.constraint(equalToConstant: 26).isActive = true
         colorBtn.heightAnchor.constraint(equalToConstant: 26).isActive = true
         colorBtn.menu = UIMenu(title: "Text Color", children: TextBoxColor.allCases.map { c in
@@ -706,6 +724,7 @@ private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteracti
         bgBtn.setImage(UIImage(systemName: "square.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)), for: .normal)
         bgBtn.tintColor = .white
         bgBtn.showsMenuAsPrimaryAction = true
+        bgBtn.accessibilityLabel = "Background"
         bgBtn.widthAnchor.constraint(equalToConstant: 26).isActive = true
         bgBtn.heightAnchor.constraint(equalToConstant: 26).isActive = true
         bgBtn.menu = UIMenu(title: "Background", children: TextBoxBackground.allCases.map { bg in
@@ -717,6 +736,28 @@ private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteracti
             guard let self else { return }
             self.onDelete?(self.box.id)
         })
+    }
+
+    private func setupAccessibility() {
+        let moves = OverlayAccessibility.moves { [weak self] delta in
+            guard let self else { return }
+            self.onStep?(self.box.id, "Move Text Box") { self.onMove?(self.box.id, delta, true) }
+        }
+        let resizes = OverlayAccessibility.resizes { [weak self] delta in
+            guard let self else { return }
+            self.onStep?(self.box.id, "Resize Text Box") { self.onResize?(self.box.id, delta, true) }
+        }
+        let delete = OverlayAccessibility.action("Delete") { [weak self] in
+            guard let self else { return }
+            self.onDelete?(self.box.id)
+        }
+        textView.accessibilityLabel = "Text box"
+        textView.accessibilityCustomActions = moves + resizes + [delete]
+        dragHandle.accessibilityLabel = "Move text box"
+        dragHandle.accessibilityCustomActions = moves
+        resizeHandle.isAccessibilityElement = true
+        resizeHandle.accessibilityLabel = "Resize text box"
+        resizeHandle.accessibilityCustomActions = resizes
     }
 
     private func style(_ change: (inout PageTextBox) -> Void) {
