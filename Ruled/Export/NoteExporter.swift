@@ -113,13 +113,15 @@ enum NoteExporter {
         let folder = try freshExportFolder()
         let url = folder.appendingPathComponent(fileName(title) + ".pdf")
         do {
-            try onPlainPaperIfNeeded(pdfURL, cancellation) { background in
-                try writePDF(drawing: drawing, title: title, style: style,
-                             paperColor: paperColor, pdfURL: background, pdfPageMap: pdfPageMap,
-                             stickies: stickies, textBoxes: textBoxes,
-                             pageImages: pageImages, imagesFolder: imagesFolder,
-                             tapes: tapes, pageCount: pageCount, to: url,
-                             cancellation: cancellation, progress: progress)
+            try ExportActivity.shared.run {
+                try onPlainPaperIfNeeded(pdfURL, cancellation) { background in
+                    try writePDF(drawing: drawing, title: title, style: style,
+                                 paperColor: paperColor, pdfURL: background, pdfPageMap: pdfPageMap,
+                                 stickies: stickies, textBoxes: textBoxes,
+                                 pageImages: pageImages, imagesFolder: imagesFolder,
+                                 tapes: tapes, pageCount: pageCount, to: url,
+                                 cancellation: cancellation, progress: progress)
+                }
             }
         } catch {
             try? FileManager.default.removeItem(at: folder)
@@ -173,13 +175,15 @@ enum NoteExporter {
                          pageCount: Int? = nil,
                          cancellation: ExportCancellation? = nil,
                          progress: (Double) -> Void) throws -> [URL] {
-        try onPlainPaperIfNeeded(pdfURL, cancellation) { background in
-            try writePNGs(drawing: drawing, title: title, style: style,
-                          paperColor: paperColor, pdfURL: background, pdfPageMap: pdfPageMap,
-                          stickies: stickies, textBoxes: textBoxes,
-                          pageImages: pageImages, imagesFolder: imagesFolder,
-                          tapes: tapes, pageCount: pageCount,
-                          cancellation: cancellation, progress: progress)
+        try ExportActivity.shared.run {
+            try onPlainPaperIfNeeded(pdfURL, cancellation) { background in
+                try writePNGs(drawing: drawing, title: title, style: style,
+                              paperColor: paperColor, pdfURL: background, pdfPageMap: pdfPageMap,
+                              stickies: stickies, textBoxes: textBoxes,
+                              pageImages: pageImages, imagesFolder: imagesFolder,
+                              tapes: tapes, pageCount: pageCount,
+                              cancellation: cancellation, progress: progress)
+            }
         }
     }
 
@@ -232,7 +236,8 @@ enum NoteExporter {
                                          stickies: pageStickies, textBoxes: pageTexts,
                                          pageImages: imgs, imagesFolder: imagesFolder,
                                          tapes: pageTapes,
-                                         inked: inked, in: ctx.cgContext, inkScale: pngScale)
+                                         inked: inked, in: ctx.cgContext, inkScale: pngScale,
+                                         cancellation: cancellation)
                         } catch {
                             failure = error
                         }
@@ -313,7 +318,8 @@ enum NoteExporter {
                          stickies: pageStickies, textBoxes: pageTexts,
                          pageImages: imgs, imagesFolder: imagesFolder,
                          tapes: pageTapes,
-                         inked: inked, in: cg, inkScale: inkScale)
+                         inked: inked, in: cg, inkScale: inkScale,
+                         cancellation: cancellation)
         }
 
         // Pages take most of the time; joining the chunks the last few percent.
@@ -688,7 +694,8 @@ enum NoteExporter {
                                  pageImages: [PageImage] = [],
                                  imagesFolder: URL? = nil,
                                  tapes: [TapeStrip] = [],
-                                 inked: Set<Int>, in ctx: CGContext, inkScale: CGFloat) throws {
+                                 inked: Set<Int>, in ctx: CGContext, inkScale: CGFloat,
+                                 cancellation: ExportCancellation?) throws {
         let page: CGPDFPage?
         do {
             page = try pdfPageIndex.flatMap { try pdfReader?.requirePage(at: $0) }
@@ -706,9 +713,12 @@ enum NoteExporter {
             for img in pageImages { img.drawInExportContext(ctx, folderURL: imagesFolder) }
         }
         if inked.contains(index) {
-            var ink: UIImage?
-            UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
-                ink = drawing.image(from: PageLayout.pageRect(index), scale: inkScale)
+            let ink = try ExportActivity.shared.drawInForeground(cancellation) {
+                var image: UIImage?
+                UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+                    image = drawing.image(from: PageLayout.pageRect(index), scale: inkScale)
+                }
+                return image
             }
             ink?.draw(in: CGRect(origin: .zero, size: PageLayout.pageSize))
         }

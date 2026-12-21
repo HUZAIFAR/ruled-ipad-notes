@@ -52,34 +52,35 @@ final class LibraryExporter: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             store.waitForPendingWrites() // make sure the latest ink is on disk
             do {
-                let export = try NoteExporter.exportFolder(
-                    folderID, named: name, index: index,
-                    loadDrawing: { store.loadDrawing(for: $0) },
-                    pdfURL: { store.pdfURL(for: $0) },
-                    loadStickies: { store.loadStickies(for: $0) },
-                    loadTextBoxes: { store.loadTextBoxes(for: $0) },
-                    loadPageImages: { store.loadPageImages(for: $0) },
-                    imagesFolder: { store.imagesFolderURL(for: $0) },
-                    loadTapes: { store.loadTapes(for: $0) },
-                    isIncomplete: { !store.unreadableLayers(for: $0).isEmpty },
-                    cancellation: cancellation,
-                    progress: { fraction, title in
-                        DispatchQueue.main.async {
-                            guard self?.cancellation?.isCancelled == false else { return }
-                            self?.job?.progress = fraction
-                            self?.job?.detail = title
-                        }
-                    })
-                let url: URL
-                do {
-                    try cancellation.check()
-                    url = format == .zip ? try NoteExporter.zip(export.url) : export.url
-                } catch {
-                    NoteExporter.discard([export.url]) // cancelled, or no room for the ZIP
-                    throw error
+                let (url, notice) = try ExportActivity.shared.run { () throws -> (URL, String?) in
+                    let export = try NoteExporter.exportFolder(
+                        folderID, named: name, index: index,
+                        loadDrawing: { store.loadDrawing(for: $0) },
+                        pdfURL: { store.pdfURL(for: $0) },
+                        loadStickies: { store.loadStickies(for: $0) },
+                        loadTextBoxes: { store.loadTextBoxes(for: $0) },
+                        loadPageImages: { store.loadPageImages(for: $0) },
+                        imagesFolder: { store.imagesFolderURL(for: $0) },
+                        loadTapes: { store.loadTapes(for: $0) },
+                        isIncomplete: { !store.unreadableLayers(for: $0).isEmpty },
+                        cancellation: cancellation,
+                        progress: { fraction, title in
+                            DispatchQueue.main.async {
+                                guard self?.cancellation?.isCancelled == false else { return }
+                                self?.job?.progress = fraction
+                                self?.job?.detail = title
+                            }
+                        })
+                    let notice = Self.notice(skipped: export.skipped, withoutBackground: export.withoutBackground,
+                                             incomplete: export.incomplete)
+                    do {
+                        try cancellation.check()
+                        return (format == .zip ? try NoteExporter.zip(export.url) : export.url, notice)
+                    } catch {
+                        NoteExporter.discard([export.url]) // cancelled, or no room for the ZIP
+                        throw error
+                    }
                 }
-                let notice = Self.notice(skipped: export.skipped, withoutBackground: export.withoutBackground,
-                                         incomplete: export.incomplete)
                 self?.finish([url], started: started, notice: notice)
             } catch is CancellationError {
                 self?.cancelled()
