@@ -303,8 +303,9 @@ enum PenGestures {
                               width: width, opacity: opacity)
         }
 
-        // Remaining shapes must be closed loops.
-        guard direct <= max(38.0 / z, 0.30 * maxDim), pts.count >= 8 else { return nil }
+        // Remaining shapes must be closed loops: what is left open is a small
+        // part of the way round, and of the shape's width (a U or a C isn't one).
+        guard direct <= 0.13 * length, direct <= 0.5 * min(box.width, box.height), pts.count >= 8 else { return nil }
 
         // 2. Polygon simplification (RDP) — check corners BEFORE radial circle check
         // so hand-drawn squares and rectangles don't snap to circles!
