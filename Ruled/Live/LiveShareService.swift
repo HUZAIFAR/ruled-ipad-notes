@@ -119,6 +119,36 @@ extension ClaudeSession {
     }
 }
 
+/// A note's session and the computer that session is on. Saved as the session
+/// plus one more key, which versions that don't know it ignore.
+private struct LiveLink: Codable, Equatable {
+    /// For a link saved before computers were recorded, with none connected now.
+    static let unknownComputer = "unknown"
+
+    var session: ClaudeSession
+    /// The computer's certificate (SHA-256). Anything on the network can claim a
+    /// computer's id or name, but not its certificate.
+    var computer: String?
+
+    private enum CodingKeys: String, CodingKey { case computer }
+
+    init(session: ClaudeSession, computer: String) {
+        self.session = session
+        self.computer = computer
+    }
+
+    init(from decoder: Decoder) throws {
+        session = try ClaudeSession(from: decoder)
+        computer = try decoder.container(keyedBy: CodingKeys.self).decodeIfPresent(String.self, forKey: .computer)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        try session.encode(to: encoder)
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(computer, forKey: .computer)
+    }
+}
+
 /// What the Mac's note.json reports about the iPad.
 enum LiveState: String {
     /// Ruled is open on this note.
@@ -212,8 +242,12 @@ final class LiveShareService: ObservableObject {
     @Published private(set) var lastError: String?
 
     private weak var source: LiveNoteSource?
-    /// The Claude session each note is shared with, by note id; notes kept offline have none.
-    @Published private(set) var noteSessions: [String: ClaudeSession]
+    /// The session each note is shared with on the paired Mac, by note id. Notes
+    /// kept offline, or shared with a session on another computer, have none.
+    @Published private(set) var noteSessions: [String: ClaudeSession] = [:]
+    /// Every note's choice, whichever computer it was made for. Connecting another
+    /// computer never sends it a note that was shared with the last one.
+    private var links: [String: LiveLink]
     private var sessionsTask: Task<Void, Never>?
     /// The Live panel is open, so keep the session list fresh.
     private var panelOpen = false
@@ -265,6 +299,8 @@ final class LiveShareService: ObservableObject {
     private struct Job {
         let snapshot: LiveSnapshot
         let session: ClaudeSession
+        /// The certificate of the computer the session is on.
+        let computer: String
         let state: LiveState
     }
 
@@ -281,13 +317,16 @@ final class LiveShareService: ObservableObject {
     }()
 
     private init() {
-        noteSessions = defaults.data(forKey: Keys.noteSessions)
-            .flatMap { try? JSONDecoder().decode([String: ClaudeSession].self, from: $0) } ?? [:]
-        if let data = defaults.data(forKey: Keys.paired),
-           let mac = try? JSONDecoder().decode(PairedMac.self, from: data),
-           LiveKeychain.token(for: mac.id) != nil {
-            paired = mac
+        links = defaults.data(forKey: Keys.noteSessions)
+            .flatMap { try? JSONDecoder().decode([String: LiveLink].self, from: $0) } ?? [:]
+        let mac = defaults.data(forKey: Keys.paired)
+            .flatMap { try? JSONDecoder().decode(PairedMac.self, from: $0) }
+        // Links from before computers were recorded belong to the one connected now.
+        for note in links.keys where links[note]?.computer == nil {
+            links[note]?.computer = mac?.certificate ?? LiveLink.unknownComputer
         }
+        if let mac, LiveKeychain.token(for: mac.id) != nil { paired = mac }
+        linksChanged()
         let center = NotificationCenter.default
         center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.appWillResignActive() }
@@ -346,8 +385,8 @@ final class LiveShareService: ObservableObject {
 
     func detach(_ source: LiveNoteSource) {
         guard self.source === source else { return }
-        if let session = currentSession, paired != nil, let snapshot = source.liveSnapshot() {
-            finalJobs.append(Job(snapshot: snapshot, session: session, state: .closed))
+        if let session = currentSession, let computer = paired?.certificate, let snapshot = source.liveSnapshot() {
+            finalJobs.append(Job(snapshot: snapshot, session: session, computer: computer, state: .closed))
         }
         self.source = nil
         currentSession = nil
@@ -363,13 +402,19 @@ final class LiveShareService: ObservableObject {
         guard let source else { return }
         let previous = currentSession
         guard session?.id != previous?.id || session?.provider != previous?.provider else { return }
-        if let previous, session == nil, paired != nil, let snapshot = source.liveSnapshot() {
-            // Mark the Mac's copy as the last one, so Claude doesn't take it as live.
-            finalJobs.append(Job(snapshot: snapshot, session: previous, state: .stopped))
+        let note = source.liveNoteID.uuidString
+        if let session {
+            guard let computer = paired?.certificate else { return }
+            links[note] = LiveLink(session: session, computer: computer)
+        } else {
+            if let previous, let computer = paired?.certificate, let snapshot = source.liveSnapshot() {
+                // Mark the Mac's copy as the last one, so Claude doesn't take it as live.
+                finalJobs.append(Job(snapshot: snapshot, session: previous, computer: computer, state: .stopped))
+            }
+            links[note] = nil
         }
-        currentSession = session
-        noteSessions[source.liveNoteID.uuidString] = session
-        saveNoteSessions()
+        saveLinks()
+        linksChanged()
         lastSent = nil
         lastError = nil
         retryDelay = 2
@@ -385,10 +430,22 @@ final class LiveShareService: ObservableObject {
         updateBrowsing()
     }
 
-    private func saveNoteSessions() {
-        if let data = try? JSONEncoder().encode(noteSessions) {
+    private func saveLinks() {
+        if let data = try? JSONEncoder().encode(links) {
             defaults.set(data, forKey: Keys.noteSessions)
         }
+    }
+
+    /// Works out again which notes are shared, after a choice was made or the
+    /// paired Mac changed.
+    private func linksChanged() {
+        var active: [String: ClaudeSession] = [:]
+        if let computer = paired?.certificate {
+            active = links.filter { $0.value.computer == computer }.mapValues(\.session)
+        }
+        if noteSessions != active { noteSessions = active }
+        let current = source.flatMap { active[$0.liveNoteID.uuidString] }
+        if currentSession != current { currentSession = current }
     }
 
     // MARK: The Mac's Claude sessions
@@ -459,12 +516,15 @@ final class LiveShareService: ObservableObject {
         for (note, session) in noteSessions {
             if let fresh = list.first(where: { $0.id == session.id }),
                fresh.title != session.title || fresh.provider != session.provider {
-                noteSessions[note]?.title = fresh.title
-                noteSessions[note]?.provider = fresh.provider
+                links[note]?.session.title = fresh.title
+                links[note]?.session.provider = fresh.provider
                 changed = true
             }
         }
-        if changed { saveNoteSessions() }
+        if changed {
+            saveLinks()
+            linksChanged()
+        }
         if let current = currentSession, let fresh = list.first(where: { $0.id == current.id }), fresh != current {
             currentSession = fresh
         }
@@ -507,7 +567,8 @@ final class LiveShareService: ObservableObject {
         let job: Job
         if !finalJobs.isEmpty {
             job = finalJobs.removeFirst()
-        } else if let requested = currentRequest, let source, let session = currentSession {
+        } else if let requested = currentRequest, let source, let session = currentSession,
+                  let computer = paired?.certificate {
             guard let snapshot = source.liveSnapshot() else {
                 Task { [weak self] in
                     try? await Task.sleep(nanoseconds: 500_000_000)
@@ -517,7 +578,7 @@ final class LiveShareService: ObservableObject {
             }
             currentRequest = nil
             firstUnsentChange = nil
-            job = Job(snapshot: snapshot, session: session, state: requested)
+            job = Job(snapshot: snapshot, session: session, computer: computer, state: requested)
         } else {
             currentRequest = nil
             endBackgroundTask()
@@ -531,19 +592,18 @@ final class LiveShareService: ObservableObject {
         }
     }
 
+    private func isPaired(with certificate: String) -> Bool { paired?.certificate == certificate }
+
     private func send(_ job: Job) async {
         let snapshot = job.snapshot
-        guard let paired, let token = LiveKeychain.token(for: paired.id) else { return }
-        guard let pin = paired.certificate else {
-            forget(message: "Connect \(paired.name) again with the security code it shows.")
-            return
-        }
+        let pin = job.computer
+        // Another computer may have been connected since the job was queued.
+        guard let paired, isPaired(with: pin), let token = LiveKeychain.token(for: paired.id) else { return }
         guard let mac = macs.first(where: { $0.id == paired.id }) else {
             lastError = "Looking for \(paired.name)…"
             if job.state == .writing { retryLater() }
             return
         }
-        let targetMacID = paired.id
         let isFinal = job.state != .writing
         if !isFinal { isSending = true }
         defer {
@@ -557,18 +617,18 @@ final class LiveShareService: ObservableObject {
         do {
             let connection = try await openPinned(mac, pin: pin, timeout: 6)
             opened = connection
-            guard self.paired?.id == targetMacID, !Task.isCancelled else { return }
+            guard isPaired(with: pin), !Task.isCancelled else { return }
             let hello = try await connection.request([
                 "type": "hello", "protocol": Self.protocolVersion, "token": token,
                 "noteId": snapshot.noteID.uuidString, "title": snapshot.title,
                 "sessionId": job.session.id, "sessionTitle": job.session.title,
                 "sessionProvider": job.session.provider.rawValue,
             ], timeout: 10)
-            guard self.paired?.id == targetMacID, !Task.isCancelled else { return }
+            guard isPaired(with: pin), !Task.isCancelled else { return }
             switch hello.type {
             case "ready":
                 // The name the Mac gives over the pinned connection, not the advert's.
-                adoptName(hello.string("receiverName"), for: targetMacID)
+                adoptName(hello.string("receiverName"), for: paired.id)
             case "unauthorized":
                 forget(message: "\(paired.name) needs its security code again. Connect again.")
                 return
@@ -609,25 +669,25 @@ final class LiveShareService: ObservableObject {
                 if !isFinal { pagesLeft = queue.count }
             }
             try await commit(job, over: connection)
-            if !isFinal && self.paired?.id == targetMacID {
+            if !isFinal && isPaired(with: pin) {
                 lastSent = Date()
                 lastError = nil
             }
 
             var sentMore = false
             for page in queue {
-                if hasNewerWork || Task.isCancelled || self.paired?.id != targetMacID { break }
+                if hasNewerWork || Task.isCancelled || !isPaired(with: pin) { break }
                 try await sendPage(page, of: snapshot, fingerprint: fingerprints[page] ?? "0", over: connection)
                 if !isFinal { pagesLeft -= 1 }
                 sentMore = true
             }
             if sentMore {
                 try await commit(job, over: connection)
-                if !isFinal && self.paired?.id == targetMacID { lastSent = Date() }
+                if !isFinal && isPaired(with: pin) { lastSent = Date() }
             }
             retryDelay = 2
         } catch {
-            guard !Task.isCancelled, self.paired?.id == targetMacID else { return }
+            guard !Task.isCancelled, isPaired(with: pin) else { return }
             if !isFinal {
                 lastError = describe(error, mac: mac.name)
                 if job.state == .writing { retryLater() }
@@ -1052,8 +1112,10 @@ final class LiveShareService: ObservableObject {
     private func finishPairing(with mac: Mac, token: String, certificate: String, name: String?) {
         if let previous = paired, previous.id != mac.id { LiveKeychain.delete(previous.id) }
         LiveKeychain.save(token, for: mac.id)
+        saveLinks()  // with their computers, before the paired one changes
         paired = PairedMac(id: mac.id, name: Self.computerName(name) ?? mac.name, certificate: certificate)
         savePaired()
+        linksChanged()
         pairing = nil
         pairingError = nil
         lastSent = nil
@@ -1076,8 +1138,10 @@ final class LiveShareService: ObservableObject {
         if let paired { LiveKeychain.delete(paired.id) }
         claudeSessions = []
         sessionList = .idle
+        saveLinks()  // with their computers, before the paired one changes
         paired = nil
         savePaired()
+        linksChanged()
         lastSent = nil
         lastError = nil
         pairingError = message
