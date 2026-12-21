@@ -107,7 +107,7 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
     /// Name of the canvas tap that activates/dismisses boxes, so other canvas
     /// gestures (tape peeling) can wait for it to fail.
     static let tapGestureName = "ruled.textBoxes.tap"
-    private let boxTap = UITapGestureRecognizer()
+    private let boxTap = SingleTouchTap()
     private var tapTouchType: UITouch.TouchType = .direct
     /// The tap's touch is a finger that came down on a box it could open.
     private var fingerTapOnBox = false
@@ -169,6 +169,8 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         boxTap.delaysTouchesEnded = false
         boxTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue),
                                     NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+        // Or a Pencil landing while a finger rests on a box isn't offered here.
+        boxTap.requiresExclusiveTouchType = false
         boxTap.delegate = self
         canvas.addGestureRecognizer(boxTap)
     }
@@ -225,6 +227,11 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        // Drawing waits for a finger tap on a box to fail (below). A Pencil
+        // landing meanwhile fails it at once, so its stroke isn't held up.
+        if gestureRecognizer === boxTap, touch.type == .pencil, fingerTapOnBox, boxTap.numberOfTouches > 0 {
+            return true
+        }
         fingerTapOnBox = false
         guard gestureRecognizer === boxTap, !isHidden, !boxes.isEmpty else { return false }
         let onBox = inactiveBox(at: touch.location(in: self)) != nil
@@ -560,6 +567,14 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         onChange?(boxes, true)
         guard before != boxes else { return }
         onUndoableChange?(before, boxes, "Delete Text Box")
+    }
+}
+
+/// A tap that fails as soon as a second touch joins the first.
+private final class SingleTouchTap: UITapGestureRecognizer {
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        if numberOfTouches > 1, state == .possible { state = .failed }
     }
 }
 
