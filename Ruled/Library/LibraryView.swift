@@ -405,7 +405,12 @@ struct FolderView: View {
     /// autosaves of an open note don't redo them behind the editor.
     @State private var derivedCache = DerivedCache()
 
-    private let columns = [GridItem(.adaptive(minimum: 150, maximum: 210), spacing: 26, alignment: .top)]
+    @State private var fold: CGRect?
+
+    private var columns: [GridItem] {
+        guard let fold else { return [GridItem(.adaptive(minimum: 150, maximum: 210), spacing: 26, alignment: .top)] }
+        return FoldLayout.columns(beside: fold, padding: 28, minimum: 150, maximum: 210, spacing: 26)
+    }
 
     var body: some View {
         let derived = derivedCache.value(folderID: folderID, sort: sort, query: query,
@@ -490,6 +495,7 @@ struct FolderView: View {
             }
             .padding(.horizontal, 28)
             .padding(.top, 12)
+            .readsFold(into: $fold)
             .safeAreaInset(edge: .top, spacing: 0) {
                 if merging || selecting {
                     Text(merging
