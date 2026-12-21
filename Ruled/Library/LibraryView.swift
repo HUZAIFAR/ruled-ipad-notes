@@ -556,6 +556,22 @@ struct FolderView: View {
                 .disabled(busy || store.libraryLoadFailed)
             }
 
+            if folderID == nil, !merging, !selecting {
+                ToolbarItem(placement: .topBarLeading) {
+                    Menu {
+                        Link(destination: RuledLinks.privacyPolicy) {
+                            Label("Privacy Policy", systemImage: "hand.raised")
+                        }
+                        Link(destination: RuledLinks.support) {
+                            Label("Help & Support", systemImage: "questionmark.circle")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .accessibilityLabel("More")
+                }
+            }
+
             if selecting {
                 ToolbarItemGroup(placement: .bottomBar) {
                     let picked = selectedItems(folders: folders, notes: notes)
