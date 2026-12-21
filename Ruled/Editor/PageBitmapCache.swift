@@ -58,6 +58,12 @@ final class PageBitmapCache<Value: AnyObject> {
         return totalCost
     }
 
+    /// Bytes of the pinned bitmaps held.
+    var pinnedCost: Int {
+        lock.lock(); defer { lock.unlock() }
+        return pinned.reduce(0) { $0 + (entries[$1]?.cost ?? 0) }
+    }
+
     var count: Int {
         lock.lock(); defer { lock.unlock() }
         return entries.count
@@ -98,6 +104,15 @@ final class PageBitmapCache<Value: AnyObject> {
     func removeObject(forKey key: String) {
         lock.lock(); defer { lock.unlock() }
         if let old = entries.removeValue(forKey: key) { totalCost -= old.cost }
+    }
+
+    /// Removes every entry whose key passes `shouldRemove`, pinned or not.
+    func removeObjects(where shouldRemove: (String) -> Bool) {
+        lock.lock(); defer { lock.unlock() }
+        for (key, entry) in entries where shouldRemove(key) {
+            entries.removeValue(forKey: key)
+            totalCost -= entry.cost
+        }
     }
 
     func removeAll() {

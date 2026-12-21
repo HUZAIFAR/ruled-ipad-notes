@@ -44,6 +44,11 @@ final class PaperBackgroundView: UIView {
     private var lastViewportSize: CGSize = .zero
     /// The detail bitmap wanted for each visible page (note page index).
     private var detailWanted: [Int: DetailSpec] = [:]
+    /// Detail bitmaps were let go (memory warning, background; see
+    /// `dropDetail`): none are planned until the view moves or the app
+    /// comes back to the foreground.
+    private var detailHeld = false
+    private var inBackground = false
 
     /// When each visible page (note page index) came on screen.
     private var visibleSince: [Int: CFTimeInterval] = [:]
@@ -71,8 +76,21 @@ final class PaperBackgroundView: UIView {
     /// Scales the whole-page bitmap is rendered at for the current zoom.
     static let baseLadder: [CGFloat] = [1, 1.5, 2, 2.5, 3]
     /// Scales detail bitmaps are rendered at (each a multiple of 0.25 so a
-    /// region on a 4-point grid is a whole number of pixels).
-    static let detailLadder: [CGFloat] = [2, 2.5, 3, 3.75, 4.5, 5.5, 6.5, 8, 9.5, 11.5, 14, 16]
+    /// region on an 8-point grid is a whole number of pixels), about 10%
+    /// apart: just past a step the part of a page on screen alone is up to
+    /// 1.27 screens of pixels at the next one (1.56 with steps 25% apart),
+    /// which leaves room for a margin within `detailScreens`.
+    static let detailLadder: [CGFloat] = [2, 2.25, 2.5, 2.75, 3, 3.25, 3.5, 3.75, 4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5,
+                                          8, 9, 10, 11, 12, 13, 14, 15, 16]
+    /// Most pixels a detail bitmap may have, in screens (a screen's worth is
+    /// 22 MB on a 13-inch iPad, 13 MB on an iPad mini). It was 2.5: 57 MB
+    /// per visible page on a 13-inch iPad. At 1.5 the margin left for pans
+    /// was 4–7% of a screen, and 24–28 of 48 small pans (4–12% of a
+    /// screen) rendered the detail again, ~300 ms each for a dense page on
+    /// an M4; at 2 none did.
+    static let detailScreens: CGFloat = 2
+    /// Cache keys of detail bitmaps start with this.
+    private static let detailPrefix = "detail:"
     /// A bitmap may be stretched this much before a sharper one is needed.
     static let magnificationTolerance: CGFloat = 1.1
     /// The sharpest whole-page bitmap: 3× (27 MB a page), 2.5× on iPads with
@@ -87,11 +105,22 @@ final class PaperBackgroundView: UIView {
         // Page layers run past the viewport (a zoomed-in page is several
         // screens tall); without clipping they would cover the toolbar.
         clipsToBounds = true
-        renderQueue.onImageReady = { [weak self] _ in
+        renderQueue.onImageReady = { [weak self] key in
             guard let self else { return }
+            if self.detailHeld, key.hasPrefix(Self.detailPrefix) {
+                // Was rendering when detail bitmaps were let go.
+                self.renderQueue.cache.removeObject(forKey: key)
+            }
             self.planSignature = []
             self.layoutPages()
         }
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(didReceiveMemoryWarning),
+                           name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+        center.addObserver(self, selector: #selector(didEnterBackground),
+                           name: UIApplication.didEnterBackgroundNotification, object: nil)
+        center.addObserver(self, selector: #selector(willEnterForeground),
+                           name: UIApplication.willEnterForegroundNotification, object: nil)
         // Bitmap scales depend on the screen's (the view may be laid out
         // before it is in a window, or move to another screen).
         registerForTraitChanges([UITraitDisplayScale.self]) { (view: PaperBackgroundView, _) in
@@ -101,6 +130,40 @@ final class PaperBackgroundView: UIView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func didReceiveMemoryWarning() {
+        dropDetail()
+    }
+
+    @objc private func didEnterBackground() {
+        inBackground = true
+        dropDetail()
+    }
+
+    @objc private func willEnterForeground() {
+        inBackground = false
+        detailHeld = false
+        planSignature = []
+        layoutPages()
+    }
+
+    /// Lets every detail bitmap go: they are the biggest bitmaps there are,
+    /// pinned while shown, and the page bitmaps under them still show the
+    /// page (a little blurred). They render again once the view moves or
+    /// the app is back in the foreground; rendering them again at once
+    /// after a memory warning would only take back what it freed.
+    private func dropDetail() {
+        detailHeld = true
+        for slot in slots.values { slot.clearDetail() }
+        detailWanted = [:]
+        renderQueue.cache.removeObjects { $0.hasPrefix(Self.detailPrefix) }
+        planSignature = []
+        layoutPages()
+    }
+
     /// Matches the canvas's scroll position and zoom.
     func update(contentOrigin: CGPoint, zoomScale: CGFloat, pageCount: Int,
                 style: PaperStyle, paperColor: PaperColor = .white,
@@ -108,6 +171,7 @@ final class PaperBackgroundView: UIView {
         if contentOrigin != self.contentOrigin || zoomScale != self.zoomScale || bounds.size != lastViewportSize {
             lastMotion = CACurrentMediaTime()
             lastViewportSize = bounds.size
+            if !inBackground { detailHeld = false }
         }
         self.contentOrigin = contentOrigin
         self.zoomScale = zoomScale
@@ -158,7 +222,7 @@ final class PaperBackgroundView: UIView {
 
         let z = zoomScale
         let bucket = baseScale()
-        let detailOn = detailScale(base: bucket) != nil
+        let detailOn = !detailHeld && detailScale(base: bucket) != nil
         var paper: CGImage??
         for page in visible {
             let slot: PageSlot
@@ -195,15 +259,18 @@ final class PaperBackgroundView: UIView {
 
         // Detail after planning, so a plan that picks a detail bitmap already
         // in the cache shows it at once.
+        var replaced: [String] = []
         for page in visible {
             guard let slot = slots[page] else { continue }
             if detailOn {
                 if let shown = slot.detailSpec, shown.source != detailSource(of: content(ofPage: page)) {
+                    replaced.append(shown.key)
                     slot.clearDetail()
                 }
                 // Keep showing an older detail bitmap until the wanted one is ready.
                 if let want = detailWanted[page], want.key != slot.detailSpec?.key,
                    let image = renderQueue.cache.object(forKey: want.key) {
+                    if let old = slot.detailSpec?.key { replaced.append(old) }
                     slot.showDetail(image, spec: want)
                     contentChanges += 1
                 }
@@ -211,6 +278,12 @@ final class PaperBackgroundView: UIView {
             } else {
                 slot.clearDetail()
             }
+        }
+        // A replaced detail bitmap goes at once rather than waiting in the
+        // cache (up to two screens of pixels), unless another page shows it.
+        if !replaced.isEmpty {
+            let shown = Set(slots.values.compactMap { $0.detailSpec?.key })
+            for key in replaced where !shown.contains(key) { renderQueue.cache.removeObject(forKey: key) }
         }
         pinShownBitmaps()
     }
@@ -404,19 +477,19 @@ final class PaperBackgroundView: UIView {
         return viewport.intersection(rect).offsetBy(dx: -rect.minX, dy: -rect.minY)
     }
 
-    /// The region of a page to render in detail: what is on screen plus a
-    /// margin of up to a quarter screen each way (so short pans stay sharp),
-    /// snapped to a 32-point grid so it stays the same while the view barely
-    /// moves, and no more than 2.5 screens' worth of pixels.
+    /// The region of a page to render in detail: what is on screen plus as
+    /// much margin as fits in `detailScreens` (up to a quarter screen each
+    /// way, so short pans stay sharp), on an 8-point grid. (A region in use
+    /// is kept while it covers the screen; see `planRenders`.)
     private func detailRegion(ofPage page: Int, scale: CGFloat) -> CGRect? {
         let visible = visibleRegion(ofPage: page)
         guard !visible.isNull, visible.width > 0, visible.height > 0 else { return nil }
         let pageBounds = CGRect(origin: .zero, size: PageLayout.pageSize)
         let screen = CGSize(width: bounds.width / zoomScale, height: bounds.height / zoomScale)
-        let maxPixels = bounds.width * bounds.height * screenScale * screenScale * 2.5
-        let grid: CGFloat = 32
+        let maxPixels = bounds.width * bounds.height * screenScale * screenScale * Self.detailScreens
+        let grid: CGFloat = 8
         var region = visible
-        for margin in stride(from: 0.25, through: 0, by: -0.05) as StrideThrough<CGFloat> {
+        for margin in stride(from: 0.25, through: 0, by: -0.01) as StrideThrough<CGFloat> {
             let grown = visible.insetBy(dx: -screen.width * margin, dy: -screen.height * margin)
             let snapped = CGRect(x: (grown.minX / grid).rounded(.down) * grid,
                                  y: (grown.minY / grid).rounded(.down) * grid,
@@ -533,7 +606,7 @@ final class PaperBackgroundView: UIView {
     private func planRenders(visible: ClosedRange<Int>?) {
         let now = CACurrentMediaTime()
         let bucket = baseScale()
-        let detail = detailScale(base: bucket)
+        let detail = detailHeld ? nil : detailScale(base: bucket)
         let still = now - lastMotion >= Self.detailDelay
         let idle = now - lastMotion >= Self.heavyDelay
         let contents = visible.map { range in range.map { content(ofPage: $0) } } ?? []
@@ -667,7 +740,7 @@ final class PaperBackgroundView: UIView {
                 guard pdfPageIndex >= 0, pdfPageIndex < backdrop.pageCount,
                       backdrop.renderCost(of: pdfPageIndex) != nil, !heavy || idle,
                       let region = detailRegion(ofPage: page, scale: scale) else { continue }
-                let spec = DetailSpec(key: "\(pdfPageIndex)@\(scale)@\(region.minX),\(region.minY),\(region.width),\(region.height)",
+                let spec = DetailSpec(key: "\(Self.detailPrefix)\(pdfPageIndex)@\(scale)@\(region.minX),\(region.minY),\(region.width),\(region.height)",
                                       source: detailSource(of: content), region: region, scale: scale)
                 wantedDetail[page] = spec
                 if !renderQueue.cache.contains(spec.key) {
@@ -678,7 +751,7 @@ final class PaperBackgroundView: UIView {
                     if heavy { upgrades.append(job) } else { details.append(job) }
                 }
             } else if case .paper = content, style != .blank, let region = detailRegion(ofPage: page, scale: scale) {
-                let spec = DetailSpec(key: "\(paperKey(scale: scale))@\(region.minX),\(region.minY),\(region.width),\(region.height)",
+                let spec = DetailSpec(key: "\(Self.detailPrefix)\(paperKey(scale: scale))@\(region.minX),\(region.minY),\(region.width),\(region.height)",
                                       source: detailSource(of: content), region: region, scale: scale)
                 wantedDetail[page] = spec
                 if !renderQueue.cache.contains(spec.key) {
@@ -693,10 +766,12 @@ final class PaperBackgroundView: UIView {
         detailWanted = wantedDetail
 
         // Nothing ahead of need for a while after a memory warning, nor when
-        // the cache couldn't hold both neighbours (they would evict each other
-        // and render again and again).
+        // the cache couldn't hold both neighbours besides the bitmaps on
+        // screen (zoomed in, detail bitmaps can be most of it). Without room
+        // they would evict each other and render again and again.
         let pageBytes = Int(PageLayout.pageSize.width * PageLayout.pageSize.height * bucket * bucket) * 4
-        if backdrop != nil, now - renderQueue.lastMemoryWarning > 10, renderQueue.cache.limit >= 2 * pageBytes {
+        let cache = renderQueue.cache
+        if backdrop != nil, now - renderQueue.lastMemoryWarning > 10, cache.limit >= cache.pinnedCost + 2 * pageBytes {
             if now - visibleChanged >= Self.prefetchDelay {
                 for page in [visible.upperBound + 1, visible.lowerBound - 1] where page >= 0 && page < pageCount {
                     if case .pdf(let pdfPageIndex) = content(ofPage: page), let job = sharpJob(pdfPageIndex) {
