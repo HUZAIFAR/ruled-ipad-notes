@@ -252,26 +252,6 @@ final class PDFBackdrop {
         return result
     }
 
-    /// Returns the number of pages in the PDF at `url`, or 0 if unreadable/encrypted.
-    static func pageCount(of url: URL) -> Int {
-        guard let doc = CGPDFDocument(url as CFURL) else { return 0 }
-        return doc.isUnlocked ? doc.numberOfPages : 0
-    }
-
-    /// Returns whether the PDF at `url` requires a password.
-    static func isEncrypted(_ url: URL) -> Bool {
-        guard let doc = CGPDFDocument(url as CFURL) else { return false }
-        return !doc.isUnlocked
-    }
-
-    /// Opens the PDF at `url` once for `body`; nil if it can't be opened or
-    /// is locked. For a few pages at a time: a document keeps every image it
-    /// decodes until released (use `PageReader` to walk many pages).
-    static func withDocument<T>(url: URL, _ body: (CGPDFDocument) throws -> T) rethrows -> T? {
-        guard let document = CGPDFDocument(url as CFURL), document.isUnlocked else { return nil }
-        return try body(document)
-    }
-
     /// Hands out the pages of a PDF in turn for one long job (export, a
     /// strip of thumbnails, Live), reopening the document every
     /// `reopenEvery` pages so the images it decoded are let go as it goes.

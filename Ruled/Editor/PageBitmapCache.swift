@@ -52,21 +52,10 @@ final class PageBitmapCache<Value: AnyObject> {
         pinned = keys
     }
 
-    /// Bytes currently held.
-    var cost: Int {
-        lock.lock(); defer { lock.unlock() }
-        return totalCost
-    }
-
     /// Bytes of the pinned bitmaps held.
     var pinnedCost: Int {
         lock.lock(); defer { lock.unlock() }
         return pinned.reduce(0) { $0 + (entries[$1]?.cost ?? 0) }
-    }
-
-    var count: Int {
-        lock.lock(); defer { lock.unlock() }
-        return entries.count
     }
 
     /// Returns the value and marks it as recently used.
@@ -113,12 +102,6 @@ final class PageBitmapCache<Value: AnyObject> {
             entries.removeValue(forKey: key)
             totalCost -= entry.cost
         }
-    }
-
-    func removeAll() {
-        lock.lock(); defer { lock.unlock() }
-        entries.removeAll()
-        totalCost = 0
     }
 
     /// Drops least-recently-used unpinned entries until at most `bytes` of

@@ -32,8 +32,6 @@ final class PageRenderQueue {
     /// Called on the main thread after a job finishes: its image is in the
     /// cache, or (if it rendered nothing) its key is in `failed`.
     var onImageReady: ((String) -> Void)?
-    /// Renders finished so far (for measuring).
-    private(set) var finishedRenders = 0
     /// When the last memory warning arrived (render nothing ahead for a while after one).
     private(set) var lastMemoryWarning: CFTimeInterval = -.infinity
 
@@ -67,13 +65,6 @@ final class PageRenderQueue {
         pump()
     }
 
-    /// Whether a job with this key is rendering right now.
-    func isRunning(_ key: String) -> Bool {
-        running.values.contains(key)
-    }
-
-    var isIdle: Bool { running.isEmpty }
-
     /// Whether a job with this key rendered nothing (see `failed`).
     func hasFailed(_ key: String) -> Bool {
         failed.contains(key)
@@ -98,7 +89,6 @@ final class PageRenderQueue {
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.running[lane] = nil
-                    self.finishedRenders += 1
                     if let image {
                         self.cache.setObject(image, forKey: job.key, cost: image.bytesPerRow * image.height)
                     } else {
