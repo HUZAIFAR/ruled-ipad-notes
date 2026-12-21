@@ -235,6 +235,7 @@ struct NoteEditorView: View {
         .onDisappear {
             audio.stopRecording()
             audio.stopPlayback()
+            model.exportCancellation?.cancel() // nobody is left to share it with
         }
         .editorAlerts(self, active: !showPages && !showAudio && !renaming && !confirmDeletePage)
         .alert("Rename Note", isPresented: $renaming) {
