@@ -569,6 +569,15 @@ final class PaperBackgroundView: UIView {
             let affordable = capped ? backdrop.affordableScale(for: pdfPageIndex, desired: bucket) : bucket
             let scale = Self.scaleLadder.first { $0 <= affordable } ?? PDFBackdrop.previewScale
             guard !hasSharpImage(for: pdfPageIndex, scale: scale) else { return nil }
+            // One render at an affordable scale per heavy page; sharper waits
+            // for the idle upgrade. (Each render measures the page again and
+            // fixed costs make bigger renders cheaper per pixel, so the
+            // affordable scale crept up: 0.75, 1.25, 1.75, then 2.)
+            if scale < bucket, Self.scaleLadder.contains(where: { candidate in
+                candidate > PDFBackdrop.previewScale && renderQueue.cache.contains(Self.key(pdfPageIndex, candidate))
+            }) {
+                return nil
+            }
             return PageRenderQueue.Job(key: Self.key(pdfPageIndex, scale), lane: lane) { [weak backdrop] in
                 backdrop?.renderBitmap(pdfPageIndex: pdfPageIndex, scale: scale, lane: lane)
             }

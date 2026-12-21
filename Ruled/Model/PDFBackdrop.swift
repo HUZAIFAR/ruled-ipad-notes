@@ -44,8 +44,14 @@ final class PDFBackdrop {
     /// at 2×).
     static let renderTimeBudget: Double = 1.0
     /// Whole-page renders costing more than this many milliseconds per
-    /// megapixel mark a page as heavy. Ordinary pages cost 15–80 (photos,
-    /// dense vector art, fixed costs included); the poster page 2,200.
+    /// megapixel mark a page as heavy. At 1× and above ordinary pages cost
+    /// 10–50 (photos, dense vector art, fixed costs included) and the
+    /// poster page 900–1,500. At the 0.5× preview a page's fixed costs
+    /// (decoding a photo) dominate: photo pages cost 120–160 per megapixel
+    /// there on an M4, and would pass 300 on an iPad a little over twice as
+    /// slow. So a preview is judged as if it had rendered a whole page at 1×
+    /// (see `Cost`): the poster page still counts as heavy (~860), photo
+    /// pages (~30) don't, even on an iPad several times slower.
     static let heavyCostPerMegapixel: Double = 300
 
     /// One document per render lane, each used by one thread at a time.
@@ -56,9 +62,23 @@ final class PDFBackdrop {
         var lastPage = -1
     }
 
+    /// What a whole-page render of a page cost.
+    private struct Cost {
+        /// Milliseconds per megapixel.
+        let perMegapixel: Double
+        /// The time spread over at least a whole page at 1×: more pixels
+        /// never render faster, so a page this costs more than
+        /// `heavyCostPerMegapixel` is heavy at 1× and above too, whatever
+        /// the scale it was measured at.
+        let perMegapixelAtOneOrMore: Double
+        /// Measured at 1× or more (not from a preview).
+        let sharp: Bool
+    }
+
     private let handles = PageRenderQueue.Lane.allCases.map { _ in DocumentHandle() }
-    /// Measured whole-page render cost per page, in milliseconds per megapixel.
-    private var costs: [Int: Double] = [:]
+    /// The last measured whole-page render cost per page; one measured at 1×
+    /// or more is never replaced by a preview's.
+    private var costs: [Int: Cost] = [:]
     /// Pages the PDF lists but doesn't have (its page tree counts more
     /// pages than it holds), and whether the file couldn't be opened again
     /// (moved, deleted or damaged since). Both are forgotten when the
@@ -132,20 +152,28 @@ final class PDFBackdrop {
         // still processed and curves are flattened finer.)
         let megapixels = Double(region.width * region.height * scale * scale) / 1_000_000
         if region.size == PageLayout.pageSize, megapixels > 0 {
-            let cost = (CACurrentMediaTime() - start) * 1000 / megapixels
+            let milliseconds = (CACurrentMediaTime() - start) * 1000
+            let pageAtOne = Double(PageLayout.pageSize.width * PageLayout.pageSize.height) / 1_000_000
+            let cost = Cost(perMegapixel: milliseconds / megapixels,
+                            perMegapixelAtOneOrMore: milliseconds / max(megapixels, pageAtOne),
+                            sharp: scale >= 1)
             costLock.lock()
-            costs[pdfPageIndex] = cost
+            if cost.sharp || costs[pdfPageIndex]?.sharp != true { costs[pdfPageIndex] = cost }
             costLock.unlock()
         }
         return image
     }
 
-    /// What a whole-page render of the page cost last time, in milliseconds
-    /// per megapixel, or nil if it hasn't rendered yet.
-    func renderCost(of pdfPageIndex: Int) -> Double? {
+    private func cost(of pdfPageIndex: Int) -> Cost? {
         costLock.lock()
         defer { costLock.unlock() }
         return costs[pdfPageIndex]
+    }
+
+    /// What a whole-page render of the page cost (see `costs`), in
+    /// milliseconds per megapixel, or nil if it hasn't rendered yet.
+    func renderCost(of pdfPageIndex: Int) -> Double? {
+        cost(of: pdfPageIndex)?.perMegapixel
     }
 
     /// Whether the page can't be rendered for now: the PDF doesn't have it,
@@ -157,13 +185,15 @@ final class PDFBackdrop {
     }
 
     func isHeavy(_ pdfPageIndex: Int) -> Bool {
-        (renderCost(of: pdfPageIndex) ?? 0) > Self.heavyCostPerMegapixel
+        (cost(of: pdfPageIndex)?.perMegapixelAtOneOrMore ?? 0) > Self.heavyCostPerMegapixel
     }
 
     /// Highest scale (pixels per point) at which a whole-page render of a
     /// heavy page should fit in `renderTimeBudget`; `desired` for other pages.
+    /// (Judged from a preview, that is the preview's own cost per
+    /// megapixel: on the safe side, as fixed costs make it the highest.)
     func affordableScale(for pdfPageIndex: Int, desired: CGFloat) -> CGFloat {
-        guard let cost = renderCost(of: pdfPageIndex), cost > Self.heavyCostPerMegapixel else { return desired }
+        guard isHeavy(pdfPageIndex), let cost = renderCost(of: pdfPageIndex) else { return desired }
         let maxMegapixels = Self.renderTimeBudget * 1000 / cost
         let pageArea = Double(PageLayout.pageSize.width * PageLayout.pageSize.height)
         return min(desired, CGFloat((maxMegapixels * 1_000_000 / pageArea).squareRoot()))
