@@ -36,11 +36,13 @@ struct FolderCard: View {
     let itemCount: Int
     /// Search results show where the folder lives instead of its item count.
     var location: String?
+    /// Dragged notes or folders are over this folder and would move into it.
+    var dropTargeted = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             RoundedRectangle(cornerRadius: 12)
-                .fill(Color(uiColor: .secondarySystemGroupedBackground))
+                .fill(dropTargeted ? Color.accentColor.opacity(0.16) : Color(uiColor: .secondarySystemGroupedBackground))
                 .aspectRatio(cardAspect, contentMode: .fit)
                 .overlay {
                     Image(systemName: "folder.fill")
@@ -54,8 +56,12 @@ struct FolderCard: View {
                         )
                         .shadow(color: .black.opacity(0.08), radius: 4, y: 2)
                 }
-                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.black.opacity(0.06), lineWidth: 0.5))
+                .overlay(RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(dropTargeted ? Color.accentColor : Color.black.opacity(0.06),
+                                  lineWidth: dropTargeted ? 3 : 0.5))
                 .shadow(color: .black.opacity(0.07), radius: 8, y: 3)
+                .scaleEffect(dropTargeted ? 1.05 : 1)
+                .animation(.snappy(duration: 0.2), value: dropTargeted)
             CardCaption(title: folder.name,
                         subtitle: location ?? (itemCount == 1 ? "1 item" : "\(itemCount) items"))
         }
@@ -74,6 +80,20 @@ struct NoteCard: View {
     var sharedProvider: AgentProvider? = nil
     var hasAudio: Bool = false
     @State private var image: UIImage?
+
+    init(note: NoteMeta, version: Int, thumbnailURL: URL, location: String? = nil,
+         sharedWith: String? = nil, sharedProvider: AgentProvider? = nil, hasAudio: Bool = false) {
+        self.note = note
+        self.version = version
+        self.thumbnailURL = thumbnailURL
+        self.location = location
+        self.sharedWith = sharedWith
+        self.sharedProvider = sharedProvider
+        self.hasAudio = hasAudio
+        // A card made again (scrolled back into view, or after the library
+        // changes mode) starts with the thumbnail it had, without a blank frame.
+        _image = State(initialValue: CardThumbnails.cached(id: note.id, version: version))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -200,6 +220,12 @@ enum CardThumbnails {
     /// Cards are at most about 210 pt wide: 640 px on the long side gives a
     /// 452 px wide A4 card, enough for 2x screens.
     private static let maxPixel = 640
+
+    /// The decoded thumbnail, if one at least as new as `version` is cached.
+    static func cached(id: UUID, version: Int) -> UIImage? {
+        guard let hit = cache.object(forKey: id as NSUUID), hit.version >= version else { return nil }
+        return hit.image
+    }
 
     static func load(id: UUID, version: Int, url: URL) async -> UIImage? {
         let key = id as NSUUID

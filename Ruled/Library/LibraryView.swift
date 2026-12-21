@@ -315,13 +315,18 @@ struct FolderView: View {
                 }
 
                 ForEach(folders) { folder in
-                    NavigationLink(value: folder.id) {
-                        FolderCard(folder: folder, itemCount: derived.itemCounts[folder.id] ?? 0,
-                                   location: searching ? store.locationName(of: folder.parentID) : nil)
+                    LibraryDropZone(destination: folder.id, accepts: canDragAndDrop, store: store,
+                                    perform: moveDropped) { targeted in
+                        NavigationLink(value: folder.id) {
+                            FolderCard(folder: folder, itemCount: derived.itemCounts[folder.id] ?? 0,
+                                       location: searching ? store.locationName(of: folder.parentID) : nil,
+                                       dropTargeted: targeted)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                     .disabled(merging)
                     .opacity(merging ? 0.4 : 1)
+                    .libraryDraggable(canDragAndDrop) { [.folder(folder.id)] }
                     .contextMenu { if !merging { contextMenu(for: .folder(folder)) } }
                 }
 
@@ -341,6 +346,7 @@ struct FolderView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityValue(mergePositionLabel(note.id))
+                    .libraryDraggable(canDragAndDrop) { [.note(note.id)] }
                     .contextMenu { if !merging { contextMenu(for: .note(note)) } }
                 }
             }
@@ -574,6 +580,23 @@ struct FolderView: View {
 
     /// A merge or PDF import is running: block the library until it finishes.
     private var busy: Bool { mergeInProgress || pdfImporting }
+
+    /// Cards can be dragged onto folders to move them, except while merging,
+    /// while a merge or import runs, or when the library couldn't be read
+    /// (nothing would be saved).
+    private var canDragAndDrop: Bool { !merging && !busy && !store.libraryLoadFailed }
+
+    /// Moves what was dropped on a folder (nil: the top level).
+    private func moveDropped(_ items: [LibraryDragItem], to destination: UUID?) {
+        guard canDragAndDrop else { return }
+        let notes = items.filter { $0.kind == .note }.map(\.id)
+        let folders = items.filter { $0.kind == .folder }.map(\.id)
+        var moved = 0
+        withAnimation(.snappy) {
+            moved = store.moveItems(notes: notes, folders: folders, to: destination)
+        }
+        if moved > 0 { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
+    }
 
     private func createNote() {
         showNewNote = true
