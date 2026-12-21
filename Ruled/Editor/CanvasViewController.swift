@@ -724,12 +724,11 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         let needed = PageLayout.pagesNeeded(for: newInk ?? activeDrawing.bounds)
         guard needed > model.pageCount else { return }
         model.pageCount = needed
-        markUnsaved(.ink) // the page count is saved with the ink
         if var map = model.pdfPageMap {
             while map.count < needed { map.append(nil) }
             model.pdfPageMap = map
-            model.store.setPDFPageMap(map, for: model.noteID)
         }
+        markUnsaved(.pages)
         updateContentSize()
         refreshPaper()
     }
@@ -877,11 +876,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                 let maxY = max(0, canvasView.contentSize.height - canvasView.bounds.height)
                 if canvasView.contentOffset.y > maxY { canvasView.contentOffset.y = maxY }
             }
-            if model.pdfPageMap != pages.pdfPageMap {
-                model.pdfPageMap = pages.pdfPageMap
-                model.store.setPDFPageMap(pages.pdfPageMap, for: model.noteID)
-            }
-            markUnsaved(.ink) // the page count is saved with the ink
+            model.pdfPageMap = pages.pdfPageMap
+            markUnsaved(.pages)
         }
         if let stickies = edit.stickies {
             lastStickies = stickies
@@ -927,7 +923,9 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         }
         if let bookmarks = edit.bookmarks, bookmarks != model.bookmarkedPages {
             model.bookmarkedPages = bookmarks
-            model.store.setBookmarkedPages(bookmarks, for: model.noteID)
+            // With the rest of the edit: after a page is inserted or deleted
+            // the new bookmarks only fit the new ink.
+            markUnsaved(.pages, edits: false)
         }
         if let drawing = edit.drawing {
             let wasInternal = isApplyingInternalChange
@@ -1039,6 +1037,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         if adding { marks.insert(page) } else { marks.remove(page) }
         commit(NoteEdit(bookmarks: marks), undo: NoteEdit(bookmarks: model.bookmarkedPages),
                actionName: adding ? "Bookmark Page" : "Remove Bookmark")
+        if unsaved == .pages { flushSave() } // no ink to wait for
     }
 
     func revealAllTapes() { tapeOverlay.revealAll() }

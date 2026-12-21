@@ -117,8 +117,6 @@ final class LibraryStore: ObservableObject {
         }
         load()
         refreshNoteIDs()
-        // A library.json write held back by `persistSoon` goes out before
-        // the app can be suspended.
         if loadedCleanly {
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 10) { [weak self] in
                 self?.quarantineOrphanedFiles()
@@ -130,11 +128,6 @@ final class LibraryStore: ObservableObject {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 self?.saveRetries = 0
                 self?.retryFailedSaves()
-            })
-        }
-        for name in [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification] {
-            observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                self?.flushDeferredPersist()
             })
         }
     }
@@ -327,27 +320,7 @@ final class LibraryStore: ObservableObject {
         NSLog("Ruled: background time ran out with saves still queued")
     }
 
-    /// A library.json write held back by `persistSoon`.
-    private var deferredPersist: DispatchWorkItem?
-
-    /// Writes library.json shortly, unless another change writes it first:
-    /// for changes that are always followed by a save that persists anyway
-    /// (the PDF page map, then the drawing save), so they aren't written twice.
-    private func persistSoon() {
-        deferredPersist?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.persist() }
-        deferredPersist = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
-    }
-
-    private func flushDeferredPersist() {
-        guard deferredPersist != nil else { return }
-        persist()
-    }
-
     private func persist() {
-        deferredPersist?.cancel()
-        deferredPersist = nil
         guard !libraryLoadFailed else {
             NSLog("Ruled: not saving library.json: it couldn't be read at launch")
             return
@@ -366,15 +339,22 @@ final class LibraryStore: ObservableObject {
     }
     private let libraryFile = OSAllocatedUnfairLock(initialState: LibraryFile())
 
-    /// Writes library.json as it should be by now, if the file is behind.
-    /// Io queue only.
+    /// Writes library.json as it should be by now, if the file is behind. A
+    /// note whose new pages have to wait for its ink is written with the
+    /// pages that fit the ink on disk. Io queue only.
     private func writeLibraryFile() {
+        let pagesOnDisk = unsavedNotes.withLockUnchecked { $0.pagesOnDisk }
         let pending = libraryFile.withLock { file -> LibraryIndex? in
             guard file.isBehind else { return nil }
             file.isBehind = false
             return file.index
         }
-        guard let pending else { return }
+        guard var pending else { return }
+        if !pagesOnDisk.isEmpty {
+            for i in pending.notes.indices {
+                if let pages = pagesOnDisk[pending.notes[i].id] { pending.notes[i].pages = pages }
+            }
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         do {
@@ -543,20 +523,10 @@ final class LibraryStore: ObservableObject {
         persist()
     }
 
-    /// Records the PDF page map. The editor follows every change with a
-    /// drawing save that carries the same map and writes library.json after
-    /// the ink, so this only writes it if that save doesn't come.
-    func setPDFPageMap(_ map: [Int?]?, for id: UUID) {
-        guard let i = index.notes.firstIndex(where: { $0.id == id }), index.notes[i].pdfPageMap != map else { return }
-        index.notes[i].pdfPageMap = map
-        index.notes[i].modified = Date()
-        persistSoon()
-    }
-
-    func setBookmarkedPages(_ pages: Set<Int>, for id: UUID) {
-        guard let i = index.notes.firstIndex(where: { $0.id == id }), index.notes[i].bookmarkedPages != pages else { return }
-        index.notes[i].bookmarkedPages = pages
-        persist()
+    func setBookmarkedPages(_ bookmarks: Set<Int>, for id: UUID) {
+        guard var pages = note(id)?.pages, pages.bookmarks != bookmarks else { return }
+        pages.bookmarks = bookmarks
+        save(NoteSave(pages: pages), for: id)
     }
 
     func moveNote(_ id: UUID, to folderID: UUID?) {
@@ -1202,6 +1172,11 @@ final class LibraryStore: ObservableObject {
         var waiting: [UUID: NoteSave] = [:]
         /// Being encoded or written now.
         var writing: [UUID: NoteSave] = [:]
+        /// For notes with new pages in one of those: the pages that fit the
+        /// ink on disk, which library.json keeps until the new ink is there.
+        /// With pages ahead of the ink, every later page of a PDF note would
+        /// show its writing over the wrong PDF page.
+        var pagesOnDisk: [UUID: NotePages] = [:]
     }
     private let unsavedNotes = OSAllocatedUnfairLock(uncheckedState: UnsavedNotes())
 
@@ -1217,7 +1192,14 @@ final class LibraryStore: ObservableObject {
     func save(_ changes: NoteSave, for id: UUID) {
         // Never write files for a note that has been deleted.
         guard let i = index.notes.firstIndex(where: { $0.id == id }) else { return }
+        // Nor over a layer whose file couldn't be read this session.
+        var changes = changes
+        let unreadable = unreadableLayers(for: id)
+        changes.remove(NoteParts(unreadable))
+        if unreadable.contains(.drawing) { changes.cardInk = nil }
         unsavedNotes.withLockUnchecked { notes in
+            // Before the index has the new pages, so no write of library.json can miss it.
+            if changes.pages != nil, notes.pagesOnDisk[id] == nil { notes.pagesOnDisk[id] = index.notes[i].pages }
             notes.waiting[id] = notes.waiting[id].map(changes.over) ?? changes
         }
         // One assignment: each one makes every view of the library look again.
@@ -1258,10 +1240,6 @@ final class LibraryStore: ObservableObject {
             ioQueue.sync { writeLibraryFile() }
             return
         }
-        // A layer whose file couldn't be read this session is never written over.
-        let unreadable = unreadableLayers(for: id)
-        changes.remove(NoteParts(unreadable))
-        if unreadable.contains(.drawing) { changes.cardInk = nil }
         let encoded = encode(&changes, of: id)
         let outcome = ioQueue.sync { () -> SaveOutcome in
             let outcome = write(encoded, of: id)
@@ -1274,8 +1252,10 @@ final class LibraryStore: ObservableObject {
         changes.imageFiles = changes.imageFiles.filter { outcome.unwrittenFiles.contains($0.key) }
         unsavedNotes.withLockUnchecked { notes in
             notes.writing[id] = nil
-            guard !changes.parts.isEmpty, noteExists(id) else { return }
-            notes.waiting[id] = notes.waiting[id]?.over(changes) ?? changes
+            if !changes.parts.isEmpty, noteExists(id) {
+                notes.waiting[id] = notes.waiting[id]?.over(changes) ?? changes
+            }
+            if notes.waiting[id] == nil { notes.pagesOnDisk[id] = nil }
         }
         // The card is drawn from what is on disk, so only once the ink is.
         if let ink = changes.cardInk, changes.drawing == nil {
@@ -1288,6 +1268,7 @@ final class LibraryStore: ObservableObject {
     /// A save's files, ready to be written.
     private struct EncodedSave {
         var ink: FileContents?
+        var pages: NotePages?
         var lists: [(part: NoteParts, url: URL, contents: Result<FileContents, Error>)] = []
         var imageFiles: [String: NoteSave.ImageFile] = [:]
     }
@@ -1314,6 +1295,7 @@ final class LibraryStore: ObservableObject {
             changes.encodedInk = data
             encoded.ink = FileContents(data)
         }
+        encoded.pages = changes.pages
         func add<T: Encodable & FiniteForSaving>(_ items: [T]?, _ part: NoteParts, _ url: URL) {
             guard let items else { return }
             encoded.lists.append((part, url, Result { try FileContents(list: items) }))
@@ -1332,7 +1314,8 @@ final class LibraryStore: ObservableObject {
         return encoded
     }
 
-    /// Writes one save's files. Io queue only.
+    /// Writes one save's files; its pages reach library.json with the next
+    /// `writeLibraryFile`. Io queue only.
     private func write(_ save: EncodedSave, of id: UUID) -> SaveOutcome {
         var outcome = SaveOutcome()
         // Deleted meanwhile: its files must not come back.
@@ -1344,6 +1327,10 @@ final class LibraryStore: ObservableObject {
             } catch {
                 outcome.fail([.ink, .pages], error)
             }
+        }
+        if let pages = save.pages, !outcome.failed.contains(.pages) {
+            unsavedNotes.withLockUnchecked { $0.pagesOnDisk[id] = pages }
+            if !libraryLoadFailed { libraryFile.withLock { $0.isBehind = true } }
         }
         // The image list waits for the files it names.
         for list in save.lists where !outcome.failed.contains(list.part) {
@@ -2121,7 +2108,10 @@ final class LibraryStore: ObservableObject {
             for id in ids { state.unreadable[id] = nil }
         }
         unsavedNotes.withLockUnchecked { notes in
-            for id in ids { notes.waiting[id] = nil }
+            for id in ids {
+                notes.waiting[id] = nil
+                notes.pagesOnDisk[id] = nil
+            }
         }
         for id in ids where failingParts[id] != nil { failingParts[id] = nil }
         thumbnailQueue.async { [self] in
