@@ -17,6 +17,14 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
     private let deleteGesture = UILongPressGestureRecognizer()
     private let peelGesture = UITapGestureRecognizer()
     private var didMoveDuringDraw = false
+    /// The strip being held to remove it, shown faded; it goes when the touch
+    /// lifts without having moved.
+    private var heldStrip: (id: UUID, start: CGPoint)? {
+        didSet {
+            if let old = oldValue?.id { stripLayers[old]?.opacity = 1 }
+            if let held = heldStrip?.id { stripLayers[held]?.opacity = 0.4 }
+        }
+    }
     /// True only while THIS overlay has turned the canvas pan off for a finger
     /// tape stroke, so we never re-enable a pan that BoxSelection, InsertSpace or
     /// LaserPointer turned off for their own gestures.
@@ -192,18 +200,39 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func handleLongPress(_ g: UILongPressGestureRecognizer) {
-        guard !isHidden, isDrawingMode, g.state == .began, g.numberOfTouches == 1, !didMoveDuringDraw else { return }
-        let (page, pt) = pageAndPoint(from: g)
-        if let idx = hitStrip(on: page, at: pt) {
-            let before = strips
-            strips.remove(at: idx)
-            previewStrip = nil
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-            setNeedsDisplay()
-            onChange?(strips)
-            onUndoableChange?(before, strips, "Remove Tape")
-            host.model.showToast("Tape removed")
+        guard !isHidden, isDrawingMode else {
+            heldStrip = nil
+            return
         }
+        let location = g.location(in: self)
+        switch g.state {
+        case .began:
+            let (page, pt) = pageAndPoint(from: g)
+            guard g.numberOfTouches == 1, !didMoveDuringDraw, let idx = hitStrip(on: page, at: pt) else { return }
+            heldStrip = (strips[idx].id, location)
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        case .changed:
+            // Moving on means drawing a new strip that starts on this one.
+            if let held = heldStrip, hypot(location.x - held.start.x, location.y - held.start.y) > 8
+                || (previewStrip?.length ?? 0) >= 16 { heldStrip = nil }
+        case .ended:
+            guard let held = heldStrip else { return }
+            heldStrip = nil
+            removeStrip(held.id)
+        default:
+            heldStrip = nil
+        }
+    }
+
+    private func removeStrip(_ id: UUID) {
+        guard let idx = strips.firstIndex(where: { $0.id == id }) else { return }
+        let before = strips
+        strips.remove(at: idx)
+        previewStrip = nil
+        setNeedsDisplay()
+        onChange?(strips)
+        onUndoableChange?(before, strips, "Remove Tape")
+        host.model.showToast("Tape removed")
     }
 
     /// Drops any in-progress strip and gives the canvas its scrolling back.
@@ -357,6 +386,7 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
 
     private func makeStripLayer(for id: UUID) -> TapeStripLayer {
         let layer = reusableStripLayers.popLast() ?? TapeStripLayer()
+        layer.opacity = 1
         self.layer.addSublayer(layer)
         stripLayers[id] = layer
         return layer
