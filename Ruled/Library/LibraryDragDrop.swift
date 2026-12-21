@@ -38,6 +38,29 @@ struct LibraryDragPayload: Codable, Transferable {
     static var transferRepresentation: some TransferRepresentation {
         CodableRepresentation(contentType: .ruledLibraryItem).visibility(.ownProcess)
     }
+
+    /// Everything these dropped providers carry, or nil if any of them can't
+    /// be read. `completion` is called on main.
+    static func load(from providers: [NSItemProvider], completion: @escaping ([LibraryDragItem]?) -> Void) {
+        var loaded = [[LibraryDragItem]?](repeating: nil, count: providers.count)
+        let group = DispatchGroup()
+        for (i, provider) in providers.enumerated() {
+            group.enter()
+            _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.ruledLibraryItem.identifier) { data, _ in
+                let items = data.flatMap { try? JSONDecoder().decode(LibraryDragPayload.self, from: $0) }?.items
+                DispatchQueue.main.async {
+                    loaded[i] = items
+                    group.leave()
+                }
+            }
+        }
+        group.notify(queue: .main) {
+            let lists = loaded.compactMap { $0 }
+            guard !lists.isEmpty, lists.count == loaded.count else { return completion(nil) }
+            var seen = Set<LibraryDragItem>()
+            completion(lists.joined().filter { seen.insert($0).inserted })
+        }
+    }
 }
 
 /// The library drag under way, if any. Only the drop bar observes it; the
@@ -198,11 +221,16 @@ private struct LibraryDropDelegate: DropDelegate {
 
     func performDrop(info: DropInfo) -> Bool {
         let operation = operation()
-        let items = LibraryDragSession.shared.items
+        let expected = LibraryDragSession.shared.items
+        let providers = info.itemProviders(for: [.ruledLibraryItem])
         hover = nil
         LibraryDragSession.shared.end()
         guard operation == .move else { return false }
-        perform(items, destination)
+        // What the dropped drag itself carries: another drag may have
+        // started, or been cancelled, since this one did.
+        LibraryDragPayload.load(from: providers) { items in
+            perform(items ?? expected, destination)
+        }
         return true
     }
 
