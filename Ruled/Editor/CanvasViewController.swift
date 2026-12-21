@@ -340,8 +340,12 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         super.viewDidLayoutSubviews()
         let size = canvasView.bounds.size
         guard size.width > 0 else { return }
-        if size != lastLayoutSize { relayout(for: size) }
-        refreshPaper()
+        // The paper's layers never animate, so nothing on them may either: in
+        // a rotation the ink would slide into place over paper already there.
+        UIView.performWithoutAnimation {
+            if size != lastLayoutSize { relayout(for: size) }
+            refreshPaper()
+        }
     }
 
     override func viewDidAppear(_ animated: Bool) {
