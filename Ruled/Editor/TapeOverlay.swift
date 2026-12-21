@@ -162,6 +162,20 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
         return (page, CGPoint(x: canvasPt.x - rect.minX, y: canvasPt.y - rect.minY))
     }
 
+    /// The strip a touch is meant for: one still covering before a peeled one
+    /// lying over it, and one right under the touch before one just beside it.
+    private func hitStrip(on page: Int, at point: CGPoint) -> Int? {
+        for padding in [0, 8 / max(host.zoomScale, 0.25)] {
+            func hit(_ strip: TapeStrip) -> Bool {
+                strip.pageIndex == page && strip.contains(pagePoint: point, padding: padding)
+            }
+            if let index = strips.lastIndex(where: { !$0.isRevealed && hit($0) }) ?? strips.lastIndex(where: hit) {
+                return index
+            }
+        }
+        return nil
+    }
+
     @objc private func handleTap(_ g: UITapGestureRecognizer) {
         guard !isHidden, g.state == .ended else { return }
         if host.model.fingerDrawing {
@@ -169,8 +183,7 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
             if t == .pen || t == .highlighter || t == .eraser { return }
         }
         let (page, pt) = pageAndPoint(from: g)
-        let pad = 8 / max(host.zoomScale, 0.25)
-        if let idx = strips.lastIndex(where: { $0.pageIndex == page && $0.contains(pagePoint: pt, padding: pad) }) {
+        if let idx = hitStrip(on: page, at: pt) {
             strips[idx].isRevealed.toggle()
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             setNeedsDisplay()
@@ -181,8 +194,7 @@ final class TapeOverlay: UIView, UIGestureRecognizerDelegate {
     @objc private func handleLongPress(_ g: UILongPressGestureRecognizer) {
         guard !isHidden, isDrawingMode, g.state == .began, g.numberOfTouches == 1, !didMoveDuringDraw else { return }
         let (page, pt) = pageAndPoint(from: g)
-        let pad = 8 / max(host.zoomScale, 0.25)
-        if let idx = strips.lastIndex(where: { $0.pageIndex == page && $0.contains(pagePoint: pt, padding: pad) }) {
+        if let idx = hitStrip(on: page, at: pt) {
             let before = strips
             strips.remove(at: idx)
             previewStrip = nil
