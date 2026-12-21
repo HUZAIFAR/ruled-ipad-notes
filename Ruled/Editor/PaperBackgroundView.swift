@@ -45,8 +45,8 @@ final class PaperBackgroundView: UIView {
     /// The detail bitmap wanted for each visible page (note page index).
     private var detailWanted: [Int: DetailSpec] = [:]
     /// Detail bitmaps were let go (memory warning, background; see
-    /// `dropDetail`): none are planned until the view moves or the app
-    /// comes back to the foreground.
+    /// `dropDetail`): none are planned until the view moves, the app comes
+    /// back to the foreground or `detailRecovery` passes.
     private var detailHeld = false
     private var inBackground = false
 
@@ -67,6 +67,8 @@ final class PaperBackgroundView: UIView {
     static let prefetchDelay: CFTimeInterval = 0.15
     /// Detail bitmaps render once the view has been still this long.
     static let detailDelay: CFTimeInterval = 0.1
+    /// Detail bitmaps come back this long after the last memory warning.
+    static let detailRecovery: CFTimeInterval = 8
     /// Heavy pages first render at a scale that takes about a second; once
     /// the view has been still this long and nothing else waits, they render
     /// as sharp as other pages (which can take several seconds).
@@ -136,6 +138,15 @@ final class PaperBackgroundView: UIView {
 
     @objc private func didReceiveMemoryWarning() {
         dropDetail()
+        // Zoomed in, the page is blurred until then, and writing doesn't move
+        // the view: bring detail back once warnings have stopped.
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.detailRecovery) { [weak self] in
+            guard let self, self.detailHeld, !self.inBackground,
+                  CACurrentMediaTime() - self.renderQueue.lastMemoryWarning > Self.detailRecovery - 0.5 else { return }
+            self.detailHeld = false
+            self.planSignature = []
+            self.layoutPages()
+        }
     }
 
     @objc private func didEnterBackground() {
