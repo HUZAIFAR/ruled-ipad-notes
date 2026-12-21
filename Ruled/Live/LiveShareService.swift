@@ -189,8 +189,12 @@ final class LiveShareService: ObservableObject {
         let endpoints: [NWEndpoint]
     }
 
-    /// Adverts tried per Mac, so a flood of fake ones can't stall a send for long.
+    /// Adverts tried when connecting a Mac for the first time.
     private static let maxEndpoints = 4
+    /// Adverts tried at once for the paired Mac, and how long to keep trying more,
+    /// so a flood of fake ones can neither hide the real one nor stall a send for long.
+    private static let advertsAtOnce = 8
+    private static let searchTime: TimeInterval = 20
     /// Macs listed at most.
     private static let maxListed = 20
 
@@ -199,6 +203,8 @@ final class LiveShareService: ObservableObject {
         var name: String
         /// SHA-256 of the Mac's TLS certificate, pinned when this iPad connected with the code.
         var certificate: String?
+        /// The name of the advert it was last reached through, tried first next time.
+        var service: String?
     }
 
     /// Connecting a Mac with its security code.
@@ -280,8 +286,6 @@ final class LiveShareService: ObservableObject {
     private var pairingCertificate: String?
     /// The advert that answered when asked for the code, tried first for the code itself.
     private var pairingEndpoint: NWEndpoint?
-    /// The advert each Mac was last reached through (pinned), tried first next time.
-    private var goodEndpoints: [String: NWEndpoint] = [:]
     private var debounceTask: Task<Void, Never>?
     private var heartbeat: Timer?
     /// A sync of the open note waiting to run, and the state to report.
@@ -846,38 +850,77 @@ final class LiveShareService: ObservableObject {
         }
     }
 
-    /// A connection to `mac` that has shown the pinned certificate. Tries each of
-    /// its adverts (the one that worked last, or `preferred`, first), so a fake
-    /// advert claiming the Mac's id can't hide the real one. When none works, the
-    /// error is "not that Mac" only if every advert that answered had the wrong
-    /// certificate; otherwise it's why the others couldn't be reached.
+    /// A connection to `mac` that has shown the pinned certificate. The adverts it
+    /// was last reached through go first, then all the others, several at a time and
+    /// in a different order each time, so fake adverts claiming the Mac's id can't
+    /// hide the real one. When none works, the error is "not that Mac" only if every
+    /// advert that answered had the wrong certificate; otherwise it's why the others
+    /// couldn't be reached.
     private func openPinned(_ mac: Mac, pin: String, timeout: TimeInterval,
                             preferred: NWEndpoint? = nil) async throws -> LiveConnection {
         guard consent == .given else { throw LiveError.closed }
-        var order = mac.endpoints
-        for first in [goodEndpoints[mac.id], preferred].compactMap({ $0 }) {
-            if let index = order.firstIndex(of: first) { order.insert(order.remove(at: index), at: 0) }
+        let known = mac.endpoints.filter { $0 == preferred || Self.serviceName($0) == paired?.service }
+        let others = mac.endpoints.filter { !known.contains($0) }.shuffled()
+        var batches = known.isEmpty ? [] : [Array(known.prefix(Self.advertsAtOnce))]
+        batches += stride(from: 0, to: others.count, by: Self.advertsAtOnce).map {
+            Array(others[$0..<min($0 + Self.advertsAtOnce, others.count)])
         }
-        var failure: Error = LiveError.closed
-        var reachedOther = false
-        for endpoint in order.prefix(Self.maxEndpoints) {
-            let connection = LiveConnection(to: endpoint, pin: pin)
-            do {
-                try await connection.open(timeout: timeout)
-                goodEndpoints[mac.id] = endpoint
-                return connection
-            } catch {
-                connection.close()
-                if Task.isCancelled { throw error }
-                if case .notThatMac? = error as? LiveError {
-                    if !reachedOther { failure = error }
-                } else {
-                    failure = error
-                    reachedOther = true
+        let started = Date()
+        var failure: Error?
+        for batch in batches where Date().timeIntervalSince(started) < Self.searchTime {
+            let (found, failures) = await Self.firstPinned(batch, pin: pin, timeout: timeout)
+            if let found {
+                if let name = Self.serviceName(found.endpoint), isPaired(with: pin), paired?.service != name {
+                    paired?.service = name
+                    savePaired()
                 }
+                return found.connection
+            }
+            try Task.checkCancellation()
+            for error in failures {
+                if case .notThatMac? = error as? LiveError, failure != nil { continue }
+                failure = error
             }
         }
-        throw failure
+        throw failure ?? LiveError.closed
+    }
+
+    /// Tries several adverts at once. The first to show the pinned certificate wins;
+    /// nothing is sent to the others.
+    private nonisolated static func firstPinned(_ endpoints: [NWEndpoint], pin: String, timeout: TimeInterval) async
+        -> (found: (connection: LiveConnection, endpoint: NWEndpoint)?, failures: [Error]) {
+        await withTaskGroup(of: (LiveConnection, NWEndpoint, Error?).self) { group in
+            for endpoint in endpoints {
+                group.addTask {
+                    let connection = LiveConnection(to: endpoint, pin: pin)
+                    do {
+                        try await connection.open(timeout: timeout)
+                        return (connection, endpoint, nil)
+                    } catch {
+                        connection.close()
+                        return (connection, endpoint, error)
+                    }
+                }
+            }
+            var found: (connection: LiveConnection, endpoint: NWEndpoint)?
+            var failures: [Error] = []
+            for await (connection, endpoint, error) in group {
+                if let error {
+                    failures.append(error)
+                } else if found == nil {
+                    found = (connection, endpoint)
+                    group.cancelAll()
+                } else {
+                    connection.close()
+                }
+            }
+            return (found, failures)
+        }
+    }
+
+    private nonisolated static func serviceName(_ endpoint: NWEndpoint) -> String? {
+        guard case let .service(name, _, _, _) = endpoint else { return nil }
+        return name
     }
 
     /// Takes the paired Mac's name from what it says over a pinned connection.
@@ -969,21 +1012,22 @@ final class LiveShareService: ObservableObject {
 
     private func describe(_ error: Error, mac: String) -> String {
         if case .refused(let message)? = error as? LiveError { return message }
-        if case .notThatMac? = error as? LiveError {
-            return "\(mac) didn’t prove it’s the Mac you connected. If you reinstalled Ruled Live there, "
-                + "choose Forget This Mac under ••• and connect again with its code."
-        }
+        if case .notThatMac? = error as? LiveError { return notThatMac(mac) }
         if let network = error as? NWError {
             if Self.isPolicyDenied(network) {
                 localNetworkDenied = true
                 return "Ruled isn't allowed on the local network."
             }
-            if case .tls = network {
-                return "\(mac) didn’t prove it’s the Mac you connected. If you reinstalled Ruled Live there, "
-                    + "choose Forget This Mac under ••• and connect again with its code."
-            }
+            if case .tls = network { return notThatMac(mac) }
         }
         return "Can't reach \(mac). Check it's awake and on the same Wi‑Fi."
+    }
+
+    /// Forgetting and connecting again is what an impostor would want, so it's only
+    /// suggested for the one case that needs it.
+    private func notThatMac(_ mac: String) -> String {
+        "Something on this network says it’s \(mac) but isn’t the computer you connected, so nothing was sent. "
+            + "Only if you reinstalled Ruled Live on it: choose Forget This Mac under ••• and connect again with its code."
     }
 
     // MARK: App in the background
