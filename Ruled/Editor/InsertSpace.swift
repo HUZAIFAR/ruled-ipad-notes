@@ -222,8 +222,9 @@ final class InsertSpace: NSObject, UIGestureRecognizerDelegate {
         // Moved up by whole lines, so the writing still sits on the ruling.
         var toNewPage: CGFloat = 0
         if let overflowTop {
-            let pitch = style == .grid ? PageLayout.gridSpacing : PageLayout.lineSpacing
-            let firstLineTop = pageRect.minY + PageLayout.firstLineY - pitch
+            let pitch = style == .grid || style == .dotted ? PageLayout.gridSpacing : PageLayout.lineSpacing
+            // On Cornell paper the first line is one down from the header.
+            let firstLineTop = pageRect.minY + PageLayout.firstLineY - (style == .cornell ? 0 : pitch)
             let lines = max(0, ((overflowTop - firstLineTop) / pitch).rounded(.down))
             toNewPage = PageLayout.pageStride - lines * pitch
         }
