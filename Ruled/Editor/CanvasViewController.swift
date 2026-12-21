@@ -27,7 +27,13 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private let lightHaptic = UIImpactFeedbackGenerator(style: .light)
 
     private var cancellables = Set<AnyCancellable>()
-    private var lastLayoutWidth: CGFloat = 0
+    private var lastLayoutSize = CGSize.zero
+    /// The part of the note on screen, in drawing coordinates, as of the last
+    /// scroll or zoom at `lastLayoutSize`.
+    private var visibleRect = CGRect.zero
+    /// Where the last stroke ended, in drawing coordinates.
+    private var lastStrokeEnd: CGPoint?
+    private var hasAppeared = false
     private var positionRestored = false
     /// The opening ink's measure is still on its way, and still wanted.
     private var isMeasuringOpeningInk = false
@@ -326,16 +332,15 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        let width = canvasView.bounds.width
-        guard width > 0 else { return }
-        if width != lastLayoutWidth {
-            relayoutForWidth(width)
-        }
+        let size = canvasView.bounds.size
+        guard size.width > 0 else { return }
+        if size != lastLayoutSize { relayout(for: size) }
         refreshPaper()
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        hasAppeared = true
         // Again: PencilKit may only have added its selection view by now.
         FingerSelection.turnOff(in: canvasView)
         claimKeyboard()
@@ -365,30 +370,65 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         LiveShareService.shared.detach(self)
     }
 
-    private func relayoutForWidth(_ width: CGFloat) {
-        let firstLayout = lastLayoutWidth == 0
-        let oldFit = firstLayout ? 1 : lastLayoutWidth / PageLayout.canvasWidth
-        let relativeZoom = firstLayout ? 1 : canvasView.zoomScale / oldFit
-        let topY = firstLayout ? NoteViewState.position(for: model.noteID) ?? 0
-                               : canvasView.contentOffset.y / max(canvasView.zoomScale, 0.01)
-        let leftX = firstLayout ? 0
-                                : (canvasView.contentOffset.x + canvasView.contentInset.left) / max(canvasView.zoomScale, 0.01)
-        lastLayoutWidth = width
+    /// Fits the page to a canvas of a new size: the window was resized, the
+    /// device was turned or folded, or the toolbar took another row.
+    private func relayout(for size: CGSize) {
+        let oldSize = lastLayoutSize
+        // Until the note is on screen, every layout opens it where it was left.
+        let opening = oldSize.width == 0 || !hasAppeared
+        // Read before anything moves, as they are kept in place.
+        let seen = visibleRect
+        let spot = opening ? nil : workingSpot
+        let relativeZoom = opening ? 1 : canvasView.zoomScale / (oldSize.width / PageLayout.canvasWidth)
+        lastLayoutSize = size
 
-        let fit = width / PageLayout.canvasWidth
-        canvasView.minimumZoomScale = fit * 0.5
-        canvasView.maximumZoomScale = fit * 5
-        canvasView.zoomScale = min(max(fit * relativeZoom, canvasView.minimumZoomScale), canvasView.maximumZoomScale)
-        updateContentSize()
-        let maxY = max(0, canvasView.contentSize.height - canvasView.bounds.height)
-        let maxX = max(0, canvasView.contentSize.width - canvasView.bounds.width + canvasView.contentInset.right)
-        let targetX = firstLayout ? -canvasView.contentInset.left
-                                  : min(maxX, max(-canvasView.contentInset.left, leftX * canvasView.zoomScale - canvasView.contentInset.left))
-        canvasView.contentOffset = CGPoint(x: targetX,
-                                           y: min(maxY, max(0, topY * canvasView.zoomScale)))
-        if firstLayout, isMeasuringOpeningInk, topY * canvasView.zoomScale > maxY + 1 { unreachedPosition = topY }
+        if size.width != oldSize.width || opening {
+            let fit = size.width / PageLayout.canvasWidth
+            canvasView.minimumZoomScale = fit * 0.5
+            canvasView.maximumZoomScale = fit * 5
+            canvasView.zoomScale = min(max(fit * relativeZoom, canvasView.minimumZoomScale), canvasView.maximumZoomScale)
+            updateContentSize()
+        }
+        let z = canvasView.zoomScale
+        let inset = canvasView.contentInset
+        var offset = canvasView.contentOffset
+        if opening || seen.isEmpty {
+            let left = NoteViewState.position(for: model.noteID) ?? 0
+            offset = CGPoint(x: -inset.left, y: left * z)
+            // Past the pages known so far: gone to once the ink is measured.
+            let reach = max(0, canvasView.contentSize.height - size.height)
+            if opening, isMeasuringOpeningInk, offset.y > reach + 1 { unreachedPosition = left }
+        } else if size.width != oldSize.width {
+            // The spot being worked on stays where it was in the view, or else
+            // the middle does (the top, when the note was at its top).
+            let anchor = spot ?? CGPoint(x: seen.midX, y: seen.minY <= 1 ? seen.minY : seen.midY)
+            offset = CGPoint(x: anchor.x * z - (anchor.x - seen.minX) / seen.width * size.width,
+                             y: anchor.y * z - (anchor.y - seen.minY) / seen.height * size.height)
+        } else if let spot, size.height < oldSize.height {
+            // Only as far as it takes to keep the spot above the new bottom.
+            let margin = min(60, size.height / 4)
+            offset.y = max(seen.minY * z, spot.y * z + margin - size.height)
+        }
+        let maxX = max(-inset.left, canvasView.contentSize.width - size.width + inset.right)
+        var maxY = max(0, canvasView.contentSize.height - size.height)
+        // Text being edited may be scrolled past the end, clear of the keyboard.
+        if Self.focusedText(in: view) != nil { maxY = max(maxY, offset.y) }
+        let target = CGPoint(x: min(maxX, max(-inset.left, offset.x)), y: min(maxY, max(0, offset.y)))
+        if canvasView.contentOffset != target { canvasView.contentOffset = target }
         positionRestored = true
-        if !firstLayout || canvasView.contentOffset.y > 0 { refreshInkTiles() }
+        if !opening || canvasView.contentOffset.y > 0 { refreshInkTiles() }
+    }
+
+    /// Where the user is working, in drawing coordinates, if it is on screen:
+    /// the caret while text is edited, else where the last stroke ended.
+    private var workingSpot: CGPoint? {
+        if let text = Self.focusedText(in: view), let end = text.selectedTextRange?.end {
+            let caret = view.convert(text.caretRect(for: end), from: text)
+            let z = max(canvasView.zoomScale, 0.01)
+            let spot = CGPoint(x: visibleRect.minX + caret.midX / z, y: visibleRect.minY + caret.midY / z)
+            if spot.x.isFinite, spot.y.isFinite, visibleRect.contains(spot) { return spot }
+        }
+        return lastStrokeEnd.flatMap { visibleRect.contains($0) ? $0 : nil }
     }
 
     private func refreshInkTiles() {
@@ -430,7 +470,13 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         tapeOverlay.setNeedsDisplay()
         stickyOverlay.layoutNotes()
 
-        let centerY = canvasView.bounds.midY / max(canvasView.zoomScale, 0.01)
+        let z = max(canvasView.zoomScale, 0.01)
+        // Not while a new size is being laid out: the canvas may have moved
+        // by itself to fit it.
+        if canvasView.bounds.size == lastLayoutSize {
+            visibleRect = canvasView.bounds.applying(CGAffineTransform(scaleX: 1 / z, y: 1 / z))
+        }
+        let centerY = canvasView.bounds.midY / z
         pageInView = min(model.pageCount, PageLayout.pageIndex(atY: centerY) + 1)
         if pageInView != model.currentPage {
             DispatchQueue.main.async { [weak self] in
@@ -620,6 +666,11 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         // They come before this stroke's step: above it, undoing one that
         // replaced the ink would leave the stroke out for good.
         registerWaitingStepsNow()
+    }
+
+    func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
+        let z = max(canvasView.zoomScale, 0.01)
+        lastStrokeEnd = holdObserver.lastLocation.map { CGPoint(x: $0.x / z, y: $0.y / z) }
     }
 
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
@@ -2005,6 +2056,9 @@ private final class ShapeHoldObserver: NSObject, UIGestureRecognizerDelegate {
     static let stillRadius: CGFloat = 2
     private let recognizer = PassiveTouchObserver()
 
+    /// Where the Pencil (or drawing finger) was last, in the canvas's content.
+    var lastLocation: CGPoint? { recognizer.lastLocation }
+
     /// Called whenever an Apple Pencil leaves the page.
     var onPencilLifted: (() -> Void)? {
         get { recognizer.onPencilLifted }
@@ -2040,6 +2094,7 @@ private final class ShapeHoldObserver: NSObject, UIGestureRecognizerDelegate {
 private final class PassiveTouchObserver: UIGestureRecognizer {
     private weak var trackedTouch: UITouch?
     private var lastMovePoint: CGPoint?
+    private(set) var lastLocation: CGPoint?
     private var stillSince: CFTimeInterval = 0
     private var completedHoldDuration: CFTimeInterval = 0
     var onPencilLifted: (() -> Void)?
@@ -2058,6 +2113,7 @@ private final class PassiveTouchObserver: UIGestureRecognizer {
         guard trackedTouch == nil, let touch = touches.first, let view else { return }
         trackedTouch = touch
         lastMovePoint = touch.location(in: view)
+        lastLocation = lastMovePoint
         stillSince = CACurrentMediaTime()
         completedHoldDuration = 0
         state = .possible
@@ -2066,6 +2122,7 @@ private final class PassiveTouchObserver: UIGestureRecognizer {
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
         guard let tracked = trackedTouch, touches.contains(tracked), let view else { return }
         let pt = tracked.location(in: view)
+        lastLocation = pt
         if let last = lastMovePoint, hypot(pt.x - last.x, pt.y - last.y) > ShapeHoldObserver.stillRadius {
             lastMovePoint = pt
             stillSince = CACurrentMediaTime()
