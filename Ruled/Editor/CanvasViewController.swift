@@ -150,8 +150,15 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         return commands
     }
 
-    @objc private func undoFromKeyboard() { undo() }
-    @objc private func redoFromKeyboard() { redo() }
+    // Not behind an alert or panel: undoing a page edit there would change
+    // which page Delete Page is asking about.
+    @objc private func undoFromKeyboard() {
+        if presentedViewController == nil { undo() }
+    }
+
+    @objc private func redoFromKeyboard() {
+        if presentedViewController == nil { redo() }
+    }
 
     /// Becomes the first responder, unless text is being edited, something is
     /// shown over the editor, or the canvas has the role (PencilKit's own
