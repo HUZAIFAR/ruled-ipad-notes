@@ -1,60 +1,11 @@
 import SwiftUI
 
-/// Toolbar button: shows whether this note is shared (and getting through) and opens the Live panel.
-struct LiveButton: View {
-    @ObservedObject private var live = LiveShareService.shared
-    @Environment(\.horizontalSizeClass) private var sizeClass
-    @State private var showPanel = false
-
-    var body: some View {
-        Button { showPanel = true } label: {
-            Image(systemName: "dot.radiowaves.left.and.right")
-                .font(.system(size: 18, weight: .regular))
-                .frame(width: 38, height: 38)
-                .overlay(alignment: .topTrailing) {
-                    if let color = indicatorColor {
-                        Circle()
-                            .fill(color)
-                            .frame(width: 9, height: 9)
-                            .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
-                            .offset(x: -3, y: 6)
-                    }
-                }
-        }
-        .popover(isPresented: $showPanel, arrowEdge: .top) {
-            // A popover can't be wider than its window: in Slide Over and narrow
-            // Split View (compact width) the panel narrows to fit.
-            LivePanel(width: sizeClass == .compact ? 300 : 400)
-                .presentationCompactAdaptation(.popover)
-        }
-        .accessibilityLabel("Live to Computer")
-        .accessibilityValue(accessibilityStatus)
-    }
-
-    private var indicatorColor: Color? {
-        switch live.indicator {
-        case .off: return nil
-        case .upToDate: return .green
-        case .sending: return .blue
-        case .problem: return .orange
-        }
-    }
-
-    private var accessibilityStatus: String {
-        guard let session = live.currentSession else { return "Offline" }
-        let name = "\(session.title) (\(session.provider.label))"
-        switch live.indicator {
-        case .off, .upToDate: return "Shared with \(name), up to date"
-        case .sending: return "Shared with \(name), sending"
-        case .problem: return live.lastError ?? "Shared with \(name), needs attention"
-        }
-    }
-}
-
 /// Pick which agent (Claude Code, Gemini Antigravity, or Codex) and session
 /// sees this note, connect a Mac, and see whether pages are getting there.
 struct LivePanel: View {
-    /// At most this wide; LiveButton passes less when the window is narrow.
+    /// At most this wide, and narrower when the window is: a popover can't be wider
+    /// than its window. The toolbar passes 300 in Slide Over and narrow Split View,
+    /// because inside a popover the size class doesn't tell.
     var width: CGFloat = 400
     @ObservedObject private var live = LiveShareService.shared
     @Environment(\.openURL) private var openURL
@@ -87,7 +38,7 @@ struct LivePanel: View {
             }
         }
         .padding(width < 360 ? 16 : 20)
-        .frame(width: width)
+        .frame(idealWidth: width, maxWidth: width)
         .onAppear {
             if let current = live.currentSession {
                 selectedProvider = current.provider
