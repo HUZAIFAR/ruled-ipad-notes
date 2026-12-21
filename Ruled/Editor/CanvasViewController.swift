@@ -1336,8 +1336,10 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     }
 
     /// Longest side, in pixels, of an inserted picture: plenty for a note, and
-    /// a 48 MP photo would otherwise take about 190 MB once decoded.
-    static let maxImagePixels: CGFloat = 2048
+    /// a 48 MP photo would otherwise take about 190 MB once decoded. Half of a
+    /// 12 MP photo's 4032: a JPEG can be decoded at half its size but not just
+    /// above it, where the full-size bitmap would be made first.
+    static let maxImagePixels: CGFloat = 2016
 
     func insertImage(_ picked: UIImage) {
         let image = Self.boundedImage(picked)
