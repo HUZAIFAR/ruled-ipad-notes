@@ -1219,6 +1219,13 @@ class Devices:
                     return entry
         return None
 
+    def still_allowed(self, device):
+        """Whether the key `device` was found with still counts: it may have been
+        forgotten or replaced since its connection opened."""
+        with self.lock:
+            self._refresh()
+            return any(entry["tokenHash"] == device["tokenHash"] for entry in self.entries)
+
     def count(self):
         with self.lock:
             self._refresh()
@@ -1526,6 +1533,8 @@ class Receiver:
             return self.hello(conn, header) if kind == "hello" else self.list_sessions()
         if conn.device is None:
             return {"type": "error", "message": "Connect first."}, False
+        if not self.devices.still_allowed(conn.device):
+            return {"type": "unauthorized"}, False
         if kind == "page":
             return self.page(conn, header, payload)
         if kind == "commit":
