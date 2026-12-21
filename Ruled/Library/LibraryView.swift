@@ -370,7 +370,9 @@ struct FolderView: View {
                     }
                     .disabled(merging)
                     .opacity(merging ? 0.4 : 1)
-                    .libraryDraggable(canDragAndDrop) { [.folder(folder.id)] }
+                    .libraryDraggable(canDragAndDrop) {
+                        dragItems(for: .folder(folder.id), folders: folders, notes: notes)
+                    }
                     .contextMenu { if !merging && !selecting { contextMenu(for: .folder(folder)) } }
                     .accessibilityActions { if !merging && !selecting { moveAction(for: .folder(folder)) } }
                 }
@@ -402,7 +404,9 @@ struct FolderView: View {
                     .buttonStyle(.plain)
                     .accessibilityValue(mergePositionLabel(note.id))
                     .accessibilityAddTraits(selecting && selection.contains(note.id) ? .isSelected : [])
-                    .libraryDraggable(canDragAndDrop) { [.note(note.id)] }
+                    .libraryDraggable(canDragAndDrop) {
+                        dragItems(for: .note(note.id), folders: folders, notes: notes)
+                    }
                     .contextMenu { if !merging && !selecting { contextMenu(for: .note(note)) } }
                     .accessibilityActions { if !merging && !selecting { moveAction(for: .note(note)) } }
                 }
@@ -415,7 +419,7 @@ struct FolderView: View {
                          ? (mergeSelection.isEmpty
                             ? "Tap notes in the order you want them merged, or Select All."
                             : "\(mergeSelection.count) selected. They merge in the numbered order, each starting on a new page.")
-                         : "Tap notes and folders to select them.")
+                         : "Tap notes and folders to select them. Drag a selected one onto a folder to move them all.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -719,7 +723,10 @@ struct FolderView: View {
         withAnimation(.snappy) {
             moved = store.moveItems(notes: notes, folders: folders, to: destination)
         }
-        if moved > 0 { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
+        guard moved > 0 else { return }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        // Moved out of sight: they are no longer ticked here.
+        selection.subtract(items.map(\.id))
     }
 
     private func createNote() {
@@ -752,6 +759,18 @@ struct FolderView: View {
     private func selectedItems(folders: [Folder], notes: [NoteMeta]) -> [LibraryItem] {
         folders.filter { selection.contains($0.id) }.map(LibraryItem.folder)
             + notes.filter { selection.contains($0.id) }.map(LibraryItem.note)
+    }
+
+    /// What dragging a card moves: in select mode, dragging a ticked card
+    /// takes every ticked item on screen along.
+    private func dragItems(for item: LibraryDragItem, folders: [Folder], notes: [NoteMeta]) -> [LibraryDragItem] {
+        guard selecting, selection.contains(item.id) else { return [item] }
+        return selectedItems(folders: folders, notes: notes).map { picked in
+            switch picked {
+            case .folder(let f): return .folder(f.id)
+            case .note(let n): return .note(n.id)
+            }
+        }
     }
 
     /// "2 notes, 1 folder", for the bar at the bottom.
