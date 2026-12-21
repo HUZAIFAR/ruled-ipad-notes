@@ -880,11 +880,17 @@ final class LibraryStore: ObservableObject {
                 copy.fileName = fresh
                 images.append(copy)
             }
+            // A note merged with its own duplicate has the same lectures twice.
+            var lectures: [UUID: UUID] = [:]
             for item in source.recordings {
                 guard let fresh = try copyFile(item.fileName, from: audioFolderURL(for: id), to: audioFolder) else { continue }
                 var copy = item
                 copy.id = UUID()
                 copy.fileName = fresh
+                if let lecture = item.lectureID {
+                    copy.lectureID = lectures[lecture] ?? UUID()
+                    lectures[lecture] = copy.lectureID
+                }
                 recordings.append(copy)
             }
 

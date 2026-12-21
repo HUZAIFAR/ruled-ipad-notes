@@ -91,6 +91,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     /// parts ("<title> (part 2)") when something closed the file before the
     /// user stopped, as a closed file can't be added to.
     private struct Lecture {
+        let id = UUID()
         var title: String
         /// Parts started so far.
         var parts = 0
@@ -496,7 +497,8 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
 
     private func nextRecordingTitle(extra: Int = 0) -> String {
         let existing = Set(recordings.map(\.title))
-        var n = recordings.count + 1 + extra
+        // A lecture counts once, however many parts it has.
+        var n = Set(recordings.map { $0.lectureID ?? $0.id }).count + 1 + extra
         while existing.contains("Recording \(n)") { n += 1 }
         return "Recording \(n)"
     }
@@ -605,7 +607,8 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
             notice = nil
             let part = lecture.parts + 1
             let entry = AudioRecording(title: part == 1 ? lecture.title : "\(lecture.title) (part \(part))",
-                                       fileName: fileName, created: Date(), duration: 0)
+                                       fileName: fileName, created: Date(), duration: 0,
+                                       lectureID: lecture.id, part: part)
             self.lecture?.parts = part
             self.lecture?.cutShort = nil
             recordings.insert(entry, at: 0)
@@ -697,12 +700,13 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
             if isPlaybackPaused { resumePlayback() } else { pausePlayback() }
             return
         }
-        if playingID != nil { stopPlayback() }
+        if playingID != nil { stopPlayback(releasesSession: false) }
         // Never end a recording as a side effect of tapping Play.
         guard !isRecording else { return }
         cancelAutomaticResume()
         errorMessage = nil
         guard let url = SafeFileName.url(in: store.audioFolderURL(for: noteID), recording.fileName) else {
+            deactivateSession()
             errorMessage = "Couldn’t play this recording."
             return
         }
@@ -762,7 +766,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         startTimer()
     }
 
-    func stopPlayback() {
+    func stopPlayback(releasesSession: Bool = true) {
         player?.stop()
         player = nil
         playingID = nil
@@ -771,7 +775,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         playbackDuration = 0
         if !isRecording {
             stopTimer()
-            deactivateSession()
+            if releasesSession { deactivateSession() }
         }
     }
 
@@ -817,7 +821,13 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         DispatchQueue.main.async { [weak self, weak player] in
             guard let self, player === self.player else { return }
-            self.stopPlayback()
+            // A lecture in several parts plays through.
+            let next = self.recordings.first { $0.id == self.playingID }.flatMap { finished in
+                self.recordings.nextPart(after: finished) {
+                    !self.unplayableIDs.contains($0.id) && !self.missingIDs.contains($0.id)
+                }
+            }
+            if let next { self.togglePlayback(next) } else { self.stopPlayback() }
         }
     }
 
@@ -1028,7 +1038,7 @@ struct AudioNotesPanel: View {
             } else {
                 ScrollView {
                     VStack(spacing: 8) {
-                        ForEach(audio.recordings) { rec in
+                        ForEach(audio.recordings.byLecture) { rec in
                             let playing = audio.playingID == rec.id
                             let inProgress = audio.activeRecordingID == rec.id
                             let missing = audio.missingIDs.contains(rec.id)
