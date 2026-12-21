@@ -80,10 +80,14 @@ struct NoteCard: View {
     var sharedWith: String?
     var sharedProvider: AgentProvider? = nil
     var hasAudio: Bool = false
+    /// The date shown is when the note was made, not when it last changed.
+    var showsCreated = false
     @State private var image: UIImage?
+    @ScaledMetric(relativeTo: .caption2) private var badgeSize: CGFloat = 9.5
 
     init(note: NoteMeta, version: Int, thumbnailURL: URL, location: String? = nil,
-         sharedWith: String? = nil, sharedProvider: AgentProvider? = nil, hasAudio: Bool = false) {
+         sharedWith: String? = nil, sharedProvider: AgentProvider? = nil, hasAudio: Bool = false,
+         showsCreated: Bool = false) {
         self.note = note
         self.version = version
         self.thumbnailURL = thumbnailURL
@@ -91,6 +95,7 @@ struct NoteCard: View {
         self.sharedWith = sharedWith
         self.sharedProvider = sharedProvider
         self.hasAudio = hasAudio
+        self.showsCreated = showsCreated
         // A card made again (scrolled back into view, or after the library
         // changes mode) starts with the thumbnail it had, without a blank frame.
         _image = State(initialValue: CardThumbnails.cached(id: note.id, version: version))
@@ -116,7 +121,7 @@ struct NoteCard: View {
                     HStack(spacing: 4) {
                         if note.hasPDF {
                             Text("PDF")
-                                .font(.system(size: 9.5, weight: .bold))
+                                .font(.system(size: badgeSize, weight: .bold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2.5)
@@ -124,7 +129,7 @@ struct NoteCard: View {
                         }
                         if hasAudio {
                             Image(systemName: "waveform")
-                                .font(.system(size: 9.5, weight: .bold))
+                                .font(.system(size: badgeSize, weight: .bold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 5.5)
                                 .padding(.vertical, 2.5)
@@ -138,7 +143,7 @@ struct NoteCard: View {
             .overlay(alignment: .topTrailing) {
                 if !note.bookmarkedPages.isEmpty {
                     Image(systemName: "bookmark.fill")
-                        .font(.system(size: 13.5))
+                        .font(.system(size: badgeSize * 1.42))
                         .foregroundStyle(.orange)
                         .shadow(color: .black.opacity(0.22), radius: 2, y: 1)
                         .padding(6)
@@ -148,7 +153,7 @@ struct NoteCard: View {
                 if let sharedWith {
                     HStack(spacing: 4) {
                         Image(systemName: sharedProvider?.symbol ?? "dot.radiowaves.left.and.right")
-                            .font(.system(size: 9.5, weight: .semibold))
+                            .font(.system(size: badgeSize, weight: .semibold))
                             .foregroundStyle(sharedProvider?.accentColor ?? .accentColor)
                         Text(sharedWith)
                             .font(.caption2.weight(.medium))
@@ -197,10 +202,14 @@ struct NoteCard: View {
     }
 
     private static let dateStyle = Date.FormatStyle().month(.abbreviated).day().hour().minute()
+    /// For other years, where the day says more than the hour.
+    private static let yearStyle = Date.FormatStyle().month(.abbreviated).day().year()
 
     private var subtitle: String {
         if let location { return location }
-        let date = note.modified.formatted(Self.dateStyle)
+        let day = showsCreated ? note.created : note.modified
+        let isThisYear = Calendar.current.isDate(day, equalTo: Date(), toGranularity: .year)
+        let date = day.formatted(isThisYear ? Self.dateStyle : Self.yearStyle)
         return note.pageCount > 1 ? "\(date) · \(note.pageCount) pp" : date
     }
 }
@@ -320,6 +329,7 @@ struct PaperPreview: View {
 private struct CardCaption: View {
     let title: String
     let subtitle: String
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     /// Takes the room of a real caption without showing any text, so the New
     /// Note tile lines up with the cards beside it.
@@ -334,14 +344,17 @@ private struct CardCaption: View {
             Text(title)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.primary)
-                .lineLimit(1)
+                .lineLimit(lines)
             Text(subtitle)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .lineLimit(1)
+                .lineLimit(lines)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
+
+    /// At the largest text sizes one line holds only a few letters.
+    private var lines: Int { typeSize.isAccessibilitySize ? 3 : 1 }
 }
 
 /// The circle on a note card in merge mode: its place in the merge, or an
