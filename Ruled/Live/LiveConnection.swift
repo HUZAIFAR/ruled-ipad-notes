@@ -40,8 +40,6 @@ struct LiveReply {
 final class LiveConnection: @unchecked Sendable {
     private let connection: NWConnection
     private let queue = DispatchQueue(label: "app.ruled.live.connection")
-    private let lock = NSLock()
-    private var timedOut = false
     private let seen: Seen
 
     /// The certificate the Mac presented (SHA-256, hex), once the connection is open.
@@ -95,9 +93,8 @@ final class LiveConnection: @unchecked Sendable {
     }
 
     private func connect(timeout: TimeInterval) async throws {
-        try await withTimeout(timeout) {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                let once = Once(continuation)
+        try await withTimeout(timeout) { step in
+            try await step.wait { (once: Once<Void>) in
                 self.connection.stateUpdateHandler = { state in
                     switch state {
                     case .ready: once.resume(.success(()))
@@ -114,16 +111,16 @@ final class LiveConnection: @unchecked Sendable {
     /// Sends one message and waits for the Mac's answer.
     func request(_ header: [String: Any], payload: Data = Data(), timeout: TimeInterval) async throws -> LiveReply {
         let message = try Self.frame(header, payload: payload)
-        return try await withTimeout(timeout) {
-            try await self.send(message)
-            let prefix = try await self.receive(exactly: 8)
+        return try await withTimeout(timeout) { step in
+            try await self.send(message, step)
+            let prefix = try await self.receive(exactly: 8, step)
             let headerLength = Int(prefix.bigEndianUInt32(at: 0))
             let payloadLength = Int(prefix.bigEndianUInt32(at: 4))
             guard headerLength > 0, headerLength <= 64 * 1024, payloadLength <= 1 << 20 else {
                 throw LiveError.badReply
             }
-            let body = try await self.receive(exactly: headerLength)
-            if payloadLength > 0 { _ = try await self.receive(exactly: payloadLength) }
+            let body = try await self.receive(exactly: headerLength, step)
+            if payloadLength > 0 { _ = try await self.receive(exactly: payloadLength, step) }
             guard let fields = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
                   fields["type"] is String else { throw LiveError.badReply }
             return LiveReply(fields: fields)
@@ -142,45 +139,98 @@ final class LiveConnection: @unchecked Sendable {
 
     // MARK: Pieces
 
-    /// Cancelling the connection ends any send or receive still waiting, so a
-    /// timeout or a cancelled task never leaves a call hanging.
-    private func withTimeout<T>(_ seconds: TimeInterval, _ work: () async throws -> T) async throws -> T {
-        let watchdog = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            self.timedOut = true
-            self.lock.unlock()
-            self.connection.cancel()
+    /// Runs `work`, and stops it after `seconds` or when the task is cancelled.
+    /// Stopping resumes whatever `work` waits for directly: a connection cancelled
+    /// around the moment it starts never reports it, and the wait would never end.
+    private func withTimeout<T>(_ seconds: TimeInterval, _ work: (Step) async throws -> T) async throws -> T {
+        let step = Step()
+        let watchdog = DispatchWorkItem { [connection] in
+            if step.stop(LiveError.timedOut) { connection.cancel() }
         }
         queue.asyncAfter(deadline: .now() + seconds, execute: watchdog)
         defer { watchdog.cancel() }
         do {
-            return try await withTaskCancellationHandler {
-                try await work()
+            let value = try await withTaskCancellationHandler {
+                try await work(step)
             } onCancel: { [connection] in
-                connection.cancel()
+                if step.stop(CancellationError()) { connection.cancel() }
             }
+            // Stopped just as it finished: the connection is gone, so say so now
+            // rather than fail the next request.
+            if let stopped = step.finish() { throw stopped }
+            return value
         } catch {
-            throw lock.withLock({ timedOut }) ? LiveError.timedOut : error
+            throw step.finish() ?? error
         }
     }
 
-    private func send(_ data: Data) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            connection.send(content: data, completion: .contentProcessed { error in
-                if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+    private func send(_ data: Data, _ step: Step) async throws {
+        try await step.wait { (once: Once<Void>) in
+            self.connection.send(content: data, completion: .contentProcessed { error in
+                if let error { once.resume(.failure(error)) } else { once.resume(.success(())) }
             })
         }
     }
 
-    private func receive(exactly count: Int) async throws -> Data {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
-            connection.receive(minimumIncompleteLength: count, maximumLength: count) { data, _, _, error in
+    private func receive(exactly count: Int, _ step: Step) async throws -> Data {
+        try await step.wait { (once: Once<Data>) in
+            self.connection.receive(minimumIncompleteLength: count, maximumLength: count) { data, _, _, error in
                 if let data, data.count == count {
-                    continuation.resume(returning: data)
+                    once.resume(.success(data))
                 } else {
-                    continuation.resume(throwing: error ?? LiveError.closed)
+                    once.resume(.failure(error ?? LiveError.closed))
                 }
+            }
+        }
+    }
+}
+
+/// One open or request on a connection: it can be stopped from outside (the time
+/// is up, the task was cancelled) up to the moment it finishes, and never after.
+private final class Step: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = false
+    private var stopped: Error?
+    /// Ends the wait under way.
+    private var fail: ((Error) -> Void)?
+
+    /// False when the work had already finished or been stopped.
+    func stop(_ error: Error) -> Bool {
+        lock.lock()
+        guard !finished, stopped == nil else {
+            lock.unlock()
+            return false
+        }
+        stopped = error
+        let fail = self.fail
+        self.fail = nil
+        lock.unlock()
+        fail?(error)
+        return true
+    }
+
+    /// Nothing can stop it from here on. Returns why it was stopped, if it was.
+    func finish() -> Error? {
+        lock.lock()
+        defer { lock.unlock() }
+        finished = true
+        fail = nil
+        return stopped
+    }
+
+    /// Waits for `start` to resume its `Once`, or for `stop`. Once stopped,
+    /// nothing more is started.
+    func wait<T>(_ start: (Once<T>) -> Void) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            let once = Once<T>(continuation)
+            lock.lock()
+            let stopped = self.stopped
+            if stopped == nil { fail = { once.resume(.failure($0)) } }
+            lock.unlock()
+            if let stopped {
+                once.resume(.failure(stopped))
+            } else {
+                start(once)
             }
         }
     }
