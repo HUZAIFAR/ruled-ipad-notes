@@ -213,7 +213,7 @@ extension PageTextBox {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = c.lenient(UUID.self, forKey: .id) ?? UUID()
-        pageIndex = c.lenient(Int.self, forKey: .pageIndex) ?? 0
+        pageIndex = c.pageIndex(forKey: .pageIndex, in: decoder)
         x = c.finite(.x) ?? 48
         y = c.finite(.y) ?? 48
         width = c.finite(.width) ?? Self.defaultSize.width
@@ -224,6 +224,20 @@ extension PageTextBox {
         isItalic = c.lenient(Bool.self, forKey: .isItalic) ?? false
         color = c.lenient(TextBoxColor.self, forKey: .color) ?? .black
         background = c.lenient(TextBoxBackground.self, forKey: .background) ?? .clear
+    }
+}
+
+extension KeyedDecodingContainer {
+    /// The page an item is on. A damaged number that no note's pages reach
+    /// puts the item on the first page, where it can be found: exports and
+    /// Live make every page up to the last item's.
+    func pageIndex(forKey key: Key, in decoder: Decoder) -> Int {
+        guard let page = lenient(Int.self, forKey: key) else { return 0 }
+        guard (0..<PageLayout.maxPages).contains(page) else {
+            decoder.noteDamage()
+            return 0
+        }
+        return page
     }
 }
 

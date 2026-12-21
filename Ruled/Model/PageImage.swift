@@ -43,7 +43,7 @@ extension PageImage {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         fileName = try c.decode(String.self, forKey: .fileName)
         id = c.lenient(UUID.self, forKey: .id) ?? UUID()
-        pageIndex = c.lenient(Int.self, forKey: .pageIndex) ?? 0
+        pageIndex = c.pageIndex(forKey: .pageIndex, in: decoder)
         x = c.finite(.x) ?? 48
         y = c.finite(.y) ?? 48
         width = c.finite(.width) ?? 240

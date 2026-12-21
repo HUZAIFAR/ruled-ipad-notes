@@ -213,7 +213,7 @@ extension StickyNote {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = c.lenient(UUID.self, forKey: .id) ?? UUID()
-        pageIndex = c.lenient(Int.self, forKey: .pageIndex) ?? 0
+        pageIndex = c.pageIndex(forKey: .pageIndex, in: decoder)
         x = c.finite(.x) ?? 40
         y = c.finite(.y) ?? 40
         width = c.finite(.width) ?? Self.defaultSize.width

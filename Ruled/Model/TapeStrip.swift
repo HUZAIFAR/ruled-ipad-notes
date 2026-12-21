@@ -71,13 +71,21 @@ extension TapeStrip {
     /// becomes amber); only the two end points are required.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        x1 = try c.decode(CGFloat.self, forKey: .x1)
-        y1 = try c.decode(CGFloat.self, forKey: .y1)
-        x2 = try c.decode(CGFloat.self, forKey: .x2)
-        y2 = try c.decode(CGFloat.self, forKey: .y2)
+        // Far past anything that can be drawn, a damaged number would make a
+        // strip too long to lay out.
+        func within(_ range: ClosedRange<CGFloat>, _ value: CGFloat) -> CGFloat {
+            if range.contains(value) { return value }
+            decoder.noteDamage()
+            return min(max(value, range.lowerBound), range.upperBound)
+        }
+        let reach: ClosedRange<CGFloat> = -20_000...20_000
+        x1 = within(reach, try c.decode(CGFloat.self, forKey: .x1))
+        y1 = within(reach, try c.decode(CGFloat.self, forKey: .y1))
+        x2 = within(reach, try c.decode(CGFloat.self, forKey: .x2))
+        y2 = within(reach, try c.decode(CGFloat.self, forKey: .y2))
         id = c.lenient(UUID.self, forKey: .id) ?? UUID()
-        pageIndex = c.lenient(Int.self, forKey: .pageIndex) ?? 0
-        thickness = c.finite(.thickness) ?? 28
+        pageIndex = c.pageIndex(forKey: .pageIndex, in: decoder)
+        thickness = within(2...400, c.finite(.thickness) ?? 28)
         color = c.lenient(TapeColor.self, forKey: .color) ?? .amber
         isRevealed = c.lenient(Bool.self, forKey: .isRevealed) ?? false
     }

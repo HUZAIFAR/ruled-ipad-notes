@@ -1794,17 +1794,20 @@ final class LibraryStore: ObservableObject {
             return []
         }
         do {
-            let list = try JSONDecoder().decode(LossyArray<T>.self, from: data)
-            if list.dropped > 0 {
+            let decoder = JSONDecoder()
+            let damage = DecodingDamage()
+            decoder.userInfo[DecodingDamage.key] = damage
+            let list = try decoder.decode(LossyArray<T>.self, from: data)
+            if list.dropped + damage.count > 0 {
                 // The next save leaves the damaged entries out, so it may only
                 // happen once a copy of them is safe beside the file.
                 if let copy = copyAside(url, data: data) {
-                    logLine("Ruled: \(list.dropped) of a note's \(layer.label) couldn't be read; kept a copy (\(copy))")
+                    logLine("Ruled: \(list.dropped + damage.count) of a note's \(layer.label) couldn't be read; kept a copy (\(copy))")
                 } else {
                     layerState.withLock { state in
                         state.unreadable[id, default: [:]][layer] = state.unreadable[id]?[layer] ?? false
                     }
-                    logLine("Ruled: \(list.dropped) of a note's \(layer.label) couldn't be read and no copy could be kept; not saving it until relaunch")
+                    logLine("Ruled: \(list.dropped + damage.count) of a note's \(layer.label) couldn't be read and no copy could be kept; not saving it until relaunch")
                 }
             }
             return list.elements
