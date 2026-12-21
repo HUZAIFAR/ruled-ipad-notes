@@ -147,6 +147,9 @@ final class PageImagesDisplayView: UIView {
         items = newItems
         pendingImages = pendingImages.filter { keep.contains($0.key) }
         openedFiles = openedFiles.filter { keep.contains($0.key) }
+        // Now rather than when Live first asks: the first copy of a shared
+        // note, or the last one if it is closed at once, would lack them.
+        openSoon(newItems.filter { openedFiles[$0.id]?.fileName != $0.fileName })
         updateVisibleLayers()
     }
 
@@ -440,7 +443,8 @@ final class PageImagesDisplayView: UIView {
     @objc private func releaseMemory() {
         releaseCachedBitmaps()
         reusableLayers.removeAll()
-        openedFiles.removeAll()
+        // `openedFiles` stays: it holds no pixels, and Live would send pages
+        // without their images until the files were opened again.
         // The inserted image is only needed until its file exists.
         for (id, _) in pendingImages {
             if let item = items.first(where: { $0.id == id }),
