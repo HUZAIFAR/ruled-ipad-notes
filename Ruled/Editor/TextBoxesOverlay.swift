@@ -38,9 +38,9 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
     /// and an Undo menu name, so the host can register undo. Everything done to
     /// a box while it is open for editing (typing, style, move, resize) is one
     /// step, reported when editing ends or the keyboard goes away ("Add Text
-    /// Box" for a new box, "Delete Text Box" if it is deleted, else "Edit Text
-    /// Box"). `onChange` still reports every change for saving; this is never
-    /// called while `setBoxes` applies host state.
+    /// Box" for a new box, else "Edit Text Box"); deleting a box is a step of
+    /// its own ("Delete Text Box"). `onChange` still reports every change for
+    /// saving; this is never called while `setBoxes` applies host state.
     var onUndoableChange: ((_ before: [PageTextBox], _ after: [PageTextBox], _ actionName: String) -> Void)?
 
     /// Boxes when the current editing session began, and its Undo name.
@@ -64,12 +64,12 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         onUndoableChange?(current.before, boxes, current.actionName)
     }
 
-    private func endSession(actionName override: String? = nil) {
+    private func endSession() {
         guard let current = session else { return }
         session = nil
         flushPendingChanges()
         guard current.before != boxes else { return }
-        onUndoableChange?(current.before, boxes, override ?? current.actionName)
+        onUndoableChange?(current.before, boxes, current.actionName)
     }
 
     /// True while the overlay itself ends editing (dismissing or deleting a
@@ -487,20 +487,31 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
     }
 
     private func delete(_ id: UUID) {
-        let before = boxes
         isEndingEditing = true
         endEditing(true)
         isEndingEditing = false
+        // What was done in the editing session goes on the stack first, so
+        // Undo brings the box back as it was when deleted, typing included.
+        // A box added in this session and never written in leaves no step.
+        let addedBlank = session.map { open in !open.before.contains { $0.id == id } } == true
+            && boxes.first { $0.id == id }.map(Self.isBlank) == true
+        if addedBlank {
+            session = nil
+            flushPendingChanges()
+        } else {
+            commitPendingUndoStep()
+        }
+        let before = boxes
         boxes.removeAll { $0.id == id }
         views.removeValue(forKey: id)?.removeFromSuperview()
-        if activeID == id { activeID = nil }
+        if activeID == id {
+            activeID = nil
+            session = nil
+        }
         cancelPendingTextSave()
         onChange?(boxes, true)
-        if session != nil {
-            endSession(actionName: "Delete Text Box")
-        } else {
-            onUndoableChange?(before, boxes, "Delete Text Box")
-        }
+        guard !addedBlank, before != boxes else { return }
+        onUndoableChange?(before, boxes, "Delete Text Box")
     }
 }
 
