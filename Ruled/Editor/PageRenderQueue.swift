@@ -128,7 +128,11 @@ final class PageRenderQueue {
 enum PageBitmap {
     /// Renders `region` of a page (page-local `PageLayout` points) at `scale`
     /// pixels per point. `draw` gets a UIKit-style context: origin at the
-    /// page's top-left corner, y down, one unit per `PageLayout` point.
+    /// page's top-left corner, y down, one unit per `PageLayout` point. The
+    /// region fills the bitmap exactly: when its size isn't a whole number of
+    /// pixels, `scale` is stretched a hair to the next one. Otherwise the
+    /// layer showing the bitmap over the page would shift what is on it, by
+    /// more the further down the page, and rules wouldn't sit under the ink.
     static func render(region: CGRect, scale: CGFloat, background: UIColor = .white,
                        draw: (CGContext) -> Void) -> CGImage? {
         let width = Int((region.width * scale).rounded(.up))
@@ -144,7 +148,7 @@ enum PageBitmap {
         ctx.setFillColor(background.cgColor)
         ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
         ctx.translateBy(x: 0, y: CGFloat(height))
-        ctx.scaleBy(x: scale, y: -scale)
+        ctx.scaleBy(x: CGFloat(width) / region.width, y: -CGFloat(height) / region.height)
         ctx.translateBy(x: -region.minX, y: -region.minY)
         ctx.clip(to: region)
         ctx.interpolationQuality = .high
