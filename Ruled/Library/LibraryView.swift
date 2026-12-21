@@ -17,6 +17,11 @@ struct LibraryRootView: View {
     @SceneStorage("library.folderPath") private var storedPath = ""
     @SceneStorage("library.openNote") private var storedNote = ""
     @State private var restored = false
+    /// The note reopened at launch, until it is closed or the app has been in
+    /// the background with it. Still set at the next launch, it may be what
+    /// stopped the app, so it isn't opened again by itself.
+    @AppStorage("library.reopenedNote") private var reopenedNote = ""
+    @Environment(\.scenePhase) private var scenePhase
     @State private var libraryWarningShown = false
 
     var body: some View {
@@ -132,6 +137,10 @@ struct LibraryRootView: View {
         }
         .onChange(of: openNote) { _, new in
             if restored { storedNote = new?.id.uuidString ?? "" }
+            if new?.id.uuidString != reopenedNote { reopenedNote = "" }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { reopenedNote = "" }
         }
     }
 
@@ -155,9 +164,10 @@ struct LibraryRootView: View {
             folders.append(id)
         }
         path = folders
-        if let id = UUID(uuidString: storedNote), store.note(id) != nil {
+        if let id = UUID(uuidString: storedNote), store.note(id) != nil, storedNote != reopenedNote {
             openNote = OpenNote(id: id)
         }
+        reopenedNote = openNote?.id.uuidString ?? ""
         restored = true
         storedPath = folders.map(\.uuidString).joined(separator: ",")
         storedNote = openNote?.id.uuidString ?? ""
