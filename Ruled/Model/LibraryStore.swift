@@ -140,14 +140,14 @@ final class LibraryStore: ObservableObject {
                 // but damaged fields are saved as their defaults: keep a copy of
                 // the file as it was before anything is saved over it.
                 let backup = backUpLibraryFile()
-                NSLog("Ruled: \(index.droppedEntryCount) library entries and \(damage.count) fields could not be read; kept \(index.unreadableEntryCount) entries as they are and saved a copy to \(backup ?? "nowhere")")
+                logLine("Ruled: \(index.droppedEntryCount) library entries and \(damage.count) fields could not be read; kept \(index.unreadableEntryCount) entries as they are and saved a copy to \(backup ?? "nowhere")")
             }
         } catch {
             // Never write over a library we couldn't read: keep a uniquely named
             // copy beside it, and save nothing to library.json this session.
             libraryLoadFailed = true
             libraryBackupName = backUpLibraryFile()
-            NSLog("Ruled: library.json could not be read (\(error)); saved a copy to \(libraryBackupName ?? "nowhere"); library changes won't be saved until relaunch")
+            logLine("Ruled: library.json could not be read (\(error)); saved a copy to \(libraryBackupName ?? "nowhere"); library changes won't be saved until relaunch")
         }
     }
 
@@ -166,7 +166,7 @@ final class LibraryStore: ObservableObject {
                 try fm.copyItem(at: indexURL, to: backup)
                 return backup.lastPathComponent
             } catch {
-                NSLog("Ruled: couldn't copy library.json aside (\(error))")
+                logLine("Ruled: couldn't copy library.json aside (\(error))")
                 return nil
             }
         }
@@ -184,7 +184,7 @@ final class LibraryStore: ObservableObject {
             try data.write(to: backup, options: .atomic)
             return backup.lastPathComponent
         } catch {
-            NSLog("Ruled: couldn't copy library.json aside (\(error))")
+            logLine("Ruled: couldn't copy library.json aside (\(error))")
             return nil
         }
     }
@@ -992,7 +992,7 @@ final class LibraryStore: ObservableObject {
                 try FileManager.default.copyItem(at: sourceURL, to: destURL)
             } catch {
                 try? FileManager.default.removeItem(at: destURL) // no partial copy left behind
-                NSLog("Ruled: couldn't copy an imported PDF (\(error))")
+                logLine("Ruled: couldn't copy an imported PDF (\(error))")
                 return fail(Self.isOutOfSpace(error) ? .diskFull : .copyFailed(error.localizedDescription))
             }
             let background = document.page(at: 1).map { Self.renderThumbnailBackground($0, paperColor: .white) }
@@ -1390,7 +1390,7 @@ final class LibraryStore: ObservableObject {
         do {
             try png.write(to: job.url, options: .atomic)
         } catch {
-            NSLog("Ruled: couldn't save a thumbnail (\(error))")
+            logLine("Ruled: couldn't save a thumbnail (\(error))")
             return
         }
         thumbnailInputs[id] = inputs
@@ -1620,7 +1620,7 @@ final class LibraryStore: ObservableObject {
     private func mayWrite(_ layer: NoteLayer, of id: UUID) -> Bool {
         guard noteExists(id) else { return false }
         guard !isUnreadable(layer, of: id) else {
-            NSLog("Ruled: not saving a note's \(layer.label): its file couldn't be read this session")
+            logLine("Ruled: not saving a note's \(layer.label): its file couldn't be read this session")
             return false
         }
         return true
@@ -1645,12 +1645,12 @@ final class LibraryStore: ObservableObject {
                 // The next save leaves the damaged entries out, so it may only
                 // happen once a copy of them is safe beside the file.
                 if let copy = copyAside(url, data: data) {
-                    NSLog("Ruled: \(list.dropped) of a note's \(layer.label) couldn't be read; kept a copy (\(copy))")
+                    logLine("Ruled: \(list.dropped) of a note's \(layer.label) couldn't be read; kept a copy (\(copy))")
                 } else {
                     layerState.withLock { state in
                         state.unreadable[id, default: [:]][layer] = state.unreadable[id]?[layer] ?? false
                     }
-                    NSLog("Ruled: \(list.dropped) of a note's \(layer.label) couldn't be read and no copy could be kept; not saving it until relaunch")
+                    logLine("Ruled: \(list.dropped) of a note's \(layer.label) couldn't be read and no copy could be kept; not saving it until relaunch")
                 }
             }
             return list.elements
@@ -1683,7 +1683,7 @@ final class LibraryStore: ObservableObject {
             let kept = state.unreadable[id]?[layer] ?? false
             state.unreadable[id, default: [:]][layer] = kept || copy != nil
         }
-        NSLog("Ruled: a note's \(layer.label) couldn't be read (\(error)); kept a copy (\(copy ?? "none")); not saving it until relaunch")
+        logLine("Ruled: a note's \(layer.label) couldn't be read (\(error)); kept a copy (\(copy ?? "none")); not saving it until relaunch")
     }
 
     /// Keeps a copy of a file that couldn't be fully read beside it, named
@@ -1702,7 +1702,7 @@ final class LibraryStore: ObservableObject {
                 try data.write(to: copy, options: .atomic)
                 return copy.lastPathComponent
             } catch {
-                NSLog("Ruled: couldn't keep a copy of an unreadable file (\(error))")
+                logLine("Ruled: couldn't keep a copy of an unreadable file (\(error))")
                 return nil
             }
         }
@@ -1713,7 +1713,7 @@ final class LibraryStore: ObservableObject {
             layerState.withLock { $0.copiedAside[url.path] = copy.lastPathComponent }
             return copy.lastPathComponent
         } catch {
-            NSLog("Ruled: couldn't keep a copy of an unreadable file (\(error))")
+            logLine("Ruled: couldn't keep a copy of an unreadable file (\(error))")
             return nil
         }
     }
@@ -1853,7 +1853,7 @@ final class LibraryStore: ObservableObject {
         }
         guard !found.isEmpty else { return }
         guard found.count <= Self.maxOrphanedNotesToMove else {
-            NSLog("Ruled: files of \(found.count) notes aren't in the library; leaving them where they are")
+            logLine("Ruled: files of \(found.count) notes aren't in the library; leaving them where they are")
             return
         }
 
@@ -1874,11 +1874,11 @@ final class LibraryStore: ObservableObject {
                     try fm.moveItem(at: url, to: destFolder.appendingPathComponent(url.lastPathComponent))
                     moved += 1
                 } catch {
-                    NSLog("Ruled: couldn't move an unlisted note's file aside (\(error)); left it in place")
+                    logLine("Ruled: couldn't move an unlisted note's file aside (\(error)); left it in place")
                 }
             }
             if moved > 0 {
-                NSLog("Ruled: note \(id.uuidString) isn't in the library; moved its \(moved) files to Recovered/\(batch.lastPathComponent)/\(id.uuidString)")
+                logLine("Ruled: note \(id.uuidString) isn't in the library; moved its \(moved) files to Recovered/\(batch.lastPathComponent)/\(id.uuidString)")
             }
         }
     }
@@ -1886,7 +1886,7 @@ final class LibraryStore: ObservableObject {
     /// Logs a failed save and publishes it as `lastSaveError` on the main thread.
     private func reportSaveFailure(of what: String, for noteID: UUID?, _ error: Error?) {
         let message = error?.localizedDescription ?? "The file couldn’t be written."
-        NSLog("Ruled: couldn't save the \(what)\(noteID == nil ? "" : " of a note") (\(error.map { "\($0)" } ?? "write failed"))")
+        logLine("Ruled: couldn't save the \(what)\(noteID == nil ? "" : " of a note") (\(error.map { "\($0)" } ?? "write failed"))")
         let failure = SaveFailure(noteID: noteID, what: what, message: message)
         DispatchQueue.main.async { [weak self] in self?.lastSaveError = failure }
     }
@@ -1948,6 +1948,13 @@ final class LibraryStore: ObservableObject {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? fallback : trimmed
     }
+}
+
+/// Logs a line that may hold file paths or other outside text. Passed to
+/// NSLog as its format, a "%" in it would be read as a conversion and could
+/// crash.
+private func logLine(_ line: String) {
+    NSLog("%@", line)
 }
 
 /// Bounded in-memory cache for library thumbnails. Use `load(for:url:)`
