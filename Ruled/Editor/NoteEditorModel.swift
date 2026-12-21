@@ -289,7 +289,8 @@ final class NoteEditorModel: ObservableObject {
         unreadableLayers = store.unreadableLayers(for: note.id)
         let minPages = max(note.pageCount, note.pdfPageMap?.count ?? 1)
         opensUnmeasured = store.inkSize(of: note.id) > 500_000
-        pageCount = opensUnmeasured ? minPages : max(minPages, PageLayout.pagesNeeded(for: drawing.bounds))
+        pageCount = opensUnmeasured ? minPages
+            : max(minPages, PageLayout.pagesNeeded(for: drawing.bounds, pdfPageMap: note.pdfPageMap))
 
         selectionMode = SelectionMode(rawValue: defaults.string(forKey: Keys.selectionMode) ?? "") ?? .lasso
         colorIndex = max(0, min(defaults.integer(forKey: Keys.color), PenColor.palette.count - 1))

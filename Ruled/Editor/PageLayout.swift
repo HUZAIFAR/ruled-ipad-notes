@@ -45,9 +45,14 @@ enum PageLayout {
 
     /// Smallest page count that still holds every stroke, plus one blank page
     /// after the last page with ink so there is always room to keep writing.
-    static func pagesNeeded(for drawingBounds: CGRect) -> Int {
+    /// None after a page of an imported PDF, though: signing the last page of a
+    /// form shouldn't make it longer, and that page came back when deleted.
+    static func pagesNeeded(for drawingBounds: CGRect, pdfPageMap: [Int?]? = nil) -> Int {
         guard !drawingBounds.isNull, !drawingBounds.isEmpty else { return 1 }
         let lastInkPage = pageIndex(atY: drawingBounds.maxY)
+        if let pdfPageMap, lastInkPage < pdfPageMap.count, pdfPageMap[lastInkPage] != nil {
+            return min(maxPages, lastInkPage + 1)
+        }
         return min(maxPages, lastInkPage + 2)
     }
 

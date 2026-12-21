@@ -930,7 +930,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     /// fits; without it the whole drawing is measured.
     private func growPagesIfNeeded(newInk: CGRect? = nil) {
         if newInk == nil { isMeasuringOpeningInk = false }
-        let needed = PageLayout.pagesNeeded(for: newInk ?? Self.bounds(of: activeDrawing.strokes))
+        let needed = PageLayout.pagesNeeded(for: newInk ?? Self.bounds(of: activeDrawing.strokes),
+                                            pdfPageMap: model.pdfPageMap)
         guard needed > model.pageCount else { return }
         model.pageCount = needed
         if var map = model.pdfPageMap {
@@ -946,8 +947,9 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     /// its ink. The saved count is only short if it couldn't be saved.
     private func measureOpeningInk(_ drawing: PKDrawing) {
         isMeasuringOpeningInk = true
+        let pdfPageMap = model.pdfPageMap
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let needed = PageLayout.pagesNeeded(for: drawing.bounds)
+            let needed = PageLayout.pagesNeeded(for: drawing.bounds, pdfPageMap: pdfPageMap)
             DispatchQueue.main.async { self?.openingInkMeasured(needed) }
         }
     }
@@ -1720,7 +1722,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     func isKeptBlankPage(_ index: Int) -> Bool {
         guard index == model.pageCount - 1, !model.bookmarkedPages.contains(index),
               (lastUsedPage ?? 0) < index else { return false }
-        return PageLayout.pagesNeeded(for: Self.bounds(of: activeDrawing.strokes)) >= model.pageCount
+        return PageLayout.pagesNeeded(for: Self.bounds(of: activeDrawing.strokes),
+                                      pdfPageMap: model.pdfPageMap) >= model.pageCount
     }
 
     func deletePage(_ index: Int) {
