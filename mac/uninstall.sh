@@ -1,6 +1,6 @@
 #!/bin/bash
-# Stops Ruled Live and removes it from login, with its keys, code, certificate
-# and the ruled-live skills install.sh wrote.
+# Stops Ruled Live and removes it from login, with its keys, code, certificate,
+# log and the ruled-live skills install.sh wrote.
 # Received pages in ~/RuledLive are kept.
 set -uo pipefail
 
@@ -8,6 +8,7 @@ label="app.ruled.live"
 launchctl bootout "gui/$(id -u)/$label" 2>/dev/null
 rm -f "$HOME/Library/LaunchAgents/$label.plist"
 rm -rf "$HOME/Library/Application Support/RuledLive"
+rm -f "$HOME/Library/Logs/RuledLive.log"  # it has note titles, device names and addresses
 
 # The ruled-live skills install.sh wrote: only a SKILL.md named ruled-live.
 codex_home="${CODEX_HOME:-$HOME/.codex}"
