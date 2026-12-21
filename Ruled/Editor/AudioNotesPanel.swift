@@ -116,6 +116,9 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     private var resumeTask: UIBackgroundTaskIdentifier = .invalid
     private var player: AVAudioPlayer?
     private var timer: Timer?
+    /// Kept here because the app's own state still says "background" when it
+    /// is told that it is about to come back.
+    private var isInBackground = false
     private var isRequestingPermission = false
     /// Counts saves of the list, so only the latest one's outcome matters.
     private var indexSaves = 0
@@ -281,6 +284,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     @objc private func handleBackground(_ note: Notification) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.isInBackground = true
             self.isRequestingPermission = false
             if self.playingID != nil {
                 self.pausePlayback()
@@ -297,6 +301,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     @objc private func handleForeground(_ note: Notification) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.isInBackground = false
             // Back in Ruled with a resume still pending: the end of the call
             // may be reported just now, but don't surprise the user later.
             if let began = self.interruptedAt {
@@ -862,7 +867,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     private func startTimer() {
         stopTimer()
         // Nothing to update behind a locked screen; the foreground starts it.
-        guard UIApplication.shared.applicationState != .background else { return }
+        guard !isInBackground else { return }
         let t = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
             guard let self else { return }
             if self.isRecording, !self.isPaused {
