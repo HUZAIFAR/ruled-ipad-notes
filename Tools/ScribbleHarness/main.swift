@@ -555,6 +555,162 @@ func scenes(seed: UInt64) -> [Scene] {
                                           overshoot: 3), expect: []))
     }
 
+    // MARK: Everyday writing that could look like a scribble
+    category = "everyday"
+    /// A unit-cell drawing (0…1, y down) placed in a `size` pt cell at (`x`, `y`).
+    func cell(_ t: Template, x: CGFloat, y: CGFloat, size: CGFloat) -> [CGPoint] {
+        t.map { CGPoint(x: x + $0.0 * size, y: y + $0.1 * size) }
+    }
+    // A signature over its line, with a back-and-forth flourish; one with a
+    // tight zigzag flourish over the "x" that marks the line.
+    do {
+        let sx: CGFloat = 100, sy: CGFloat = 800, size: CGFloat = 16
+        let lineInk = [Ink(pts: [CGPoint(x: sx - 25, y: sy + 1.35 * size), CGPoint(x: sx + 170, y: sy + 1.35 * size)])]
+            + strokes(CROSS, x: sx - 22, y: sy + 0.55 * size, size: 9)
+        let letters = slanted(chain([L, E, N, L, L, E, M], advances: [0.45, 0.6, 0.7, 0.45, 0.45, 0.6, 0.9]), 0.3)
+        let span = letters.map(\.0).max()!
+        let flourish: Template = [(span + 0.3, 0.7), (span * 1.05, 1.3), (-0.2, 1.45), (span * 0.9, 1.6), (0.1, 1.75), (span * 0.7, 1.8)]
+        add(Scene(name: "signature with a flourish over its line", ink: lineInk,
+                  candidate: roundCorners(place(letters + flourish, x: sx, y: sy, size: size), radius: 2), expect: []))
+        var zig: Template = [(0.2, 0.9)]
+        for i in 0..<8 { zig.append((i % 2 == 0 ? -1.7 : -0.6, 0.55 + 0.1 * CGFloat(i))) }
+        add(Scene(name: "signature with a zigzag flourish over the x", ink: lineInk,
+                  candidate: roundCorners(place(zig + letters, x: sx, y: sy, size: size), radius: 1.5), expect: []))
+        let field = boxInk(CGRect(x: sx - 8, y: sy - 26, width: 150, height: 56), strokes: 1, &rng)
+        add(Scene(name: "signature in a signature box", ink: field,
+                  candidate: roundCorners(place(letters + flourish, x: sx, y: sy, size: size), radius: 2), expect: []))
+    }
+    // 書 in semi-cursive: its stacked horizontals linked into one zigzag
+    // over its vertical (strokes out of order), with 曰 below.
+    do {
+        let x: CGFloat = 100, y: CGFloat = 900, size: CGFloat = rng.between(34, 44)
+        let ink: [Ink] = [
+            [(0.5, 0.02), (0.5, 0.62)],
+            [(0.25, 0.66), (0.27, 0.98)], [(0.25, 0.66), (0.75, 0.66), (0.73, 0.98)],
+            [(0.3, 0.82), (0.7, 0.82)], [(0.27, 0.97), (0.73, 0.97)],
+        ].map { Ink(pts: cell($0, x: x, y: y, size: size)) }
+        let horizontals: Template = [(0.2, 0.1), (0.75, 0.08), (0.28, 0.2), (0.8, 0.19), (0.22, 0.3), (0.78, 0.29),
+                                     (0.05, 0.42), (0.95, 0.4), (0.25, 0.51), (0.75, 0.5), (0.12, 0.6), (0.88, 0.58)]
+        add(Scene(name: "書 with its horizontals linked over its vertical", ink: ink,
+                  candidate: roundCorners(cell(horizontals, x: x, y: y, size: size), radius: 1.5), expect: []))
+    }
+    // 線: the 糸 radical as one compact zigzag, written against 泉's strokes.
+    do {
+        let x: CGFloat = 200, y: CGFloat = 900, size: CGFloat = rng.between(34, 44)
+        let ink: [Ink] = [
+            [(0.4, 0.05), (0.4, 0.45)], [(0.4, 0.05), (0.85, 0.05), (0.85, 0.45)], [(0.4, 0.25), (0.85, 0.25)],
+            [(0.4, 0.45), (0.85, 0.45)], [(0.62, 0.48), (0.62, 0.98), (0.57, 0.93)],
+            [(0.4, 0.6), (0.54, 0.62), (0.42, 0.85)], [(0.9, 0.55), (0.68, 0.7), (0.95, 0.95)],
+        ].map { Ink(pts: cell($0, x: x, y: y, size: size)) }
+        let ito: Template = [(0.28, 0.02), (0.1, 0.18), (0.3, 0.2), (0.08, 0.38), (0.44, 0.36), (0.12, 0.5),
+                             (0.46, 0.48), (0.26, 0.52)]
+        add(Scene(name: "線 with a zigzag 糸 against 泉", ink: ink,
+                  candidate: roundCorners(cell(ito, x: x, y: y, size: size), radius: 1.2), expect: []))
+    }
+    // Math: ∑ between its limits, ≡ as one stroke, ∫ touching its limits.
+    do {
+        let ink = strokes([N], x: 305, y: 878, size: 7) + strokes([I], x: 300, y: 934, size: 7)
+            + strokes(EQUALS, x: 304, y: 934, size: 6) + strokes([ONE], x: 312, y: 934, size: 7)
+            + strokes(CROSS, x: 330, y: 905, size: 12)
+        add(Scene(name: "∑ between its limits", ink: ink,
+                  candidate: roundCorners(cell([(0.85, 0.02), (0, 0), (0.45, 0.5), (0, 1), (0.9, 0.98)], x: 300, y: 890, size: 30),
+                                          radius: 1.5), expect: []))
+        let sides = [Ink(pts: place(A_BOWL, x: 400, y: 900, size: xh)), Ink(pts: place(C, x: 440, y: 900, size: xh))]
+        add(Scene(name: "≡ in one stroke between two letters", ink: sides,
+                  candidate: roundCorners([CGPoint(x: 413, y: 903), CGPoint(x: 433, y: 903), CGPoint(x: 413, y: 908.5),
+                                           CGPoint(x: 433, y: 908.5), CGPoint(x: 413, y: 914), CGPoint(x: 433, y: 914)], radius: 1),
+                  expect: []))
+        let limits = strokes([ONE], x: 526, y: 868, size: 7) + [Ink(pts: ellipse(cx: 494, cy: 946, rx: 2.5, ry: 3.5))]
+            + strokes(CROSS, x: 534, y: 902, size: 10)
+        add(Scene(name: "∫ touching its limits", ink: limits,
+                  candidate: [CGPoint(x: 529, y: 884), CGPoint(x: 524, y: 879), CGPoint(x: 518, y: 882), CGPoint(x: 514, y: 895),
+                              CGPoint(x: 510, y: 925), CGPoint(x: 505, y: 938), CGPoint(x: 499, y: 941), CGPoint(x: 494, y: 936)],
+                  expect: []))
+    }
+    // A damped oscillation plotted over a time axis with ticks.
+    do {
+        var ink = [Ink(pts: [CGPoint(x: 100, y: 1100), CGPoint(x: 220, y: 1100)])]
+        for k in 0..<7 { ink.append(Ink(pts: [CGPoint(x: 110 + CGFloat(k) * 10, y: 1097), CGPoint(x: 110 + CGFloat(k) * 10, y: 1103)])) }
+        let wave = (0...240).map { i -> CGPoint in
+            let t = CGFloat(i) / 240
+            return CGPoint(x: 105 + 30 * t, y: 1100 - 18 * exp(-1.2 * t) * cos(t * 9 * .pi))
+        }
+        add(Scene(name: "damped oscillation over an axis with ticks", ink: ink, candidate: wave, expect: []))
+    }
+    // Springs: compact coils over the rod inside them, hanging onto a mass.
+    do {
+        let turns = rng.int(7...9)
+        func coil(_ c: CGPoint, radius: CGFloat, pitch: CGFloat, horizontal: Bool) -> [CGPoint] {
+            (0...(turns * 24)).map { i in
+                let a = CGFloat(i) / 24 * 2 * .pi
+                let along = pitch * a / (2 * .pi) + 3 * sin(a), across = radius * cos(a)
+                return horizontal ? CGPoint(x: c.x + along, y: c.y + across) : CGPoint(x: c.x + across, y: c.y + along)
+            }
+        }
+        let pitch = rng.between(1.8, 2.4)
+        let height = pitch * CGFloat(turns) + 3
+        add(Scene(name: "spring coiled round its rod", ink: [Ink(pts: [CGPoint(x: 700, y: 847), CGPoint(x: 700, y: 850 + height)])],
+                  candidate: coil(CGPoint(x: 700, y: 850), radius: 8, pitch: pitch, horizontal: false), expect: []))
+        add(Scene(name: "spring lying along its rod", ink: [Ink(pts: [CGPoint(x: 697, y: 950), CGPoint(x: 700 + height, y: 950)])],
+                  candidate: coil(CGPoint(x: 700, y: 950), radius: 8, pitch: pitch, horizontal: true), expect: []))
+        let mass = boxInk(CGRect(x: 686, y: 1050 + height - 4, width: 28, height: 22), strokes: 1, &rng)
+            + strokes([M], x: 693, y: 1050 + height + 4, size: 9)
+        add(Scene(name: "spring hanging onto a mass", ink: mass,
+                  candidate: coil(CGPoint(x: 700, y: 1050), radius: 8, pitch: pitch, horizontal: false), expect: []))
+    }
+    // Crossed-out words the writer means to keep crossed out.
+    do {
+        let mid = oy + 0.5 * xh
+        add(Scene(name: "triple strike-through", ink: word5,
+                  candidate: [CGPoint(x: ox - 3, y: mid - 2), CGPoint(x: end + 3, y: mid - 2.5), CGPoint(x: ox - 2, y: mid),
+                              CGPoint(x: end + 2, y: mid + 0.5), CGPoint(x: ox - 3, y: mid + 2.5)], expect: []))
+        let struck = word5 + [Ink(pts: [CGPoint(x: ox - 3, y: mid - 1), CGPoint(x: end + 3, y: mid - 1.5)])]
+        add(Scene(name: "second strike-through line", ink: struck,
+                  candidate: [CGPoint(x: ox - 3, y: mid + 2), CGPoint(x: end + 3, y: mid + 1.5)], expect: []))
+        let xed = word5 + [Ink(pts: [CGPoint(x: ox - 3, y: wordTop), CGPoint(x: end + 3, y: wordBottom)])]
+        add(Scene(name: "crossing a word out with an X", ink: xed,
+                  candidate: [CGPoint(x: ox - 3, y: wordBottom), CGPoint(x: end + 3, y: wordTop)], expect: []))
+        add(Scene(name: "heavy strike-through, 5 lines", ink: word5,
+                  candidate: roundCorners(sweeps(4, x0: ox - 3, x1: end + 3, y0: mid - 3, y1: mid + 3), radius: 2), expect: []))
+        let wavy = word5 + [Ink(pts: (0...40).map { CGPoint(x: ox - 3 + CGFloat($0) * (end - ox + 6) / 40, y: mid + 2 * sin(CGFloat($0) * 0.8)) })]
+        add(Scene(name: "second wavy strike-through", ink: wavy,
+                  candidate: (0...40).map { CGPoint(x: ox - 3 + CGFloat($0) * (end - ox + 6) / 40, y: mid + 1 + 2 * cos(CGFloat($0) * 0.8)) },
+                  expect: []))
+    }
+    // Stippling: shading over a field of dots and short ticks; a word next to dots.
+    do {
+        let field = CGRect(x: 300, y: 1000, width: 60, height: 40)
+        var dots: [Ink] = []
+        for k in 0..<48 {
+            let p = CGPoint(x: field.minX + rng.next() * field.width, y: field.minY + rng.next() * field.height)
+            if k % 6 == 0 {
+                let a = rng.next() * .pi, l = rng.between(3, 5)
+                dots.append(Ink(pts: [p, CGPoint(x: p.x + l * cos(a), y: p.y + l * sin(a))]))
+            } else {
+                dots.append(Ink(pts: [p, CGPoint(x: p.x + 0.6, y: p.y + 0.4)]))
+            }
+        }
+        add(Scene(name: "shading over stippling", ink: dots,
+                  candidate: handScribble(rng.int(10...13), field, &rng, overshoot: 0, jitter: 2), expect: []))
+        var dotted = word5
+        for k in 0..<12 {
+            dotted.append(Ink(pts: [CGPoint(x: end + 10 + CGFloat(k % 4) * 5, y: oy - 4 + CGFloat(k / 4) * 6),
+                                    CGPoint(x: end + 10.6 + CGFloat(k % 4) * 5, y: oy - 3.6 + CGFloat(k / 4) * 6)]))
+        }
+        add(Scene(name: "SCRIBBLE over a word beside stippling", ink: dotted,
+                  candidate: handScribble(rng.int(7...10), CGRect(x: ox - 2, y: wordTop, width: end - ox + 4, height: wordBottom - wordTop),
+                                          &rng, overshoot: 1, jitter: 2), expect: [0, 1, 2, 3, 4]))
+    }
+    // CJK: erasing an open character works; 日 is a box with a line in it.
+    do {
+        let x: CGFloat = 400, y: CGFloat = 1000, size: CGFloat = 30
+        let da = [[(0.1, 0.35), (0.9, 0.33)], [(0.5, 0.05), (0.48, 0.5), (0.1, 0.95)], [(0.52, 0.5), (0.92, 0.95)]]
+            .map { Ink(pts: cell($0, x: x, y: y, size: size)) }
+        add(Scene(name: "SCRIBBLE over 大", ink: da,
+                  candidate: handScribble(rng.int(8...10), CGRect(x: x + 2, y: y + 1, width: size - 4, height: size - 2), &rng,
+                                          overshoot: 1.5, jitter: 2), expect: [0, 1, 2]))
+    }
+
     // MARK: Erasing (must erase exactly these)
     category = "erase"
     var twoWords = word5
@@ -677,6 +833,16 @@ func scenes(seed: UInt64) -> [Scene] {
               candidate: verticalSweeps(16, x0: ox - 2, x1: end + 2, y0: wordTop, y1: wordBottom), expect: []))
     // A scribble declined earlier stays as ink; scribbling again over it and
     // the word looks like a second pass of shading.
+    // 日 drawn as a box with a line in it looks just like shading a labelled box.
+    do {
+        let x: CGFloat = 450, y: CGFloat = 1000, size: CGFloat = 30
+        let ri = [[(0.2, 0.05), (0.22, 0.95)], [(0.2, 0.05), (0.8, 0.05), (0.78, 0.95)], [(0.22, 0.5), (0.78, 0.5)],
+                  [(0.22, 0.93), (0.78, 0.93)]]
+            .map { Ink(pts: $0.map { CGPoint(x: x + $0.0 * size, y: y + $0.1 * size) }) }
+        add(Scene(name: "(gap) scribble over 日", ink: ri,
+                  candidate: handScribble(rng.int(8...10), CGRect(x: x + 5, y: y + 1, width: 18, height: 28), &rng,
+                                          overshoot: 2, jitter: 2), expect: []))
+    }
     add(Scene(name: "(trade-off) retry over a declined scribble", ink: twoWords + [Ink(pts: handScribble(5, wordRect, &rng))],
               candidate: handScribble(rng.int(8...10), wordRect.insetBy(dx: -2, dy: -2), &rng, overshoot: 1, jitter: 3),
               expect: []))
