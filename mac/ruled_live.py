@@ -1773,7 +1773,7 @@ class Receiver:
         if result == "locked":
             return {"type": "denied", "triesLeft": 0, "reason": LOCKED_FOR_ALL}, False
         if result == "wrong":
-            log("Wrong security code from %s (%s), %d tr%s left" % (name, conn.address, left, "y" if left == 1 else "ies"))
+            log("Wrong security code from “%s” (%s), %d tr%s left" % (name, conn.address, left, "y" if left == 1 else "ies"))
             time.sleep(1)  # slows guessing
             if left == 0:
                 return {"type": "denied", "triesLeft": 0,
@@ -1781,7 +1781,7 @@ class Receiver:
             return {"type": "denied", "triesLeft": left,
                     "reason": "That code isn’t right. %d tr%s left." % (left, "y" if left == 1 else "ies")}, False
         token = self.devices.add(device_id, name)
-        log("Connected: %s (%s)" % (name, conn.address))
+        log("Connected: “%s” (%s)" % (name, conn.address))
         return {"type": "paired", "token": token, "receiverId": self.receiver_id,
                 "receiverName": self.name}, False
 
@@ -1805,14 +1805,14 @@ class Receiver:
             if len(limits.all_dialogs) >= DIALOGS_PER_HOUR:
                 wait = max(wait, limits.all_dialogs[0] + 3600 - now)
             if wait > 0:
-                _noise.log("%s (%s) asked for the security code again too soon; no dialog" % (name, address))
+                _noise.log("“%s” (%s) asked for the security code again too soon; no dialog" % (name, address))
                 return False, int(math.ceil(wait))
             times.append(now)
             limits.all_dialogs.append(now)
             limits.dialog_open = True
             limits.next_dialog = now + DIALOG_GAP
         code = pretty_code(self.code.current())
-        log("%s (%s) asked to connect; showing the security code" % (name, address))
+        log("“%s” (%s) asked to connect; showing the security code" % (name, address))
 
         # Never write the active pairing code to readable logs in normal mode;
         # users see the popup dialog or run `ruled_live.py --code` directly in a terminal.
