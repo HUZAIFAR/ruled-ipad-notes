@@ -106,7 +106,10 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         thumbnailOverlays = PageZeroOverlays(model.initialStickies, model.initialTextBoxes,
                                              model.initialImages, model.initialTapes)
         super.init(nibName: nil, bundle: nil)
-        noteUndoManager.levelsOfUndo = 50
+        noteUndoManager.levelsOfUndo = Self.undoLevels
+        // While the page scrolls too: a step's group otherwise stays open until
+        // the scroll ends, and takes in whatever is done meanwhile.
+        noteUndoManager.runLoopModes = [.default, .tracking]
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -199,6 +202,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     var backdrop: PDFBackdrop? {
         pdfBackdrop
     }
+
+    private static let undoLevels = 50
 
     // MARK: Lifecycle
 
