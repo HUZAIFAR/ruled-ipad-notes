@@ -455,7 +455,7 @@ struct FolderView: View {
                     Text(merging
                          ? (mergeSelection.isEmpty
                             ? "Tap notes in the order you want them merged, or Select All."
-                            : "\(mergeSelection.count) selected. They merge in the numbered order, each starting on a new page.")
+                            : mergeHint(shown: notes))
                          : "Tap notes and folders to select them. Drag a selected one onto a folder to move them all.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
@@ -899,6 +899,14 @@ struct FolderView: View {
         } else {
             mergeSelection.append(id)
         }
+    }
+
+    /// Counts the picked notes that a search, or leaving it, has put out of
+    /// sight, as they are merged too.
+    private func mergeHint(shown: [NoteMeta]) -> String {
+        let hidden = Set(mergeSelection).subtracting(shown.map(\.id)).count
+        return "\(mergeSelection.count) selected" + (hidden == 0 ? "" : ", \(hidden) of them not shown here")
+            + ". They merge in the numbered order, each starting on a new page."
     }
 
     private func mergePositionLabel(_ id: UUID) -> String {
