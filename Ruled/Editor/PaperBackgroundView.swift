@@ -308,8 +308,10 @@ final class PaperBackgroundView: UIView {
             if let key = slot.imageKey { keys.insert(key) }
             if let key = slot.detailSpec?.key { keys.insert(key) }
         }
-        if let paper = lastPaper, slots.keys.contains(where: { content(ofPage: $0) == .paper }) {
-            keys.insert(paper.key)
+        if slots.keys.contains(where: { content(ofPage: $0) == .paper }) {
+            if let paper = lastPaper { keys.insert(paper.key) }
+        } else {
+            lastPaper = nil // the cache alone decides whether to keep it
         }
         guard keys != pinnedKeys else { return }
         pinnedKeys = keys
@@ -565,7 +567,7 @@ final class PaperBackgroundView: UIView {
             // Every paper page shows the new one from this layout pass on:
             // let the old one go now rather than leave a 10–25 MB bitmap
             // for each zoom the view stopped at.
-            if let old = oldValue?.key, old != lastPaper?.key { renderQueue.cache.removeObject(forKey: old) }
+            if let old = oldValue?.key, let new = lastPaper?.key, old != new { renderQueue.cache.removeObject(forKey: old) }
         }
     }
 
