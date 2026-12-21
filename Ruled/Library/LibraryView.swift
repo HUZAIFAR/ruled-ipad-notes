@@ -319,6 +319,8 @@ struct FolderView: View {
     private enum ImportKind { case collaNote, pdf }
     @State private var importKind: ImportKind = .pdf
     @State private var showImporter = false
+    /// The name for the note an imported PDF makes; empty: the file's name.
+    @State private var importTitle = ""
     @State private var pdfImportError: String?
     @State private var pdfImporting = false
     /// The session each note is shared with, for the badge on its card. Only
@@ -331,7 +333,7 @@ struct FolderView: View {
     @State private var query = ""
     @State private var showNewNote = false
     /// What the New Note popup asked for; done once the popup has closed.
-    private enum AfterSheet { case open(UUID), importPDF }
+    private enum AfterSheet { case open(UUID), importPDF(title: String) }
     @State private var afterSheet: AfterSheet?
 
     @State private var newFolderPrompt = false
@@ -682,7 +684,7 @@ struct FolderView: View {
             case .pdf:
                 guard let url = urls.first else { return }
                 pdfImporting = true
-                store.importPDF(from: url, in: folderID) { outcome in
+                store.importPDF(from: url, title: importTitle.isEmpty ? nil : importTitle, in: folderID) { outcome in
                     pdfImporting = false
                     switch outcome {
                     case .success(let note):
@@ -754,7 +756,7 @@ struct FolderView: View {
             afterSheet = nil
             switch action {
             case .open(let id): openNote = OpenNote(id: id)
-            case .importPDF: beginImport(.pdf)
+            case .importPDF(let title): beginImport(.pdf, title: title)
             }
         }) {
             NewNoteSheet(
@@ -763,7 +765,7 @@ struct FolderView: View {
                     store.setPaperColor(color, for: created.id)
                     afterSheet = .open(created.id)
                 },
-                onImportPDF: { afterSheet = .importPDF }
+                onImportPDF: { afterSheet = .importPDF(title: $0) }
             )
         }
     }
@@ -795,8 +797,9 @@ struct FolderView: View {
         showNewNote = true
     }
 
-    private func beginImport(_ kind: ImportKind) {
+    private func beginImport(_ kind: ImportKind, title: String = "") {
         importKind = kind
+        importTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         showImporter = true
     }
 

@@ -4,7 +4,8 @@ import SwiftUI
 /// (Lined, Blank, Grid, Dotted, Cornell), and a button to import a PDF.
 struct NewNoteSheet: View {
     let onCreate: (_ style: PaperStyle, _ color: PaperColor, _ title: String) -> Void
-    var onImportPDF: (() -> Void)? = nil
+    /// Given the title typed so far.
+    var onImportPDF: ((_ title: String) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @AppStorage("newNote.style") private var lastStyle: PaperStyle = .lined
     @AppStorage("newNote.color") private var lastColor: PaperColor = .white
@@ -28,7 +29,7 @@ struct NewNoteSheet: View {
 
                     if let onImportPDF {
                         Button {
-                            onImportPDF()
+                            onImportPDF(title)
                             dismiss()
                         } label: {
                             HStack(spacing: 12) {
@@ -56,7 +57,7 @@ struct NewNoteSheet: View {
                     }
 
                     // Paper tint selector
-                    HStack(spacing: 12) {
+                    HStack(spacing: 0) {
                         Text("Paper color")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.secondary)
@@ -72,6 +73,8 @@ struct NewNoteSheet: View {
                                                       lineWidth: lastColor == tint ? 2.5 : 1)
                                         .frame(width: 30, height: 30)
                                 }
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(tint.label)
