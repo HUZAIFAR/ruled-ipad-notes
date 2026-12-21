@@ -377,9 +377,10 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         for box in boxes {
             guard let view = views[box.id] else { continue }
             let page = PageLayout.pageRect(box.pageIndex)
-            let sx = (page.minX + box.x) * z - origin.x
-            let sy = (page.minY + box.y) * z - origin.y
-            let size = CGSize(width: box.width, height: box.height)
+            let frame = shownFrame(of: box)
+            let sx = (page.minX + frame.minX) * z - origin.x
+            let sy = (page.minY + frame.minY) * z - origin.y
+            let size = frame.size
             let rect = CGRect(x: sx, y: sy, width: size.width * z, height: size.height * z)
             let offscreen = !rect.intersects(visible) && activeID != box.id
             if view.isHidden != offscreen {
@@ -387,10 +388,18 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
                 visibilityChanged = true
             }
             if !offscreen {
+                if view.bounds.size != size { rasterScheduler.invalidate() }  // the scale depends on it
                 view.applyZoom(z, topLeft: CGPoint(x: sx, y: sy), size: size, container: bounds.size)
             }
         }
         rasterScheduler.layoutDidRun(zoom: z, visibilityChanged: visibilityChanged)
+    }
+
+    private var fittingHeights = FittingHeights<PageTextBox.TextFit>()
+
+    /// `box`'s frame on its page as shown: at least tall enough for its text.
+    private func shownFrame(of box: PageTextBox) -> CGRect {
+        box.shownFrame(fitting: fittingHeights.height(of: box.id, for: box.textFit) { box.fittingHeight() })
     }
 
     private lazy var rasterScheduler = OverlayRasterScheduler { [weak self] in self?.applyRasterScales() }
@@ -412,6 +421,7 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
             if activeID == id { activeID = nil }
             v.removeFromSuperview()
             views.removeValue(forKey: id)
+            fittingHeights.forget(id)
         }
         for box in boxes {
             if let existing = views[box.id] {
@@ -457,6 +467,8 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         guard let i = boxes.firstIndex(where: { $0.id == id }) else { return }
         change(&boxes[i])
         views[id]?.configure(with: boxes[i], active: activeID == id)
+        rasterScheduler.invalidate()  // a new font size can change the box's height
+        layoutBoxes()
         cancelPendingTextSave()
         onChange?(boxes, true)
     }
@@ -466,6 +478,7 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         guard !isApplyingExternalState,
               let i = boxes.firstIndex(where: { $0.id == id }), boxes[i].text != text else { return }
         boxes[i].text = text
+        layoutBoxes()  // the box grows and shrinks with its text
         if let view = views[id], OverlayKeyboard.obstruction(in: self) > 0 {
             OverlayKeyboard.reveal(view.caretRect(in: self), in: self, canvas: canvasView)
         }
@@ -475,24 +488,45 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
     private func move(_ id: UUID, deltaScreen: CGPoint, ended: Bool) {
         guard let i = boxes.firstIndex(where: { $0.id == id }) else { return }
         let z = max(host.zoomScale, 0.01)
-        boxes[i].x += deltaScreen.x / z
-        boxes[i].y += deltaScreen.y / z
+        let shown = shownFrame(of: boxes[i])
+        boxes[i].x = shown.minX + deltaScreen.x / z
+        boxes[i].y = shown.minY + deltaScreen.y / z
         boxes[i].clampToPage()
+        boxes[i].y = shownFrame(of: boxes[i]).minY
         layoutBoxes()
         if ended { cancelPendingTextSave() }
         onChange?(boxes, ended)
     }
 
+    /// The box being resized. Its height follows the finger from the height
+    /// it was shown with; it is shown taller whenever its text needs that, and
+    /// keeps the height it ends up with.
+    private var resizingID: UUID?
+
     private func resize(_ id: UUID, deltaScreen: CGPoint, ended: Bool) {
         guard let i = boxes.firstIndex(where: { $0.id == id }) else { return }
         rasterScheduler.invalidate()  // the size cap depends on the item's size
+        if resizingID != id {
+            resizingID = id
+            takeShownFrame(i)
+        }
         let z = max(host.zoomScale, 0.01)
         boxes[i].width += deltaScreen.x / z
         boxes[i].height += deltaScreen.y / z
         boxes[i].clampToPage()
+        if ended {
+            resizingID = nil
+            takeShownFrame(i)
+        }
         layoutBoxes()
         if ended { cancelPendingTextSave() }
         onChange?(boxes, ended)
+    }
+
+    private func takeShownFrame(_ i: Int) {
+        let shown = shownFrame(of: boxes[i])
+        boxes[i].y = shown.minY
+        boxes[i].height = shown.height
     }
 
     private func delete(_ id: UUID) {
@@ -513,6 +547,7 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         let before = boxes
         boxes.removeAll { $0.id == id }
         views.removeValue(forKey: id)?.removeFromSuperview()
+        fittingHeights.forget(id)
         if activeID == id {
             activeID = nil
             session = nil
@@ -540,7 +575,7 @@ private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteracti
     var onDelete: ((UUID) -> Void)?
 
     private let borderLayer = CAShapeLayer()
-    private let textView = UITextView()
+    private let textView = OverlayTextView()
     private let toolbar = UIView()
     private let stack = UIStackView()
     private let dragHandle = UIButton(type: .system)
@@ -568,7 +603,7 @@ private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteracti
 
         textView.backgroundColor = .clear
         textView.textContainerInset = PageTextBox.Layout.textInsets
-        textView.textContainer.lineFragmentPadding = PageTextBox.Layout.linePadding
+        textView.textContainer.lineFragmentPadding = OverlayText.linePadding
         textView.delegate = self
         textView.alwaysBounceVertical = false
         // Handwriting into a box only while it is being edited; otherwise
@@ -872,6 +907,7 @@ private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteracti
     func textViewDidEndEditing(_ textView: UITextView) {
         typingUndoManager.removeAllActions()
         applyStyleIfNeeded()
+        textView.contentOffset = .zero  // text longer than a page rests at its top, as exported
         onEndEditing?(box.id)
     }
 }

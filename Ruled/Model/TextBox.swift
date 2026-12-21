@@ -57,6 +57,7 @@ struct PageTextBox: Codable, Identifiable, Equatable {
     var background: TextBoxBackground = .clear
 
     var uiFont: UIFont {
+        let fontSize = min(max(fontSize.finite(or: 18), 1), 200) // a damaged size can't stall the layout
         let base = UIFont.systemFont(ofSize: fontSize, weight: isBold ? .bold : .regular)
         if isItalic, let descriptor = base.fontDescriptor.withSymbolicTraits(isBold ? [.traitBold, .traitItalic] : [.traitItalic]) {
             return UIFont(descriptor: descriptor, size: fontSize)
@@ -82,19 +83,46 @@ struct PageTextBox: Codable, Identifiable, Equatable {
     enum Layout {
         static let cornerRadius: CGFloat = 6
         static let textInsets = UIEdgeInsets(top: 6, left: 6, bottom: 14, right: 6)
-        /// UITextView's line-fragment padding (left and right of every line).
-        static let linePadding: CGFloat = 5
-
-        /// Where the text is laid out inside a box occupying `rect`.
-        static func textRect(in rect: CGRect) -> CGRect {
-            rect.inset(by: textInsets).insetBy(dx: linePadding, dy: 0)
-        }
     }
+
+    // MARK: Fitting the text
+    //
+    // A box is shown, and exported, tall enough for all of its text, whatever
+    // height it was given. That frame is worked out from the box each time and
+    // never saved for its own sake, so opening a note changes nothing.
+
+    /// What the height of the text depends on.
+    struct TextFit: Equatable {
+        var text: String
+        var width: CGFloat
+        var fontSize: CGFloat
+        var isBold: Bool
+        var isItalic: Bool
+    }
+
+    var textFit: TextFit {
+        TextFit(text: text, width: width, fontSize: fontSize, isBold: isBold, isItalic: isItalic)
+    }
+
+    /// The height the box needs to show all of its text.
+    func fittingHeight() -> CGFloat {
+        let insets = Layout.textInsets
+        return OverlayText.height(of: text, font: uiFont, width: width - insets.left - insets.right)
+            + insets.top + insets.bottom
+    }
+
+    /// The box's frame on its page when its text needs `fitting` points.
+    func shownFrame(fitting: CGFloat) -> CGRect {
+        OverlayText.grown(CGRect(x: x, y: y, width: width, height: height), toFit: fitting)
+    }
+
+    /// The box's frame on its page as shown and exported.
+    var shownFrame: CGRect { shownFrame(fitting: fittingHeight()) }
 
     func drawInExportContext(_ ctx: CGContext) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || background != .clear else { return }
-        let rect = CGRect(x: x, y: y, width: width, height: height)
+        let rect = shownFrame
         ctx.saveGState()
         if background != .clear {
             let path = UIBezierPath(roundedRect: rect, cornerRadius: Layout.cornerRadius)
@@ -102,14 +130,82 @@ struct PageTextBox: Codable, Identifiable, Equatable {
             ctx.addPath(path.cgPath)
             ctx.fillPath()
         }
+        OverlayText.draw(text, font: uiFont, color: color.uiColor,
+                         in: rect.inset(by: Layout.textInsets), clippedTo: rect, of: ctx)
+        ctx.restoreGState()
+    }
+}
+
+/// Typed text laid out the way `UITextView` lays it out on screen (TextKit 2,
+/// in the same container), so exports, Live pages and thumbnails break and
+/// place every line where the screen does. Each call makes its own layout, so
+/// any thread may call.
+enum OverlayText {
+    /// UITextView's line-fragment padding (left and right of every line).
+    static let linePadding: CGFloat = 5
+
+    /// The most room a box or sticky takes on its page. Text that needs more
+    /// is cut off at the bottom edge, on screen (where it scrolls while it is
+    /// edited) and in exports alike.
+    static var maxHeight: CGFloat { PageLayout.pageSize.height - 16 }
+
+    /// The height of `text` wrapped to `width`, with the empty line after a
+    /// final return, where the caret goes. Text longer than a page is only
+    /// measured until it passes `maxHeight`.
+    static func height(of text: String, font: UIFont, width: CGFloat) -> CGFloat {
+        guard let last = text.last else { return 0 }
+        // The empty last line has no character to take its font from.
+        let text = last.isNewline ? text + " " : text
+        var height: CGFloat = 0
+        layOut(text, [.font: font], width: width) { fragment in
+            height = fragment.layoutFragmentFrame.maxY
+            return height <= maxHeight
+        }
+        return height.rounded(.up)
+    }
+
+    /// `frame` made tall enough for `fitting`, at most `maxHeight`. It grows
+    /// down, and moves up only when it would pass the bottom of the page.
+    static func grown(_ frame: CGRect, toFit fitting: CGFloat) -> CGRect {
+        let height = min(fitting, maxHeight)
+        guard height > frame.height else { return frame }
+        let lowest = max(8, PageLayout.pageSize.height - 8 - height)
+        return CGRect(x: frame.minX, y: min(frame.minY, lowest), width: frame.width, height: height)
+    }
+
+    /// Draws `text` wrapped to `rect`'s width from its top edge down.
+    static func draw(_ text: String, font: UIFont, color: UIColor, in rect: CGRect,
+                     clippedTo clip: CGRect, of ctx: CGContext) {
+        ctx.saveGState()
+        ctx.clip(to: clip)
         UIGraphicsPushContext(ctx)
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: uiFont,
-            .foregroundColor: color.uiColor,
-        ]
-        (text as NSString).draw(in: Layout.textRect(in: rect), withAttributes: attrs)
+        layOut(text, [.font: font, .foregroundColor: color], width: rect.width) { fragment in
+            let frame = fragment.layoutFragmentFrame
+            fragment.draw(at: CGPoint(x: rect.minX + frame.minX, y: rect.minY + frame.minY), in: ctx)
+            return rect.minY + frame.maxY < clip.maxY
+        }
         UIGraphicsPopContext()
         ctx.restoreGState()
+    }
+
+    /// Lays out `text` a paragraph at a time, top to bottom, until `visit`
+    /// returns false.
+    private static func layOut(_ text: String, _ attributes: [NSAttributedString.Key: Any], width: CGFloat,
+                               visit: (NSTextLayoutFragment) -> Bool) {
+        let content = NSTextContentStorage()
+        let layout = NSTextLayoutManager()
+        // A damaged width must not turn wrapping off (0 means unlimited).
+        let container = NSTextContainer(size: CGSize(width: max(width, 2 * linePadding + 1), height: 0))
+        container.lineFragmentPadding = linePadding
+        layout.textContainer = container
+        if #available(iOS 26.0, *) {
+            // As UITextView has it: right-to-left paragraphs start at the right.
+            layout.resolvesNaturalAlignmentWithBaseWritingDirection = true
+        }
+        content.addTextLayoutManager(layout)
+        content.attributedString = NSAttributedString(string: text, attributes: attributes)
+        layout.enumerateTextLayoutFragments(from: nil, options: [.ensuresLayout, .ensuresExtraLineFragment],
+                                            using: visit)
     }
 }
 

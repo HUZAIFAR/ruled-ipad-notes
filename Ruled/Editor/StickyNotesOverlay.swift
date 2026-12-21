@@ -217,10 +217,11 @@ final class StickyNotesOverlay: UIView {
         for note in notes {
             guard let view = views[note.id] else { continue }
             let page = PageLayout.pageRect(note.pageIndex)
-            let screenX = (page.minX + note.x) * z - origin.x
-            let screenY = (page.minY + note.y) * z - origin.y
+            let frame = shownFrame(of: note)
+            let screenX = (page.minX + frame.minX) * z - origin.x
+            let screenY = (page.minY + frame.minY) * z - origin.y
 
-            let unscaledSize = view.unscaledSize(for: note)
+            let unscaledSize = note.isCollapsed ? view.pillSize(for: note) : frame.size
             let visibleRect = CGRect(x: screenX, y: screenY,
                                      width: unscaledSize.width * z,
                                      height: unscaledSize.height * z)
@@ -231,9 +232,19 @@ final class StickyNotesOverlay: UIView {
             }
             if offscreen { continue }
 
+            if view.bounds.size != unscaledSize { rasterScheduler.invalidate() }  // the scale depends on it
             view.applyZoom(z, topLeft: CGPoint(x: screenX, y: screenY), size: unscaledSize)
         }
         rasterScheduler.layoutDidRun(zoom: z, visibilityChanged: visibilityChanged)
+    }
+
+    private var fittingHeights = FittingHeights<StickyNote.TextFit>()
+
+    /// `note`'s frame on its page as shown: when open, at least tall enough
+    /// for its text.
+    private func shownFrame(of note: StickyNote) -> CGRect {
+        guard !note.isCollapsed else { return CGRect(x: note.x, y: note.y, width: note.width, height: note.height) }
+        return note.shownFrame(fitting: fittingHeights.height(of: note.id, for: note.textFit) { note.fittingHeight() })
     }
 
     private lazy var rasterScheduler = OverlayRasterScheduler { [weak self] in self?.applyRasterScales() }
@@ -267,6 +278,7 @@ final class StickyNotesOverlay: UIView {
             if activeNoteID == id { activeNoteID = nil }
             view.removeFromSuperview()
             views.removeValue(forKey: id)
+            fittingHeights.forget(id)
         }
         for note in notes {
             if let existing = views[note.id] {
@@ -341,12 +353,13 @@ final class StickyNotesOverlay: UIView {
 
     private func updateText(_ id: UUID, title: String, text: String) {
         guard !isApplyingExternalState, let i = notes.firstIndex(where: { $0.id == id }) else { return }
-        if let view = views[id], OverlayKeyboard.obstruction(in: self) > 0 {
-            OverlayKeyboard.reveal(view.caretRect(in: self), in: self, canvas: canvasView)
-        }
         notes[i].title = title
         notes[i].text = text
         notes[i].modified = Date()
+        layoutNotes()  // the note grows and shrinks with its text
+        if let view = views[id], OverlayKeyboard.obstruction(in: self) > 0 {
+            OverlayKeyboard.reveal(view.caretRect(in: self), in: self, canvas: canvasView)
+        }
         textSaveWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
@@ -375,9 +388,11 @@ final class StickyNotesOverlay: UIView {
         }
         guard let i = notes.firstIndex(where: { $0.id == id }) else { return }
         let z = max(host.zoomScale, 0.01)
-        notes[i].x += deltaScreen.x / z
-        notes[i].y += deltaScreen.y / z
+        let shown = shownFrame(of: notes[i])
+        notes[i].x = shown.minX + deltaScreen.x / z
+        notes[i].y = shown.minY + deltaScreen.y / z
         notes[i].clampToPage()
+        notes[i].y = shownFrame(of: notes[i]).minY
         notes[i].modified = Date()
         layoutNotes()
         if ended {
@@ -387,6 +402,17 @@ final class StickyNotesOverlay: UIView {
         }
     }
 
+    /// The note being resized. Its height follows the finger from the height
+    /// it was shown with; it is shown taller whenever its text needs that, and
+    /// keeps the height it ends up with.
+    private var resizingID: UUID?
+
+    private func takeShownFrame(_ i: Int) {
+        let shown = shownFrame(of: notes[i])
+        notes[i].y = shown.minY
+        notes[i].height = shown.height
+    }
+
     private func resize(_ id: UUID, deltaScreen: CGPoint, ended: Bool) {
         if gestureBefore == nil {
             commitPendingUndoStep()
@@ -394,11 +420,19 @@ final class StickyNotesOverlay: UIView {
         }
         guard let i = notes.firstIndex(where: { $0.id == id }) else { return }
         rasterScheduler.invalidate()  // the size cap depends on the item's size
+        if resizingID != id {
+            resizingID = id
+            takeShownFrame(i)
+        }
         let z = max(host.zoomScale, 0.01)
         notes[i].width += deltaScreen.x / z
         notes[i].height += deltaScreen.y / z
         notes[i].clampToPage()
         notes[i].modified = Date()
+        if ended {
+            resizingID = nil
+            takeShownFrame(i)
+        }
         layoutNotes()
         if ended {
             onChange?(notes, "Resize Sticky Note")
@@ -415,6 +449,7 @@ final class StickyNotesOverlay: UIView {
         guard let i = notes.firstIndex(where: { $0.id == id }) else { return }
         let before = notes
         notes.remove(at: i)
+        fittingHeights.forget(id)
         if let v = views.removeValue(forKey: id) {
             UIView.animate(withDuration: 0.16, animations: {
                 v.alpha = 0
@@ -445,7 +480,7 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
     private let titleField = UITextField()
     private let moreButton = UIButton(type: .system)
     private let collapseButton = UIButton(type: .system)
-    private let bodyView = UITextView()
+    private let bodyView = OverlayTextView()
     private let resizeHandle = UIView()
     private let resizeDots = CAShapeLayer()
 
@@ -506,9 +541,8 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
         bodyView.font = StickyNote.Layout.bodyFont
         bodyView.textColor = StickyNote.Layout.bodyColor
         bodyView.textContainerInset = StickyNote.Layout.bodyInsets
-        bodyView.textContainer.lineFragmentPadding = StickyNote.Layout.linePadding
+        bodyView.textContainer.lineFragmentPadding = OverlayText.linePadding
         bodyView.delegate = self
-        bodyView.alwaysBounceVertical = true
         bodyView.addInteraction(UIScribbleInteraction(delegate: self))
         addSubview(bodyView)
 
@@ -593,8 +627,7 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
     /// for (string equality is O(1) while the note's strings are unchanged).
     private var collapsedMeasure: (title: String, text: String, size: CGSize)?
 
-    func unscaledSize(for note: StickyNote) -> CGSize {
-        guard note.isCollapsed else { return CGSize(width: note.width, height: note.height) }
+    func pillSize(for note: StickyNote) -> CGSize {
         if let m = collapsedMeasure, m.title == note.title, m.text == note.text { return m.size }
         let preview = Self.preview(title: note.title, text: note.text)
         let size: CGSize
@@ -766,6 +799,7 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
 
     func textViewDidEndEditing(_ textView: UITextView) {
         if !titleField.isFirstResponder { typingUndoManager.removeAllActions() }
+        textView.contentOffset = .zero  // text longer than a page rests at its top, as exported
         onEndEditing?(note.id)
     }
 

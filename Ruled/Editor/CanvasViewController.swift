@@ -1237,11 +1237,10 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             rect.offsetBy(dx: PageLayout.pageRect(index).minX, dy: PageLayout.pageRect(index).minY)
         }
         var rects = stickyOverlay.notes.map { n in
-            let size = n.isCollapsed ? CGSize(width: StickyNote.collapsedSize, height: StickyNote.collapsedSize)
-                                     : CGSize(width: n.width, height: n.height)
-            return onPage(n.pageIndex, CGRect(origin: CGPoint(x: n.x, y: n.y), size: size))
+            let pill = CGSize(width: StickyNote.collapsedSize, height: StickyNote.collapsedSize)
+            return onPage(n.pageIndex, n.isCollapsed ? CGRect(origin: CGPoint(x: n.x, y: n.y), size: pill) : n.shownFrame)
         }
-        rects += textOverlay.boxes.map { onPage($0.pageIndex, CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height)) }
+        rects += textOverlay.boxes.map { onPage($0.pageIndex, $0.shownFrame) }
         rects += imagesDisplay.items.map { onPage($0.pageIndex, CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height)) }
         rects += tapeOverlay.strips.map { t in
             onPage(t.pageIndex, CGRect(x: min(t.x1, t.x2), y: min(t.y1, t.y2),

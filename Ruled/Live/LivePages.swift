@@ -7,6 +7,8 @@ import UIKit
 enum LivePages {
     /// Bump when page images change for the same ink, so every page is sent again.
     static let renderVersion: UInt64 = 1
+    /// The same for pages with text boxes or sticky notes only.
+    static let textRenderVersion: UInt64 = 2
 
     /// Fingerprints keyed by page number (1-based). Fast-path: skips overlay
     /// hashing completely when the note has no text boxes or inserted images.
@@ -49,6 +51,7 @@ enum LivePages {
         }
         if !textBoxes.isEmpty {
             for box in textBoxes where box.pageIndex >= 0 && box.pageIndex < pageCount {
+                hashes[box.pageIndex].add(textRenderVersion)
                 hashes[box.pageIndex].add(box.id.uuidString)
                 hashes[box.pageIndex].add(box.x); hashes[box.pageIndex].add(box.y)
                 hashes[box.pageIndex].add(box.width); hashes[box.pageIndex].add(box.height)
@@ -73,6 +76,7 @@ enum LivePages {
         for sticky in stickies where sticky.pageIndex >= 0 && sticky.pageIndex < pageCount {
             var item = FNV()
             item.add("sticky")
+            item.add(textRenderVersion)
             item.add(sticky.id.uuidString)
             item.add(sticky.x); item.add(sticky.y); item.add(sticky.width); item.add(sticky.height)
             item.add(sticky.title); item.add(sticky.text); item.add(sticky.color.rawValue)

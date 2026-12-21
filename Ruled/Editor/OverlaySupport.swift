@@ -60,6 +60,34 @@ final class OverlayRasterScheduler {
     }
 }
 
+/// Remembers the height each item's text needs, so scrolling and dragging
+/// never lay text out again. `Fit` is what that height depends on.
+struct FittingHeights<Fit: Equatable> {
+    private var known: [UUID: (fit: Fit, height: CGFloat)] = [:]
+
+    mutating func height(of id: UUID, for fit: Fit, measure: () -> CGFloat) -> CGFloat {
+        if let entry = known[id], entry.fit == fit { return entry.height }
+        let height = measure()
+        known[id] = (fit, height)
+        return height
+    }
+
+    mutating func forget(_ id: UUID) {
+        known[id] = nil
+    }
+}
+
+/// The text view of a text box or sticky, which is made as tall as its text.
+/// While typing, UITextView scrolls to the caret before the box has grown;
+/// this scrolls it back, so the text sits where exports draw it. Only text
+/// longer than a page scrolls, while it is edited.
+final class OverlayTextView: UITextView {
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if contentOffset.y != 0, contentSize.height <= bounds.height + 0.5 { contentOffset.y = 0 }
+    }
+}
+
 /// Scrolls the canvas so the text box or sticky note being edited isn't
 /// hidden behind the on-screen keyboard. Works purely through the canvas's
 /// content offset (the canvas has no bottom inset to grow), going past the

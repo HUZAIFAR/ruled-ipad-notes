@@ -100,9 +100,32 @@ struct StickyNote: Codable, Identifiable, Equatable {
         static let bodyFont = UIFont.systemFont(ofSize: 14, weight: .regular)
         static let bodyColor = UIColor(white: 0.12, alpha: 1)
         static let bodyInsets = UIEdgeInsets(top: 8, left: 8, bottom: 18, right: 8)
-        /// UITextView's line-fragment padding (left and right of every line).
-        static let linePadding: CGFloat = 5
     }
+
+    // MARK: Fitting the text (see PageTextBox)
+
+    /// What the height of the body text depends on.
+    struct TextFit: Equatable {
+        var text: String
+        var width: CGFloat
+    }
+
+    var textFit: TextFit { TextFit(text: text, width: width) }
+
+    /// The height the open note needs to show all of its text.
+    func fittingHeight() -> CGFloat {
+        let insets = Layout.bodyInsets
+        return OverlayText.height(of: text, font: Layout.bodyFont, width: width - insets.left - insets.right)
+            + Layout.headerHeight + insets.top + insets.bottom
+    }
+
+    /// The open note's frame on its page when its text needs `fitting` points.
+    func shownFrame(fitting: CGFloat) -> CGRect {
+        OverlayText.grown(CGRect(x: x, y: y, width: width, height: height), toFit: fitting)
+    }
+
+    /// The open note's frame on its page as shown and exported.
+    var shownFrame: CGRect { shownFrame(fitting: fittingHeight()) }
 
     /// Draws an expanded sticky note into a CoreGraphics context in page-local coordinates (for PDF/PNG export).
     func drawInExportContext(_ ctx: CGContext) {
@@ -132,7 +155,7 @@ struct StickyNote: Codable, Identifiable, Equatable {
             return
         }
 
-        let rect = CGRect(x: x, y: y, width: width, height: height)
+        let rect = shownFrame
         let headerH = Layout.headerHeight
         let corner = Layout.cornerRadius
 
@@ -175,17 +198,13 @@ struct StickyNote: Codable, Identifiable, Equatable {
             let titleRect = CGRect(x: field.minX, y: field.midY - lineHeight / 2, width: field.width, height: lineHeight)
             (title as NSString).draw(in: titleRect, withAttributes: titleAttrs)
         }
+        UIGraphicsPopContext()
         if !text.isEmpty {
-            let bodyAttrs: [NSAttributedString.Key: Any] = [
-                .font: Layout.bodyFont,
-                .foregroundColor: Layout.bodyColor,
-            ]
             let body = CGRect(x: rect.minX, y: rect.minY + headerH,
                               width: rect.width, height: max(0, rect.height - headerH))
-            let bodyRect = body.inset(by: Layout.bodyInsets).insetBy(dx: Layout.linePadding, dy: 0)
-            (text as NSString).draw(in: bodyRect, withAttributes: bodyAttrs)
+            OverlayText.draw(text, font: Layout.bodyFont, color: Layout.bodyColor,
+                             in: body.inset(by: Layout.bodyInsets), clippedTo: body, of: ctx)
         }
-        UIGraphicsPopContext()
         ctx.restoreGState()
     }
 }
