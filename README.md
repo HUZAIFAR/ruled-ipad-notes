@@ -9,19 +9,19 @@ A lined-paper handwriting notes app for iPad and iPhone, made first for iPad min
 - **Minimalist toolbar**: Keeps **Pen**, **Highlighter**, **Eraser**, **Lasso/Box**, **Eye**, **Bookmark**, **First/Last Page** arrows around the page chip, **Live to Computer**, and **Share** up front. Secondary tools (**Text Box**, **Insert Image**, **Sticky Note**, **Study Tape**, **Ruler**, **Laser Pointer**, **Audio Notes**, **Select All**, **Insert Space**, **Layers**, and page templates) live neatly inside the **•••** menu, with floating exit pills whenever a secondary tool or audio recording is active.
 - **Hide / Show writing & layers**: Tap the eye button in the toolbar to hide all annotations (handwriting, sticky notes, text boxes, images, and study tape) for a clean view of PDFs or notes. For finer control, toggle individual layers under ••• › **Layers**.
 - **Insert images beneath ink**: Pick photos or diagrams from your Photo Library right into a page. They sit beneath your handwriting so you can annotate and highlight directly over them, and you can move, resize, or delete them anytime via ••• › **Arrange Images**.
-- **Typed text boxes**: Add formatted text boxes anywhere on a page from the toolbar, with font size, bold, italic, text color, background tint, drag-to-move, resize, persistence, and PDF/PNG export.
-- **Collapsible Post-It sticky notes**: Add pastel sticky notes pinned to any page from the toolbar. Drag them around, resize from the corner, give them a title, change color, collapse them into compact tabs, or expand/collapse all from the ••• menu.
+- **Typed text boxes**: Add formatted text boxes anywhere on a page from the ••• menu, with font size, bold, italic, text color, background tint, drag-to-move, resize, persistence, and PDF/PNG export.
+- **Collapsible Post-It sticky notes**: Add pastel sticky notes pinned to any page from the ••• menu. Drag them around, resize from the corner, give them a title, change color, collapse them into compact tabs, or expand/collapse all from the ••• menu.
 - **Natural pen gestures**: **Scribble to Erase** (on by default, tuned conservatively so normal letters aren't erased) lets you scratch back and forth over mistakes to erase them without switching tools — toggle it directly from the Pen options bar or **••• › Pen Gestures**; **Hold to Snap Shapes** (on by default) snaps lines, triangles, rectangles, circles, and ellipses when you pause briefly at the end of a stroke; **Circle to Lasso** (off by default so circling answers never interrupts writing) lets you draw a loop around strokes to select them (with a **Keep Ring** button if you meant to circle ink). Each gesture can be toggled in the ••• menu under **Pen Gestures**.
 - **Page bookmarks & PDF outline**: Tap the bookmark icon in the toolbar to mark important pages, then switch between **All**, **Bookmarked**, and the PDF's built-in **Outline** (table of contents) inside the Pages overview.
 - **Duplicate pages**: Duplicate any page (ink, PDF mapping, sticky notes, text boxes, and study tape) from the ••• menu or by touching and holding a page in the Pages overview.
-- **Study tape (Active Recall)**: Cover answers or formulas on notes and PDFs with opaque colored tape strips from the toolbar. Tap a strip to peel it back and reveal what's underneath, tap again to re-cover, long-press in Tape mode to delete, or use **Cover All / Reveal All** in ••• › **Study Tape**.
+- **Study tape (Active Recall)**: Cover answers or formulas on notes and PDFs with opaque colored tape strips (••• › **Study Tape**). Tap a strip to peel it back and reveal what's underneath, tap again to re-cover, long-press in Tape mode to delete, or use **Cover All Tape** and **Reveal All Tape** in the ••• menu.
 - **Ruler / straightedge**: Toggle PencilKit's native two-finger rotatable ruler from the toolbar or ••• menu to draw crisp straight lines and measure angles.
-- **Audio notes**: Tap the mic icon in the toolbar to record lectures or voice memos while you write, pause/resume, play back with a scrubber, and manage recordings per note.
+- **Audio notes**: Open ••• › **Audio Notes** to record lectures or voice memos while you write, pause/resume, play back with a scrubber, and manage recordings per note.
 - **Laser pointer**: Draw a glowing fading trail while presenting or reviewing notes and PDFs without leaving ink.
-- **Endless scrolling pages.** A fresh blank page is added automatically when you write on the last page (up to 500 pages). You can also add or delete pages from the toolbar, and jump to the first page or to your last page with writing on it.
+- **Endless scrolling pages.** A fresh blank page is added automatically when you write on the last page (up to 500 pages). You can also add or delete pages from the ••• menu, and jump to the first page or to your last page with writing on it.
 - **Pages overview.** The page number in the toolbar (“3 / 6”) opens a grid of every page: tap one to jump there, or touch and hold it to insert a page after it or delete it. Both can be undone. **Insert Page After** is also in the ••• menu.
 - **Picks up where you left off.** A note reopens at the place you last scrolled to. When iPadOS restarts the app after it has been in the background, it comes back to the folder and note you were in; if it was stopped before you closed that note or left the app, it opens the folder instead, in case the note was the cause.
-- **Folders inside folders.** Create, rename, move (long-press a card) and delete folders and notes. Deleting a folder deletes everything inside it.
+- **Folders inside folders.** Create, rename, move (long-press a card) and delete folders and notes. Deleting a folder takes everything inside it along to Recently Deleted.
 - **Recently Deleted.** Deleted notes and folders stay in ••• › **Recently Deleted** at the top level for 30 days. Restore them to where they were, or delete them for good.
 - **Drag and drop.** Touch and hold a note or folder card, then drag it onto a folder to move it in. Inside a folder, a bar at the top lists the folders above it while you drag: drop on one to move the card out, up to the top level. A folder can't be dropped into itself or its own subfolders.
 - **Select several.** Tap **Select** in the library (or in search results), tick notes and folders, then **Move…**, **Delete** (it asks first and says what goes) or **Duplicate** them together. Drag any ticked card onto a folder to move them all at once.
@@ -33,8 +33,8 @@ A lined-paper handwriting notes app for iPad and iPhone, made first for iPad min
 - **Eraser**: Pixel (erases only where you rub, the default) or Object (removes whole strokes), in 4 sizes. The options appear in the toolbar when the eraser is selected.
 - **Apple Pencil double-tap and squeeze** do what you chose in Settings › Apple Pencil: flip between the eraser and the pen or highlighter you used last, or go back to the previous tool. (The palette choices do nothing: colours and widths are always in the toolbar.)
 - **Lasso & Box select**: circle ink freehand (Lasso) or drag a box around it, drag inside to move, drag the corner knob to resize, or use Duplicate / Color / Delete. Everything is undoable.
-- **Select All**: the button next to Box select selects everything in the note, to move, duplicate or delete.
-- **Insert space**: touch the page where you need room and drag down. Writing that no longer fits goes to a new page after it, so later pages stay as they were. (PencilKit's own finger-hold menu with these two is turned off.)
+- **Select All Ink** (in the ••• menu) selects all the handwriting in the note, to move, duplicate or delete.
+- **Insert Space** (in the ••• menu): touch the page where you need room and drag down. Writing that no longer fits goes to a new page after it, so later pages stay as they were. (PencilKit's own finger-hold menu with these two is turned off.)
 - **Share a note** as one **PDF** or **PNG images** (one per page) from the share button in the note, or as a PDF from the library (long-press it).
 - **Share a whole folder** (share button in the folder, or long-press a folder card) as a **folder of PDFs** that keeps its subfolders, or as a single **ZIP file**. At the top level this shares all your notes.
 - **Live to Computer**: share a note with Claude Code, Gemini Antigravity, or Codex on your Mac or Windows PC as you write (includes PDF pages, cached images, and typed text boxes with a zero-overhead fast path for ink-only notes), or keep it offline. See below.
@@ -45,7 +45,7 @@ Until you use an Apple Pencil, a finger draws and two fingers scroll and zoom. O
 
 ## Install on your iPad
 
-1. Open `Ruled.xcodeproj` in Xcode (16 or newer).
+1. Open `Ruled.xcodeproj` in Xcode (27.1 or newer, for the iPhone Duo support).
 2. Select the **Ruled** target, then **Signing & Capabilities**, and choose your personal Apple ID under **Team**. If Xcode says the bundle identifier is taken, change `app.ruled.notes` to something unique.
 3. Plug in the iPad, select it as the run destination, and press **Run**.
 4. On the iPad, the first time only: go to **Settings › General › VPN & Device Management** and trust your developer certificate. You may also need **Settings › Privacy & Security › Developer Mode**.
@@ -147,8 +147,9 @@ Ruled/
   Model/                      folder tree + note metadata (library.json), ink files
   Library/                    folder grid, cards, move sheet
   Editor/                     canvas, paper, toolbar, box selection, Pages overview
-  Export/NoteExporter.swift   PDF and PNG rendering
-  Live/                       Live to Mac
+  Export/                     PDF, PNG and ZIP export
+  Import/                     CollaNote import
+  Live/                       Live to Computer
     LiveShareService.swift    finding Macs, the security code, which session each note goes to, sending
     LiveConnection.swift      TLS connection (pinned certificate), message framing, Keychain key
     LivePages.swift           page fingerprints, so only changed pages are sent
