@@ -20,8 +20,8 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     @Published private(set) var playingID: UUID?
     @Published private(set) var playbackDuration: TimeInterval = 0
     @Published var errorMessage: String?
-    /// Recordings whose file can't be played (e.g. the app was killed before the
-    /// recorder could finish the file). Kept in memory only; files are never deleted.
+    /// Recordings whose file can't be played (e.g. an .m4a an earlier version
+    /// was killed while writing). Kept in memory only; files are never deleted.
     @Published private(set) var unplayableIDs: Set<UUID> = []
     /// The index entry of the recording in progress (written when recording starts).
     @Published private(set) var activeRecordingID: UUID?
@@ -79,6 +79,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     }
 
     private var recorder: AVAudioRecorder?
+    private var watch: RecordingWatch?
     private var activeFileName: String?
     /// The title of the lecture being recorded, and which part of it is
     /// recording. An interruption finishes the file (a stopped recorder can't
@@ -254,6 +255,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
             let duration = max(recorder.currentTime, recordingElapsed)
             recorder.delegate = nil
             recorder.stop()
+            watch?.stop()
             finishIndexEntry(fileName: fileName, duration: duration)
             if let previous = idleTimerWasDisabled {
                 DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = previous }
@@ -273,7 +275,8 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
 
     /// Recordings reach audio.json when they START (duration 0) so a crash or
     /// jetsam kill mid-lecture can't orphan the file. On load, adopt audio files
-    /// that aren't indexed at all and measure entries that never got a duration.
+    /// that aren't indexed at all, and measure entries that never got a
+    /// duration and say what became of them.
     private func recoverUnfinishedRecordings() {
         let folder = store.audioFolderURL(for: noteID)
         let indexed = Set(recordings.map(\.fileName))
@@ -304,9 +307,34 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
             }
         }
         for rec in recordings where !(rec.duration.isFinite && rec.duration > 0) {
-            measure(rec)
+            let isAdopted = !indexed.contains(rec.fileName)
+            measure(rec) { [weak self] playable in
+                self?.tellAboutCutShort(rec.id, playable: playable, isAdopted: isAdopted)
+            }
         }
     }
+
+    /// Tells the user about a recording Ruled was closed in the middle of. One
+    /// that plays has its length now and isn't found again; one that doesn't
+    /// is measured each time the note opens, so it is only mentioned once.
+    private func tellAboutCutShort(_ id: UUID, playable: Bool, isAdopted: Bool) {
+        guard let rec = recordings.first(where: { $0.id == id }) else { return }
+        let line: String
+        if playable {
+            guard !isAdopted else { return }
+            line = "“\(rec.title)” was cut short when Ruled closed. The \(rec.formattedDuration) recorded by then is saved."
+        } else {
+            let key = "audio.toldUnplayable"
+            var told = UserDefaults.standard.stringArray(forKey: key) ?? []
+            guard !told.contains(rec.fileName) else { return }
+            told.append(rec.fileName)
+            UserDefaults.standard.set(told, forKey: key)
+            line = "“\(rec.title)” was cut short when Ruled closed and can’t be played. Its file is kept."
+        }
+        cutShortLines.append(line)
+        notice = cutShortLines.joined(separator: " ")
+    }
+    private var cutShortLines: [String] = []
 
     /// Reads the real duration off the main thread; marks files that can't play.
     /// `completion` (main thread) says whether the file plays and has audio.
@@ -318,14 +346,11 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         }
         let id = rec.id
         Task { [weak self] in
-            let asset = AVURLAsset(url: url)
-            let playable = (try? await asset.load(.isPlayable)) ?? false
-            let seconds = playable ? ((try? await asset.load(.duration))?.seconds ?? 0) : 0
+            let seconds = await RecordingFile.playableDuration(of: url)
             await MainActor.run {
                 guard let self, id != self.activeRecordingID else { return }
-                let good = playable && seconds.isFinite && seconds > 0
-                defer { completion?(good) }
-                if good {
+                defer { completion?(seconds != nil) }
+                if let seconds {
                     self.unplayableIDs.remove(id)
                     if let i = self.recordings.firstIndex(where: { $0.id == id }) {
                         self.recordings[i].duration = seconds
@@ -419,15 +444,10 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
 
         let folder = store.audioFolderURL(for: noteID)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let fileName = "\(UUID().uuidString).m4a"
+        // The extension decides the container the recorder writes.
+        let fileName = "\(UUID().uuidString).\(RecordingFile.newFileExtension)"
         let url = folder.appendingPathComponent(fileName)
 
-        // NOTE: an .m4a only becomes playable when the recorder finishes it (the
-        // index is written last), so a jetsam kill mid-recording leaves a file
-        // that shows as "interrupted and can't be played". Switching new
-        // recordings to a crash-tolerant container (linear-PCM .caf, or
-        // segments every N minutes) needs testing on a device under memory
-        // pressure; existing .m4a files must keep playing either way.
         let settings: [String: Any] = [
             AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
             AVSampleRateKey: 44100.0,
@@ -443,6 +463,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
                 return false
             }
             recorder = rec
+            watch = RecordingWatch(url: url) { [weak self, weak rec] in self?.recordingStalled(rec) }
             activeFileName = fileName
             notice = nil
             let entry = AudioRecording(title: title ?? nextRecordingTitle(), fileName: fileName,
@@ -467,6 +488,16 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         }
     }
 
+    /// The file being recorded has stopped growing.
+    private func recordingStalled(_ stalled: AVAudioRecorder?) {
+        guard isRecording, !isPaused, let recorder, recorder === stalled else { return }
+        if recorder.isRecording {
+            notice = "New audio isn’t being saved. This iPad’s storage may be full."
+        } else {
+            stopRecordingUnexpectedly("Recording stopped.")
+        }
+    }
+
     /// `onMeasured` is called with whether the finished file plays, once its
     /// real length has been read back (that length replaces the live count,
     /// which can be stale after time in the background or an interruption).
@@ -478,6 +509,8 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         recorder.delegate = nil
         recorder.stop()
         self.recorder = nil
+        watch?.stop()
+        watch = nil
         activeFileName = nil
         isRecording = false
         isPaused = false
@@ -522,7 +555,9 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
             player = p
             playingID = recording.id
             isPlaybackPaused = false
-            playbackDuration = max(p.duration, recording.duration)
+            // The player only estimates a stream's length, by a few per cent.
+            playbackDuration = RecordingFile.isStream(url) && recording.duration > 0
+                ? recording.duration : max(p.duration, recording.duration)
             playbackTime = 0
             startTimer()
         } catch {
@@ -532,7 +567,9 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
 
     func seek(to time: TimeInterval) {
         guard let player else { return }
-        player.currentTime = min(max(0, time), player.duration)
+        // A stream asked for its very end starts over instead.
+        let last = player.url.map(RecordingFile.isStream) == true ? playbackDuration - 0.2 : player.duration
+        player.currentTime = max(0, min(time, last))
         playbackTime = player.currentTime
     }
 
