@@ -38,9 +38,15 @@ enum NoteLayer: String, CaseIterable, Hashable {
 ///       Tapes/<id>.json         optional Active Recall study tape strips per note
 ///       Audio/<id>/             optional lecture/voice recordings per note
 ///       Thumbnails/<id>.png     first-page preview for the library grid
+///       recently-deleted.json   deleted folders + notes, once there are any
 final class LibraryStore: ObservableObject {
     @Published private(set) var index = LibraryIndex() {
         didSet { refreshNoteIDs() }
+    }
+    /// What was deleted and can still be restored, newest first, along with
+    /// anything still being deleted for good (see `recentlyDeleted`).
+    @Published private(set) var deletedEntries: [DeletedEntry] = [] {
+        didSet { refreshDeletedIDs() }
     }
     /// Bumped whenever a note's thumbnail file is rewritten.
     @Published private(set) var thumbnailVersions: [UUID: Int] = [:]
@@ -119,6 +125,7 @@ final class LibraryStore: ObservableObject {
         }
         load()
         refreshNoteIDs()
+        loadDeletedList()
         let loaded = index
         libraryFile.withLock { $0.index = loaded }
         finishInterruptedSaves()
@@ -127,6 +134,11 @@ final class LibraryStore: ObservableObject {
                 self?.quarantineOrphanedFiles()
             }
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in self?.tidyRecentlyDeleted() }
+        observers.append(NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification,
+                                                                object: nil, queue: .main) { [weak self] _ in
+            self?.tidyRecentlyDeleted()
+        })
         // Saves that failed are tried once more before the app may be
         // suspended, and when it is back (there may be room by then).
         for name in [UIApplication.didEnterBackgroundNotification, UIApplication.willEnterForegroundNotification] {
@@ -497,14 +509,10 @@ final class LibraryStore: ObservableObject {
         persist()
     }
 
-    /// Deletes the folder, every subfolder and every note inside them.
+    /// Moves the folder, every subfolder and every note inside them to
+    /// Recently Deleted.
     func deleteFolder(_ id: UUID) {
-        let ids = descendantFolderIDs(of: id).union([id])
-        let doomed = index.notes.filter { $0.folderID.map(ids.contains) ?? false }.map(\.id)
-        index.folders.removeAll { ids.contains($0.id) }
-        index.notes.removeAll { doomed.contains($0.id) }
-        persist()
-        removeFiles(for: doomed)
+        deleteItems(notes: [], folders: [id])
     }
 
     // MARK: Notes
@@ -554,10 +562,9 @@ final class LibraryStore: ObservableObject {
         persist()
     }
 
+    /// Moves the note to Recently Deleted.
     func deleteNote(_ id: UUID) {
-        index.notes.removeAll { $0.id == id }
-        persist()
-        removeFiles(for: [id])
+        deleteItems(notes: [id], folders: [])
     }
 
     /// Copies all files on disk BEFORE listing the duplicate note so opening it
@@ -680,18 +687,6 @@ final class LibraryStore: ObservableObject {
         let given = Set(noteIDs)
         let notes = index.notes.filter { given.contains($0.id) || ($0.folderID.map(folders.contains) ?? false) }
         return (Set(notes.map(\.id)), folders)
-    }
-
-    /// Deletes notes and folders (each with everything inside it) with one
-    /// save. Files go the way `deleteNote`'s do: after any duplicate or merge
-    /// already copying them.
-    func deleteItems(notes noteIDs: [UUID], folders folderIDs: [UUID]) {
-        let doomed = itemsToDelete(notes: noteIDs, folders: folderIDs)
-        guard !doomed.notes.isEmpty || !doomed.folders.isEmpty else { return }
-        index.folders.removeAll { doomed.folders.contains($0.id) }
-        index.notes.removeAll { doomed.notes.contains($0.id) }
-        persist()
-        if !doomed.notes.isEmpty { removeFiles(for: Array(doomed.notes)) }
     }
 
     // MARK: Merging
@@ -1514,7 +1509,11 @@ final class LibraryStore: ObservableObject {
             }
             let id = journal.note
             guard let i = index.notes.firstIndex(where: { $0.id == id }) else {
-                if loadedCleanly { try? fm.removeItem(at: journalURL(for: id)) } // the note was deleted
+                if deletedEntries.contains(where: { $0.notes.contains { $0.id == id } }) {
+                    finishInterruptedSave(ofDeletedNote: journal)
+                } else if loadedCleanly, !deletedIDs.withLock({ $0.isIncomplete }) {
+                    try? fm.removeItem(at: journalURL(for: id)) // the note was deleted for good
+                }
                 continue
             }
             do {
@@ -1552,6 +1551,36 @@ final class LibraryStore: ObservableObject {
                 failingParts[id] = rest.parts
                 scheduleSaveRetry()
             }
+        }
+    }
+
+    /// The same for a note that went to Recently Deleted during such a save,
+    /// so that it comes back whole. If this can't be done now, the journal
+    /// stays for the note's next save or the next launch.
+    private func finishInterruptedSave(ofDeletedNote journal: SaveJournal) {
+        do {
+            if let ink = journal.ink, try Self.fingerprint(of: drawingURL(for: journal.note)) != ink {
+                // The new ink never landed, so its pages don't fit either.
+                if let pages = journal.pages, let before = journal.pagesBefore {
+                    var entries = deletedEntries
+                    for i in entries.indices {
+                        for n in entries[i].notes.indices
+                        where entries[i].notes[n].id == journal.note && entries[i].notes[n].pages == pages {
+                            entries[i].notes[n].pages = before
+                        }
+                    }
+                    if entries != deletedEntries {
+                        try writeDeletedList(entries)
+                        deletedEntries = entries
+                    }
+                }
+                try FileManager.default.removeItem(at: journalURL(for: journal.note))
+                return
+            }
+            openJournals[journal.note] = journal
+            try finish(journal)
+        } catch {
+            logLine("Ruled: couldn't finish a deleted note's interrupted save yet (\(error))")
         }
     }
 
@@ -1950,10 +1979,36 @@ final class LibraryStore: ObservableObject {
         noteIDs.withLock { $0 = ids }
     }
 
-    /// Whether the note is in the library. Safe from any thread.
+    /// Whether the note is in the library or in Recently Deleted: a save still
+    /// on its way when a note is deleted lands, so restoring it loses nothing.
+    /// False once it is being deleted for good. Safe from any thread.
     private func noteExists(_ id: UUID) -> Bool {
-        noteIDs.withLock { $0.contains(id) }
+        noteIDs.withLock { $0.contains(id) } || deletedIDs.withLock { $0.restorable.contains(id) }
     }
+
+    /// Notes in `deletedEntries`, for other threads.
+    private struct DeletedIDs {
+        var all = Set<UUID>()
+        /// Not being deleted for good.
+        var restorable = Set<UUID>()
+        /// Some of recently-deleted.json couldn't be read, so it may hold notes not in `all`.
+        var isIncomplete = false
+    }
+    private let deletedIDs = OSAllocatedUnfairLock(initialState: DeletedIDs())
+
+    private func refreshDeletedIDs() {
+        let all = Set(deletedEntries.flatMap { $0.notes.map(\.id) })
+        let restorable = Set(deletedEntries.filter { !$0.purging }.flatMap { $0.notes.map(\.id) })
+        deletedIDs.withLock { ids in
+            ids.all = all
+            ids.restorable = restorable
+        }
+    }
+    /// Entries of recently-deleted.json this version couldn't read.
+    private var unreadableDeletedEntries: [JSONValue] = []
+    /// recently-deleted.json is there but couldn't be read or copied, so
+    /// nothing may be written over it, and so nothing can be deleted.
+    private var deletedListLocked = false
 
     /// Layers of a note whose files exist but couldn't be read this session
     /// (they loaded as empty). Saves to them are refused until the app is
@@ -2236,8 +2291,11 @@ final class LibraryStore: ObservableObject {
             NSLog("Ruled: leaving unlisted note files alone: an earlier library.json couldn't be read")
             return
         }
+        // Nor while Recently Deleted may hold notes that can't be told from orphans.
+        guard !deletedIDs.withLock({ $0.isIncomplete }),
+              !rootNames.contains(where: { $0.hasPrefix(Self.unreadableDeletedPrefix) }) else { return }
         func isOrphan(_ id: UUID) -> Bool {
-            !noteExists(id) && !creating.withLock { $0.contains(id) }
+            !noteExists(id) && !creating.withLock { $0.contains(id) } && !deletedIDs.withLock { $0.all.contains(id) }
         }
 
         var found: [UUID: [URL]] = [:]
@@ -2337,6 +2395,8 @@ final class LibraryStore: ObservableObject {
         index.folders[i].modified = Date()
     }
 
+    /// Removes everything kept for these notes. Only for `finishPurging`,
+    /// once library.json on disk no longer lists them.
     private func removeFiles(for ids: [UUID]) {
         NoteViewState.forget(ids)
         layerState.withLock { state in
@@ -2396,6 +2456,257 @@ final class LibraryStore: ObservableObject {
 /// crash.
 private func logLine(_ line: String) {
     NSLog("%@", line)
+}
+
+// MARK: - Recently Deleted
+
+// Two files change when something is deleted or restored, and the app can be
+// stopped between them. The rule that makes every such moment safe: what
+// library.json lists is in the library, whatever recently-deleted.json says.
+// So a delete writes recently-deleted.json first, a restore writes it last,
+// and a note's files are only ever removed while its entry says so.
+extension LibraryStore {
+    private var deletedListURL: URL { rootURL.appendingPathComponent("recently-deleted.json") }
+    fileprivate static let unreadableDeletedPrefix = "recently-deleted-unreadable-"
+
+    /// What can be restored, newest first.
+    var recentlyDeleted: [DeletedEntry] {
+        let listed = Set(index.notes.map(\.id)).union(index.folders.map(\.id))
+        return deletedEntries.filter { entry in
+            !entry.purging && entry.rootID.map { !listed.contains($0) } ?? false
+        }
+    }
+
+    /// Reads recently-deleted.json, if there is one. Writes nothing unless
+    /// the app was stopped halfway through a delete or a restore.
+    private func loadDeletedList() {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: deletedListURL.path) else { return }
+        let data: Data
+        do {
+            data = try Data(contentsOf: deletedListURL)
+        } catch {
+            NSLog("%@", "Ruled: recently-deleted.json could not be read (\(error))")
+            deletedListLocked = true
+            deletedIDs.withLock { $0.isIncomplete = true }
+            return
+        }
+        do {
+            let list = try JSONDecoder().decode(DeletedList.self, from: data)
+            unreadableDeletedEntries = list.unreadable
+            if !list.unreadable.isEmpty { deletedIDs.withLock { $0.isIncomplete = true } }
+            guard !libraryLoadFailed else {
+                deletedEntries = list.entries
+                return
+            }
+            let listed = Set(index.notes.map(\.id)).union(index.folders.map(\.id))
+            let entries = list.entries.flatMap { $0.without(listed: listed) }
+            deletedEntries = entries
+            if entries != list.entries { try? writeDeletedList(entries) }
+        } catch {
+            NSLog("%@", "Ruled: recently-deleted.json could not be read (\(error))")
+            deletedIDs.withLock { $0.isIncomplete = true }
+            let copy = rootURL.appendingPathComponent(Self.unreadableDeletedPrefix + Self.fingerprint(data) + ".json")
+            if !fm.fileExists(atPath: copy.path), (try? data.write(to: copy, options: .atomic)) == nil {
+                deletedListLocked = true
+            }
+        }
+    }
+
+    /// Writes recently-deleted.json, or removes it when there is nothing in
+    /// it. On the main thread, as a delete may only go on once it is written.
+    private func writeDeletedList(_ entries: [DeletedEntry]) throws {
+        guard !deletedListLocked else { throw CocoaError(.fileReadCorruptFile) }
+        guard !entries.isEmpty || !unreadableDeletedEntries.isEmpty else {
+            do {
+                try FileManager.default.removeItem(at: deletedListURL)
+            } catch where Self.isMissingFile(error) {}
+            return
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(DeletedList(entries: entries, unreadable: unreadableDeletedEntries))
+            .write(to: deletedListURL, options: .atomic)
+    }
+
+    /// Moves notes and folders (each with everything inside it) to Recently
+    /// Deleted. Deletes nothing, and returns false, if that can't be saved.
+    @discardableResult
+    func deleteItems(notes noteIDs: [UUID], folders folderIDs: [UUID]) -> Bool {
+        guard !libraryLoadFailed else { return false }
+        let doomed = itemsToDelete(notes: noteIDs, folders: folderIDs)
+        guard !doomed.notes.isEmpty || !doomed.folders.isEmpty else { return true }
+
+        // Never earlier than the last change made here: with a clock that is
+        // behind, its 30 days would be over as soon as the clock is put right.
+        let latest = (index.notes.map(\.modified) + index.folders.map(\.modified)).max() ?? .distantPast
+        let now = max(Date(), latest)
+        var entries: [DeletedEntry] = []
+        var taken = Set<UUID>()
+        func take(_ folder: Folder) {
+            let inside = descendantFolderIDs(of: folder.id).subtracting(taken).subtracting([folder.id])
+            let ids = inside.union([folder.id])
+            taken.formUnion(ids)
+            entries.append(DeletedEntry(deleted: now,
+                                        folders: [folder] + index.folders.filter { inside.contains($0.id) },
+                                        notes: index.notes.filter { $0.folderID.map(ids.contains) ?? false }))
+        }
+        // A folder inside another one that goes too comes back with that one.
+        let folders = index.folders.filter { doomed.folders.contains($0.id) }
+        for folder in folders where !(folder.parentID.map(doomed.folders.contains) ?? false) { take(folder) }
+        // Only damaged folders, each inside the other, are left by now.
+        for folder in folders where !taken.contains(folder.id) { take(folder) }
+        for note in index.notes where doomed.notes.contains(note.id) && !(note.folderID.map(taken.contains) ?? false) {
+            entries.append(DeletedEntry(deleted: now, notes: [note]))
+        }
+
+        // An entry of something restored a moment ago may still be around.
+        let kept = deletedEntries.flatMap { $0.without(listed: doomed.notes.union(doomed.folders)) }
+        do {
+            try writeDeletedList(entries + kept)
+        } catch {
+            reportSaveFailure(of: "change, so nothing was deleted", for: nil, error)
+            return false
+        }
+        deletedEntries = entries + kept
+        var updated = index
+        updated.folders.removeAll { doomed.folders.contains($0.id) }
+        updated.notes.removeAll { doomed.notes.contains($0.id) }
+        index = updated
+        persist()
+        return true
+    }
+
+    /// Puts entries of Recently Deleted back where they were, or at the top
+    /// level if the folder they were in is gone.
+    func restoreDeleted(_ ids: Set<UUID>) {
+        guard !libraryLoadFailed else { return }
+        let entries = recentlyDeleted.filter { ids.contains($0.id) }
+        guard !entries.isEmpty else { return }
+        var updated = index
+        // Every folder first, so a note goes back into a folder restored with it.
+        let folders = entries.flatMap(\.folders)
+        let known = Set((updated.folders + folders).map(\.id))
+        func home(_ id: UUID?) -> UUID? { id.flatMap { known.contains($0) ? $0 : nil } }
+        for var folder in folders {
+            folder.parentID = home(folder.parentID)
+            updated.folders.append(folder)
+        }
+        for var note in entries.flatMap(\.notes) {
+            note.folderID = home(note.folderID)
+            updated.notes.append(note)
+        }
+        index = updated
+        persist()
+        // The entries go only once library.json on disk has everything back.
+        let back = Set(folders.map(\.id) + entries.flatMap { $0.notes.map(\.id) })
+        enqueue { [self] in
+            guard let listed = listedOnDisk(), back.isSubset(of: listed) else { return }
+            DispatchQueue.main.async { [self] in
+                // Unless it was deleted again meanwhile.
+                let here = back.intersection(index.notes.map(\.id) + index.folders.map(\.id))
+                setDeletedEntries(deletedEntries.flatMap { $0.without(listed: here) })
+            }
+        }
+    }
+
+    /// Deletes entries of Recently Deleted for good, with their files.
+    func deleteForGood(_ ids: Set<UUID>) {
+        guard !libraryLoadFailed else { return }
+        let ids = Set(recentlyDeleted.map(\.id)).intersection(ids)
+        guard !ids.isEmpty else { return }
+        var entries = deletedEntries
+        for i in entries.indices where ids.contains(entries[i].id) { entries[i].purging = true }
+        do {
+            do {
+                try writeDeletedList(entries)
+            } catch {
+                // On a full disk, their thumbnails make the room this needs.
+                for note in entries.filter(\.purging).flatMap(\.notes) {
+                    try? FileManager.default.removeItem(at: thumbnailURL(for: note.id))
+                }
+                try writeDeletedList(entries)
+            }
+        } catch {
+            reportSaveFailure(of: "change, so nothing was deleted", for: nil, error)
+            return
+        }
+        deletedEntries = entries
+        finishPurging()
+    }
+
+    /// Removes the files of entries being deleted for good, then the entries.
+    /// Leaves an entry for later unless library.json was read back from disk
+    /// and doesn't list any of its notes.
+    private func finishPurging() {
+        guard !libraryLoadFailed, deletedEntries.contains(where: \.purging) else { return }
+        enqueue { [self] in
+            guard let listed = listedOnDisk() else { return }
+            DispatchQueue.main.async { [self] in
+                let entries = deletedEntries.filter { entry in
+                    entry.purging && entry.notes.allSatisfy { !listed.contains($0.id) && note($0.id) == nil }
+                }
+                guard !entries.isEmpty else { return }
+                let notes = entries.flatMap { $0.notes.map(\.id) }
+                let done = Set(entries.map(\.id))
+                removeFiles(for: notes)
+                beginWork()
+                workQueue.async { [self] in // after the files, which go this way too
+                    enqueue { [self] in
+                        removeUnreadableCopies(of: Set(notes))
+                        DispatchQueue.main.async { [self] in
+                            setDeletedEntries(deletedEntries.filter { !done.contains($0.id) })
+                        }
+                    }
+                    endWork()
+                }
+            }
+        }
+    }
+
+    /// Finishes what was being deleted for good, and starts on what has been
+    /// in Recently Deleted for its 30 days. Main thread.
+    private func tidyRecentlyDeleted() {
+        guard !libraryLoadFailed, !deletedEntries.isEmpty else { return }
+        var entries = deletedEntries
+        let now = Date()
+        for i in entries.indices where !entries[i].purging {
+            if entries[i].isOver(now: now) { entries[i].purging = true }
+        }
+        if entries != deletedEntries {
+            guard (try? writeDeletedList(entries)) != nil else { return }
+            deletedEntries = entries
+        }
+        finishPurging()
+    }
+
+    /// Drops entries that are done. If this can't be written they are still
+    /// in the file, where they do no harm: the next launch drops them.
+    private func setDeletedEntries(_ left: [DeletedEntry]) {
+        guard left != deletedEntries else { return }
+        deletedEntries = left
+        try? writeDeletedList(left)
+    }
+
+    /// The ids library.json lists right now, or nil if it can't be read in
+    /// full. Io queue only, so everything saved before is in it.
+    private func listedOnDisk() -> Set<UUID>? {
+        dispatchPrecondition(condition: .onQueue(ioQueue))
+        guard let data = try? Data(contentsOf: indexURL) else { return nil }
+        return (try? JSONDecoder().decode(ListedIDs.self, from: data))?.all
+    }
+
+    /// Removes the copies kept of these notes' files that couldn't be read
+    /// (`<note id>.<ext>.unreadable-…`).
+    private func removeUnreadableCopies(of ids: Set<UUID>) {
+        let fm = FileManager.default
+        for folder in [notesURL, stickiesURL, textBoxesURL, tapesURL] {
+            for name in (try? fm.contentsOfDirectory(atPath: folder.path)) ?? [] where name.contains(".unreadable-") {
+                guard let id = UUID(uuidString: String(name.prefix(36))), ids.contains(id) else { continue }
+                try? fm.removeItem(at: folder.appendingPathComponent(name))
+            }
+        }
+    }
 }
 
 /// Bounded in-memory cache for library thumbnails. Use `load(for:url:)`

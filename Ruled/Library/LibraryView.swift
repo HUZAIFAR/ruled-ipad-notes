@@ -315,6 +315,7 @@ struct FolderView: View {
     @State private var selecting = false
     @State private var selection: Set<UUID> = []
     @State private var bulkDelete: BulkDelete?
+    @State private var showRecentlyDeleted = false
 
     /// Merge mode: tapping a note adds it to (or takes it out of) the merge,
     /// and the notes merge in the order they were tapped.
@@ -559,6 +560,11 @@ struct FolderView: View {
             if folderID == nil, !merging, !selecting {
                 ToolbarItem(placement: .topBarLeading) {
                     Menu {
+                        Button { showRecentlyDeleted = true } label: {
+                            Label("Recently Deleted", systemImage: "trash")
+                        }
+                        .disabled(busy || store.libraryLoadFailed)
+                        Divider()
                         Link(destination: RuledLinks.privacyPolicy) {
                             Label("Privacy Policy", systemImage: "hand.raised")
                         }
@@ -691,7 +697,7 @@ struct FolderView: View {
             Button("Cancel", role: .cancel) { bulkDelete = nil }
             Button("Delete", role: .destructive) {
                 if let request = bulkDelete, !busy, !store.libraryLoadFailed {
-                    withAnimation(.snappy) { store.deleteItems(notes: request.notes, folders: request.folders) }
+                    withAnimation(.snappy) { _ = store.deleteItems(notes: request.notes, folders: request.folders) }
                     endSelecting()
                 }
                 bulkDelete = nil
@@ -699,6 +705,7 @@ struct FolderView: View {
         } message: {
             Text(bulkDelete?.message ?? "")
         }
+        .sheet(isPresented: $showRecentlyDeleted) { RecentlyDeletedView() }
         .sheet(item: $moveRequest) { request in
             MoveSheet(items: request.items) {
                 if selecting { endSelecting() }
@@ -822,15 +829,18 @@ struct FolderView: View {
             title = "Delete " + [Self.count(noteIDs.count, "note"), Self.count(folderIDs.count, "folder")]
                 .compactMap { $0 }.joined(separator: " and ") + "?"
         }
-        var message = ""
+        let subject: String
         if !folderIDs.isEmpty {
-            let folders = folderIDs.count == 1 ? "The folder is" : "The folders are"
             let it = folderIDs.count == 1 ? "it" : "them"
-            message = inside > 0
-                ? "\(folders) deleted with everything inside \(it) (\(Self.count(inside, "note") ?? "")). "
-                : "\(folders) deleted with any folders inside \(it). "
+            let folders = folderIDs.count == 1 ? "The folder" : "The folders"
+            subject = "\(folders) and everything inside \(it)"
+                + (inside > 0 ? " (\(Self.count(inside, "note") ?? ""))" : "")
+                + (noteIDs.isEmpty ? "" : ", and the selected notes,")
+        } else {
+            subject = noteIDs.count == 1 ? "The note" : "The notes"
         }
-        message += "This can’t be undone."
+        let goes = folderIDs.isEmpty && noteIDs.count == 1 ? "goes" : "go"
+        let message = "\(subject) \(goes) to Recently Deleted for \(DeletedEntry.daysKept) days."
         bulkDelete = BulkDelete(notes: noteIDs, folders: folderIDs, title: title, message: message)
     }
 
@@ -942,11 +952,9 @@ struct FolderView: View {
         switch deleteTarget {
         case .folder(let f):
             let count = store.noteCount(inTreeOf: f.id)
-            return count == 0
-                ? "This folder and its subfolders will be deleted."
-                : "This folder, its subfolders and \(count) note\(count == 1 ? "" : "s") inside will be deleted. This can't be undone."
+            return "The folder and everything inside it\(count == 0 ? "" : " (\(count) note\(count == 1 ? "" : "s"))") go to Recently Deleted for \(DeletedEntry.daysKept) days."
         case .note:
-            return "This note will be deleted. This can't be undone."
+            return "The note goes to Recently Deleted for \(DeletedEntry.daysKept) days."
         case nil:
             return ""
         }
