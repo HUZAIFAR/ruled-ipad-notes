@@ -281,8 +281,15 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     func pauseOrResumeRecording() {
         guard isRecording, let recorder else { return }
         if isPaused {
-            recorder.record()
-            isPaused = false
+            try? AVAudioSession.sharedInstance().setActive(true)
+            if recorder.record() {
+                isPaused = false
+            } else {
+                // The recorder can't carry on (the system took the audio
+                // session, or the file failed): keep what was recorded and
+                // say so, rather than showing a recording that isn't running.
+                stopRecordingUnexpectedly("Couldn’t resume recording.")
+            }
         } else {
             recorder.pause()
             isPaused = true
