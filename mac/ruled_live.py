@@ -1099,7 +1099,11 @@ class Library:
             if previous and previous != session_id:
                 old = self._find_session_link(previous)
                 if old and self._link_target(os.path.join(self.sessions, old)) == name:
-                    self._remove_link(os.path.join(self.sessions, old))
+                    other = self._latest_note(previous, note_id)
+                    if other:
+                        self._point(os.path.join(self.sessions, old), other)
+                    else:
+                        self._remove_link(os.path.join(self.sessions, old))
             link_name = self._session_link(session_id, note["sessionTitle"])
             state["sessionId"] = session_id
 
@@ -1151,6 +1155,27 @@ class Library:
             self._point(os.path.join(self.sessions, link_name), name)
             self._write_index()
             return missing
+
+    def _latest_note(self, session_id, leaving):
+        """The folder of the note last heard from among those shared with a session,
+        leaving one out. One that stopped being shared only if there's no other."""
+        best = None
+        for entry in os.listdir(self.states):
+            note_id = entry[:-5]
+            if not entry.endswith(".json") or note_id == leaving:
+                continue
+            state = self._load_state(note_id)
+            if state["sessionId"] != session_id or not state["folder"]:
+                continue
+            try:
+                with open(os.path.join(self.notes, state["folder"], "note.json"), "rb") as handle:
+                    note = json.load(handle)
+                rank = (note.get("ipadState") != "stopped", str(note.get("receivedAt")), state["folder"])
+            except (OSError, ValueError, RecursionError, AttributeError):
+                continue
+            if best is None or rank > best:
+                best = rank
+        return best[2] if best else None
 
     # sessions/<title> [<id8>] are links to note folders.
 
