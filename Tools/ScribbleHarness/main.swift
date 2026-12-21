@@ -268,6 +268,9 @@ struct Scene {
     /// scribbles that look like filling a shape in. Erasing anything other
     /// than `expect` still fails.
     var missOK = false
+    /// Sized in drawing points rather than screen points: writing of one size
+    /// on the page, scribbled on at whatever zoom the page is shown.
+    var onPage = false
     var category = ""
 }
 
@@ -980,6 +983,52 @@ func scenes(seed: UInt64) -> [Scene] {
     add(Scene(name: "(trade-off) retry over a declined scribble", ink: twoWords + [Ink(pts: handScribble(5, wordRect, &rng))],
               candidate: handScribble(rng.int(8...10), wordRect.insetBy(dx: -2, dy: -2), &rng, overshoot: 1, jitter: 3),
               expect: []))
+
+    // MARK: Dots and small marks just past where the scribble turns
+    category = "beside"
+    /// Where `pts` turns farthest right among the turns in the middle of its height.
+    func rightTurn(_ pts: [CGPoint]) -> CGPoint {
+        let box = boundingBox(pts)
+        let middle = pts.filter { $0.y > box.minY + 0.25 * box.height && $0.y < box.maxY - 0.15 * box.height }
+        return middle.max { $0.x < $1.x } ?? pts[0]
+    }
+    for onPage in [false, true] {
+        let on = onPage ? ", sized on the page" : ""
+        /// A scribble over the word and a small mark `gap` past its right turn.
+        func beside(_ name: String, _ mark: [Template], over letters: [(Template, CGFloat)] = HELLO, size: CGFloat = xh,
+                    missOK: Bool = false) {
+            let (ink, wEnd) = word(letters, x: 100, y: 1300, size: size)
+            let scribble = handScribble(rng.int(7...10), CGRect(x: 99, y: 1300 - 0.6 * size, width: wEnd - 98, height: 1.65 * size),
+                                        &rng, overshoot: 0.5, jitter: 2)
+            var turn = rightTurn(scribble)
+            // A tall mark is beside every turn, not just the middle one.
+            if mark.count > 1 || boundingBox(place(mark[0], x: 0, y: 0, size: size)).height > 2 { turn.x = boundingBox(scribble).maxX }
+            let gap = rng.between(0.5, 1.5)
+            let marks = mark.map { t in
+                Ink(pts: t.map { CGPoint(x: turn.x + gap + $0.0 * size, y: turn.y + $0.1 * size) })
+            }
+            add(Scene(name: "SCRIBBLE beside " + name + on, ink: ink + marks, candidate: scribble,
+                      expect: Set(ink.indices), missOK: missOK || onPage, onPage: onPage))
+        }
+        beside("a period", [[(0, 0), (0.04, 0.03)]])
+        beside("the next word's i-dot", [[(0.02, 0), (0.08, 0.05)], [(0.05, 0.45), (0.05, 1.4), (0.2, 1.3)]])
+        beside("a decimal point", [[(0, 0), (0.03, 0.04)]], over: [(TWO, 0.8)], missOK: true)
+        beside("a narrow i", [[(0, -0.45), (0.02, 0.45)], [(0.02, -0.8), (0.05, -0.77)]])
+        beside("a comma", [[(0.08, 0), (0.1, 0.12), (0, 0.35)]])
+        beside("a minus sign", [[(0, 0), (0.5, 0.02)]])
+        beside("the next word's l", [[(0.05, -1.1), (0, 0.9)]])
+        do {
+            // One turn runs a little way over the next word's i.
+            let (ink, wEnd) = word(HELLO, x: 100, y: 1350)
+            var scribble = sweeps(rng.int(7...9), x0: 97, x1: wEnd + 1.5, y0: 1350 - 0.6 * xh, y1: 1350 + 1.05 * xh)
+            scribble[3].x += rng.between(3, 5)
+            add(Scene(name: "SCRIBBLE with one turn over the next word's i" + on,
+                      ink: ink + [Ink(pts: [CGPoint(x: wEnd + 3, y: 1350), CGPoint(x: wEnd + 3, y: 1350 + xh)])],
+                      candidate: roundCorners(scribble, radius: 1.5), expect: Set(ink.indices), missOK: onPage, onPage: onPage))
+        }
+        beside("a colon", [[(0, -0.2), (0.04, -0.17)], [(0, 0.25), (0.04, 0.28)]])
+    }
+
     return list
 }
 
@@ -995,17 +1044,18 @@ var sampleStep: CGFloat = 1
 /// `ScribbleCore.maxTargetPoints`); the scribble keeps `sampleStep`.
 var appSampling = false
 
-func drawing(_ pts: [CGPoint], zoom z: CGFloat, step: CGFloat, _ rng: inout Rng) -> [CGPoint] {
-    resample(pts, step: step).map { CGPoint(x: ($0.x + rng.signed() * 0.3) / z, y: ($0.y + rng.signed() * 0.3) / z) }
+func drawing(_ pts: [CGPoint], zoom z: CGFloat, step: CGFloat, onPage: Bool = false, _ rng: inout Rng) -> [CGPoint] {
+    let onScreen = onPage ? pts.map { CGPoint(x: $0.x * z, y: $0.y * z) } : pts
+    return resample(onScreen, step: step).map { CGPoint(x: ($0.x + rng.signed() * 0.3) / z, y: ($0.y + rng.signed() * 0.3) / z) }
 }
 
 func targets(of scene: Scene, zoom z: CGFloat, step: CGFloat, _ rng: inout Rng) -> [ScribbleTarget] {
     scene.ink.enumerated().map { i, ink -> ScribbleTarget in
         // Jitter at the hand's scale (about a point) either way.
         let pts = appSampling
-            ? ScribbleCore.downsample(resample(drawing(ink.pts, zoom: z, step: 1, &rng), step: ScribbleCore.targetSpacing / z),
+            ? ScribbleCore.downsample(resample(drawing(ink.pts, zoom: z, step: 1, onPage: scene.onPage, &rng), step: ScribbleCore.targetSpacing / z),
                                       maxCount: ScribbleCore.maxTargetPoints)
-            : drawing(ink.pts, zoom: z, step: min(step, ScribbleCore.targetSpacing), &rng)
+            : drawing(ink.pts, zoom: z, step: min(step, ScribbleCore.targetSpacing), onPage: scene.onPage, &rng)
         let box = ScribbleCore.boundingBox(of: pts).insetBy(dx: -ink.width / 2, dy: -ink.width / 2)
         return ScribbleTarget(index: i, points: pts, bounds: box, isHighlighter: ink.highlighter)
     }
@@ -1013,7 +1063,7 @@ func targets(of scene: Scene, zoom z: CGFloat, step: CGFloat, _ rng: inout Rng) 
 
 func run(_ scene: Scene, zoom z: CGFloat, seed: UInt64) -> Set<Int>? {
     var rng = Rng(state: seed)
-    let raw = drawing(scene.candidate, zoom: z, step: sampleStep, &rng)
+    let raw = drawing(scene.candidate, zoom: z, step: sampleStep, onPage: scene.onPage, &rng)
     if scene.candidateIsHighlighter { return nil } // the adaptor refuses highlighter scribbles
     guard let shape = ScribbleCore.shape(of: raw, zoomScale: z) else { return nil }
     let nearby = targets(of: scene, zoom: z, step: sampleStep, &rng).filter { $0.bounds.intersects(shape.context) }
@@ -1049,9 +1099,17 @@ for (step, likeTheApp) in [(CGFloat(1), false), (3, false), (6, false), (1, true
                 // Samples farther apart than a third of the scribble's width
                 // can't show its sweeps: a miss there is reported, not failed.
                 let box = ScribbleCore.boundingBox(of: variant.candidate)
-                let undersampled = sampleStep * 3 > min(box.width, box.height)
+                let undersampled = sampleStep * 3 > min(box.width, box.height) * (variant.onPage ? z : 1)
                 if result.isEmpty, variant.missOK || (undersampled && !variant.expect.isEmpty) {
                     if !variant.missOK { undersampledMisses.insert(scene.name) }
+                    cell = "miss"
+                    missed.insert(scene.name)
+                    continue
+                }
+                // Nor can samples 6 points apart show how close it came to a
+                // small mark at its edge: leaving one behind is reported too.
+                if sampleStep >= 6, !result.isEmpty, result.isStrictSubset(of: variant.expect) {
+                    undersampledMisses.insert(scene.name)
                     cell = "miss"
                     missed.insert(scene.name)
                     continue
@@ -1099,7 +1157,7 @@ if ProcessInfo.processInfo.environment["MARGINS"] != nil {
         for (s, seed) in seeds.enumerated() {
             let variant = sceneSets[s][j]
             var rng = Rng(state: seed &+ 2 &* 977)
-            let raw = drawing(variant.candidate, zoom: 1, step: 1, &rng)
+            let raw = drawing(variant.candidate, zoom: 1, step: 1, onPage: variant.onPage, &rng)
             guard !variant.candidateIsHighlighter, let shape = ScribbleCore.shape(of: raw, zoomScale: 1) else {
                 print(scene.name.padding(toLength: 56, withPad: " ", startingAt: 0) + " \(seed)    no"); continue
             }
@@ -1140,7 +1198,7 @@ if let name = ProcessInfo.processInfo.environment["DEBUG_SCENE"], let j = all.fi
     for (k, z) in zooms.enumerated() { for (s, seed) in seeds.enumerated() where only == nil || only == s + 1 {
         let scene = sceneSets[s][j]
         var rng = Rng(state: seed &+ UInt64(k) &* 977)
-        let raw = drawing(scene.candidate, zoom: z, step: step, &rng)
+        let raw = drawing(scene.candidate, zoom: z, step: step, onPage: scene.onPage, &rng)
         let pts = ScribbleCore.downsample(ScribbleCore.simplify(raw, minStep: 1.5 / z), maxCount: 300)
         let box = ScribbleCore.boundingBox(of: pts)
         let xs = pts.map(\.x), ys = pts.map(\.y)

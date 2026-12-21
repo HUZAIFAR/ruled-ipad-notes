@@ -531,10 +531,11 @@ struct ScribbleTarget {
 ///
 /// A stroke is a candidate if it is no bigger than the scribble, mostly
 /// (60%) under the ground the sweeps went over (the hull of each two
-/// successive sweeps) and crossed at least twice. Dots wholly under it, and
-/// strokes wholly under it among the crossed ones but running with the
-/// sweeps (a t's bar, the stroke across 大), go with the rest. It then
-/// erases nothing at all when:
+/// successive sweeps) and crossed at least three times, or twice if wholly
+/// inside. Dots wholly inside go with the rest, and so do strokes that run
+/// with the sweeps (a t's bar, the stroke across 大) and dots at its edge, if
+/// they sit among the crossed ones: a mark it only turned beside (a period, a
+/// decimal point, the next word's i) stays. It then erases nothing at all when:
 /// - more than 20 strokes would go, or 150 strokes are under it (a page or
 ///   a paragraph is not a mistake);
 /// - a crossed stroke is shading: shaped like a scribble with 4 reversals
@@ -576,6 +577,10 @@ enum ScribbleCore {
             let pad = max(ScribbleCore.contextPadding / zoomScale, 0.25 * max(bounds.width, bounds.height))
             return bounds.insetBy(dx: -pad, dy: -pad)
         }
+
+        /// Where `p` is along its sweeps.
+        func along(_ p: CGPoint) -> CGFloat { p.x * axis.x + p.y * axis.y }
+        func across(_ p: CGPoint) -> CGFloat { p.y * axis.x - p.x * axis.y }
 
         /// Under the ground its sweeps went over, or within `padding` of it.
         func covers(_ p: CGPoint, padding: CGFloat) -> Bool {
@@ -630,9 +635,14 @@ enum ScribbleCore {
     /// screen points, at most `maxTargetPoints` of them.
     static let targetSpacing: CGFloat = 2
     static let maxTargetPoints = 400
-    /// Screen points.
+    // Lengths from here on are in screen points.
+    /// How far past the ground it swept a stroke still counts as under it.
     static let padding: CGFloat = 3
     static let contextPadding: CGFloat = 12
+    /// How far a hand's jitter puts a stroke past the end of the others.
+    static let slack: CGFloat = 0.5
+    /// The same as `padding` for a dot past the top or bottom of what it crossed.
+    static let dotPadding: CGFloat = 1
     static let ringMargin: CGFloat = 3
     static let minLength: CGFloat = 8
     static let minWidth: CGFloat = 6
@@ -737,26 +747,35 @@ enum ScribbleCore {
             let under = pts.filter { shape.covers($0, padding: pad) }.count
             guard Double(under) >= minUnderFraction * Double(pts.count) else { continue }
 
-            if max(size.width, size.height) * z <= dotSize {
-                // A dot: too small to cross; erased with the rest when wholly
-                // under the scribble, inside the ground it swept or passed twice.
-                if under == pts.count,
-                   pts.allSatisfy({ shape.covers($0, padding: 0) }) || passes(near: target.bounds, by: shape.points, within: pad) >= 2 {
-                    dots.append(target)
-                }
-            } else if crossings(shape.points, pts, atLeast: minCrossings) >= minCrossings {
+            let isDot = max(size.width, size.height) * z <= dotSize
+            let isInside = pts.allSatisfy { shape.covers($0, padding: 0) }
+            // Two crossings can be a single turn that ran over the next
+            // letter, so they count only for a stroke wholly inside.
+            let isCrossed = crossings(shape.points, pts, atLeast: minCrossings + 1) >= (isInside ? minCrossings : minCrossings + 1)
+            if isCrossed, !isDot {
                 crossed.append(target)
-            } else if under == pts.count {
+            } else if isDot, isCrossed || isInside {
+                dots.append(target)
+            } else if isDot || under == pts.count {
                 loose.append(target)
             }
             // A page or a paragraph is never a mistake to scribble out.
             if crossed.count + dots.count + loose.count > maxErased { return nil }
         }
         guard !crossed.isEmpty else { return nil }
-        // Strokes wholly under it but running with its sweeps (a t's bar, the
-        // stroke across 大) go with the crossed ones they sit among.
-        let among = crossed.reduce(CGRect.null) { $0.union(boundingBox(of: $1.points)) }.insetBy(dx: -pad, dy: -pad)
-        let erased = crossed + dots + loose.filter { among.contains(boundingBox(of: $0.points)) }
+        // Strokes running with its sweeps (a t's bar, the stroke across 大)
+        // and dots at its edge (an i's) go with the crossed ones they sit
+        // among. Past the end of those is something else that it turned
+        // beside: a period, a decimal point, the next word's i. A dot above
+        // or below them all must touch it, as other lines have dots too.
+        let ends = crossed.flatMap(\.points).map { shape.along($0) }, sides = crossed.flatMap(\.points).map { shape.across($0) }
+        let among = ((ends.min() ?? 0) - slack / z)...((ends.max() ?? 0) + slack / z), between = (sides.min() ?? 0)...(sides.max() ?? 0)
+        let erased = crossed + dots + loose.filter {
+            let box = boundingBox(of: $0.points), middle = CGPoint(x: box.midX, y: box.midY)
+            return among.contains(shape.along(middle))
+                && (max(box.width, box.height) * z > dotSize || between.contains(shape.across(middle))
+                    || $0.points.allSatisfy { shape.covers($0, padding: dotPadding / z) })
+        }
 
         // Shading over earlier shading, not scratching it out.
         if crossed.contains(where: { isShading($0, zoomScale: z) }) { return nil }
@@ -785,9 +804,6 @@ enum ScribbleCore {
     /// How much of the scribble's extent along its sweeps, and across them,
     /// the strokes' ink spans (0 to 1 each).
     static func coverage(of strokes: [ScribbleTarget], under shape: Shape) -> (along: CGFloat, across: CGFloat) {
-        let ux = shape.axis.x, uy = shape.axis.y
-        func along(_ p: CGPoint) -> CGFloat { p.x * ux + p.y * uy }
-        func across(_ p: CGPoint) -> CGFloat { -p.x * uy + p.y * ux }
         var alongSpans: [(CGFloat, CGFloat)] = [], acrossSpans: [(CGFloat, CGFloat)] = []
         for stroke in strokes {
             let pts = stroke.points
@@ -797,11 +813,11 @@ enum ScribbleCore {
             let grow = max(inkPadding / shape.zoomScale, halfWidth)
             for i in 0..<pts.count {
                 let a = pts[i], b = pts[i > 0 ? i - 1 : i]
-                alongSpans.append((min(along(a), along(b)) - grow, max(along(a), along(b)) + grow))
-                acrossSpans.append((min(across(a), across(b)) - grow, max(across(a), across(b)) + grow))
+                alongSpans.append((min(shape.along(a), shape.along(b)) - grow, max(shape.along(a), shape.along(b)) + grow))
+                acrossSpans.append((min(shape.across(a), shape.across(b)) - grow, max(shape.across(a), shape.across(b)) + grow))
             }
         }
-        let sa = shape.points.map(along), sc = shape.points.map(across)
+        let sa = shape.points.map(shape.along), sc = shape.points.map(shape.across)
         // The spaces between words in a phrase count; the gap between two
         // things at its far ends (a box's sides) doesn't.
         return (coveredFraction(alongSpans, of: (sa.min() ?? 0, sa.max() ?? 0), bridging: coverageBridging),
@@ -1164,19 +1180,6 @@ enum ScribbleCore {
             }
         }
         return covered / width
-    }
-
-    /// How many separate times the scribble passes within `within` of `rect`.
-    static func passes(near rect: CGRect, by pts: [CGPoint], within: CGFloat) -> Int {
-        let zone = rect.insetBy(dx: -within, dy: -within)
-        var count = 0
-        var wasNear = false
-        for p in pts {
-            let near = zone.contains(p)
-            if near && !wasNear { count += 1 }
-            wasNear = near
-        }
-        return count
     }
 }
 
