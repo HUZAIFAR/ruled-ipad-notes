@@ -548,19 +548,38 @@ struct EditorToolbar: View {
 
     // MARK: Secondary Tools & Options Menu (•••)
 
+    /// A layer whose file couldn't be read, and that the user left as it is:
+    /// nothing new in it would be saved, so nothing new can be added.
+    private func isReadOnly(_ layer: NoteLayer) -> Bool {
+        model.unreadableLayers.contains(layer)
+    }
+
+    @ViewBuilder private func insertLabel(_ title: String, symbol: String, layer: NoteLayer) -> some View {
+        if isReadOnly(layer) {
+            Image(systemName: symbol)
+            Text(title)
+            Text("Couldn’t be read in this note")
+        } else {
+            Label(title, systemImage: symbol)
+        }
+    }
+
     private func moreMenu(pages: PageControls, tight: Bool = false) -> some View {
         Menu {
             // Insert
             Section("Insert") {
                 Button { model.canvas?.addTextBox() } label: {
-                    Label("Text Box", systemImage: "textbox")
+                    insertLabel("Text Box", symbol: "textbox", layer: .textBoxes)
                 }
+                .disabled(isReadOnly(.textBoxes))
                 Button { model.canvas?.pickImage() } label: {
-                    Label("Image from Photos", systemImage: "photo.badge.plus")
+                    insertLabel("Image from Photos", symbol: "photo.badge.plus", layer: .images)
                 }
+                .disabled(isReadOnly(.images))
                 Button { model.canvas?.addStickyNote() } label: {
-                    Label("Sticky Note", systemImage: "note.text.badge.plus")
+                    insertLabel("Sticky Note", symbol: "note.text.badge.plus", layer: .stickies)
                 }
+                .disabled(isReadOnly(.stickies))
                 Button { model.canvas?.selectAll() } label: {
                     Label("Select All Ink", systemImage: "checkmark.rectangle")
                 }
@@ -578,8 +597,9 @@ struct EditorToolbar: View {
                     show(\.tapesHidden)
                     model.tool = .tape
                 } label: {
-                    Label("Study Tape", systemImage: "rectangle.fill.on.rectangle.angled.fill")
+                    insertLabel("Study Tape", symbol: "rectangle.fill.on.rectangle.angled.fill", layer: .tapes)
                 }
+                .disabled(isReadOnly(.tapes))
                 if model.tapeCount > 0 {
                     Button { model.canvas?.coverAllTapes() } label: {
                         Label("Cover All Tape", systemImage: "eye.slash")
@@ -641,6 +661,7 @@ struct EditorToolbar: View {
                         } label: {
                             Text("New \(color.label) Note")
                         }
+                        .disabled(isReadOnly(.stickies))
                     }
                     Divider()
                     Button { model.canvas?.collapseAllStickies() } label: {
