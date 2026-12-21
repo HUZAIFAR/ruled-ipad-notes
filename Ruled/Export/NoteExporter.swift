@@ -190,8 +190,9 @@ enum NoteExporter {
     /// therefore written in chunks of a few pages, each through its own
     /// context with the background PDF opened afresh, and the chunks are then
     /// joined by copying their bytes (`PDFChunkMerger`). Memory stays flat
-    /// however many pages the note has. A note that fits in one chunk is
-    /// that one file, exactly as a single pass would write it.
+    /// however many pages the note has (except in the one-pass fallback
+    /// below). A note that fits in one chunk is that one file, exactly as a
+    /// single pass would write it.
     static func writePDF(drawing: PKDrawing, title: String, style: PaperStyle,
                          paperColor: PaperColor = .white,
                          pdfURL: URL? = nil, pdfPageMap: [Int?]? = nil,
@@ -221,10 +222,10 @@ enum NoteExporter {
         // Throws BackgroundUnavailable if the background can't be opened
         // again (moved, deleted or damaged since), rather than going on
         // with plain paper for the rest of the note.
-        func closeBackground() throws {
+        func closeBackground(reopenEvery: Int = .max) throws {
             guard let pdfURL, reader != nil else { return }
             reader = nil // let the document and the images it decoded go first
-            guard let opened = PDFBackdrop.PageReader(url: pdfURL, reopenEvery: .max) else {
+            guard let opened = PDFBackdrop.PageReader(url: pdfURL, reopenEvery: reopenEvery) else {
                 throw BackgroundUnavailable()
             }
             reader = opened
@@ -275,10 +276,17 @@ enum NoteExporter {
                 progress(pagesShare + (1 - pagesShare) * fraction)
             })
         } catch let error as PDFChunkMerger.Unsupported {
-            // Never expected (the chunks are CoreGraphics' own files), but an
-            // export that uses more memory beats no export: draw it in one go.
+            // Only for a chunk the merger doesn't understand (CoreGraphics
+            // isn't known to write one) or a join past 10 GB. The note is
+            // drawn again through one context (the chunks may be partly
+            // deleted already): an export that uses more memory beats no
+            // export. That context keeps every image it writes, so memory
+            // grows with the note; reopening the background every 10 pages
+            // at least lets go of the images the document decodes (a
+            // 150-page photo PDF peaked at 536 MB with one document, 158 MB
+            // this way).
             NSLog("NoteExporter: %@; writing the PDF in one pass", error.description)
-            try closeBackground()
+            try closeBackground(reopenEvery: 10)
             try writePages(0..<count, title: title, to: url, memoryBudget: nil,
                            cancellation: cancellation, draw: draw) { index in
                 progress(Double(index + 1) / Double(count))

@@ -12,9 +12,13 @@ import Foundation
 ///
 /// Only the simple files CoreGraphics writes are understood: one classic
 /// cross-reference table, no object or cross-reference streams, no
-/// incremental updates, no encryption. Anything else throws `Unsupported`
-/// before the destination is touched, and the caller draws the note the old
-/// way instead.
+/// incremental updates, no encryption. Anything else throws `Unsupported`,
+/// and the caller draws the note again in one pass instead. Most such files
+/// are caught while reading the parts' structure, before anything is
+/// written; an object that turns out unreadable while copying, or a join
+/// too big for the cross-reference table, throws after writing has begun:
+/// the destination is removed, and the parts copied so far are already
+/// gone (each part is deleted once copied).
 enum PDFChunkMerger {
     struct Unsupported: Error, CustomStringConvertible {
         let reason: String
