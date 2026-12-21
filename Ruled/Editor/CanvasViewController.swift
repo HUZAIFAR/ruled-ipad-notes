@@ -370,6 +370,11 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         LiveShareService.shared.detach(self)
     }
 
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        flushSave() // the canvas takes strokes while the note slides away
+    }
+
     /// Fits the page to a canvas of a new size: the window was resized, the
     /// device was turned or folded, or the toolbar took another row.
     private func relayout(for size: CGSize) {
@@ -1998,6 +2003,8 @@ extension CanvasViewController: PHPickerViewControllerDelegate {
                 guard let self else { return }
                 if let image {
                     self.insertImage(image)
+                    // The note may have been closed while the photo loaded.
+                    if self.viewIfLoaded?.window == nil { self.flushSave() }
                 } else {
                     self.model.showToast("Couldn't add that image")
                 }
