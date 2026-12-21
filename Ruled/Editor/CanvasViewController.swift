@@ -34,6 +34,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     /// Where the last stroke ended, in drawing coordinates.
     private var lastStrokeEnd: CGPoint?
     private var hasAppeared = false
+    /// From when the note has appeared until it starts to go away.
+    private var isOnScreen = false
     private var positionRestored = false
     /// The opening ink's measure is still on its way, and still wanted.
     private var isMeasuringOpeningInk = false
@@ -141,7 +143,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
     override var keyCommands: [UIKeyCommand]? {
         // While text is edited, ⌘Z belongs to the text.
-        guard isFirstResponder else { return nil }
+        guard isFirstResponder || canvasView.isFirstResponder else { return nil }
         let commands = [UIKeyCommand(input: "z", modifierFlags: .command, action: #selector(undoFromKeyboard)),
                         UIKeyCommand(input: "z", modifierFlags: [.command, .shift], action: #selector(redoFromKeyboard))]
         for command in commands { command.wantsPriorityOverSystemBehavior = true }
@@ -151,11 +153,12 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     @objc private func undoFromKeyboard() { undo() }
     @objc private func redoFromKeyboard() { redo() }
 
-    /// Becomes the first responder, unless text is being edited or something
-    /// is shown over the editor.
+    /// Becomes the first responder, unless text is being edited, something is
+    /// shown over the editor, or the canvas has the role (PencilKit's own
+    /// selection takes it, and undo reaches the note from there too).
     func claimKeyboard() {
-        guard !isFirstResponder, let window = view.window, presentedViewController == nil,
-              Self.focusedText(in: window) == nil else { return }
+        guard isOnScreen, !isFirstResponder, !canvasView.isFirstResponder, presentedViewController == nil,
+              let window = view.window, Self.focusedText(in: window) == nil else { return }
         becomeFirstResponder()
     }
 
@@ -341,6 +344,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         hasAppeared = true
+        isOnScreen = true
         // Again: PencilKit may only have added its selection view by now.
         FingerSelection.turnOff(in: canvasView)
         claimKeyboard()
@@ -360,6 +364,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        isOnScreen = false
+        resignFirstResponder()
         stickyOverlay.dismissKeyboard()
         textOverlay.dismissEditing()
         selection.cancelActiveDrag()
@@ -1864,6 +1870,10 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     }
 
     // MARK: Scrolling & zooming
+
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        claimKeyboard()
+    }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         refreshPaper()
