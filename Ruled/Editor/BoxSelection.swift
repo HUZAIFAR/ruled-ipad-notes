@@ -361,10 +361,14 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
     private func select(_ indices: [Int], in strokes: [PKStroke]) {
         guard !indices.isEmpty else { clear(); return }
         selectedIndices = indices
-        let union = indices.map { strokes[$0].renderBounds }.reduce(CGRect.null) { $0.union($1) }
-        selectionRect = union.insetBy(dx: -8, dy: -8)
+        selectionRect = Self.frame(around: indices.map { strokes[$0] })
         menu.setShowsKeepCircle(keepCircleAction != nil)
         layout()
+    }
+
+    /// The strokes' bounds plus 8 points of padding.
+    private static func frame(around strokes: [PKStroke]) -> CGRect {
+        strokes.map(\.renderBounds).reduce(CGRect.null) { $0.union($1) }.insetBy(dx: -8, dy: -8)
     }
 
     // MARK: Moving & Resizing
@@ -481,7 +485,9 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
 
         let count = rest.count
         selectedIndices = abs(scale - 1.0) < 0.01 ? selectedIndices : Array(count..<(count + scaled.count))
-        selectionRect = CGRect(x: rect.minX, y: rect.minY, width: rect.width * scale, height: rect.height * scale)
+        // From the ink itself: scaling the frame would scale its padding too,
+        // and the next resize would let the ink past the edge.
+        selectionRect = abs(scale - 1.0) < 0.01 ? rect : Self.frame(around: scaled)
         layout()
         retireSnapshot()
     }
