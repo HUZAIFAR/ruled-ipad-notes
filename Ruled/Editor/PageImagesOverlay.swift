@@ -141,10 +141,12 @@ final class PageImagesDisplayView: UIView {
         for old in items where !keep.contains(old.id) {
             cache.removeObject(forKey: old.id as NSUUID)
         }
+        // Images came or went: try again what failed before. Not while one is
+        // only dragged, or a missing file would be looked for on every frame.
+        if keep != Set(items.map(\.id)) { failures = [:] }
         items = newItems
         pendingImages = pendingImages.filter { keep.contains($0.key) }
         openedFiles = openedFiles.filter { keep.contains($0.key) }
-        failures = [:]  // retry anything that failed before (e.g. a file that was still being written)
         updateVisibleLayers()
     }
 
@@ -283,15 +285,15 @@ final class PageImagesDisplayView: UIView {
             if layer.frame != rect { layer.frame = rect }
 
             let needed = Self.pixelBucket(for: max(rect.width, rect.height) * screenScale)
-            if let entry = cache.object(forKey: item.id as NSUUID) {
+            // The cache may drop a bitmap that is on screen when they don't all
+            // fit; the layer still has it, so it isn't decoded over and over.
+            if let entry = cache.object(forKey: item.id as NSUUID) ?? layer.shown {
                 layer.show(entry)
                 if entry.pixelMax < needed && !entry.isFullResolution {
                     decodes.append((item, needed))
                 }
             } else {
-                // Evicted or not decoded yet: keep whatever the layer shows (or a
-                // placeholder) until the bitmap is ready.
-                decodes.append((item, max(needed, layer.shownPixelMax)))
+                decodes.append((item, needed))  // a placeholder shows until it's ready
             }
         }
 
@@ -389,7 +391,7 @@ final class PageImagesDisplayView: UIView {
         // so never ask again (otherwise every zoomed frame would re-decode).
         // A pending image holds exactly what the file will hold.
         let isFull = pixelMax < bucket
-        if let existing = cache.object(forKey: id as NSUUID),
+        if let existing = cache.object(forKey: id as NSUUID) ?? layers[id]?.shown,
            existing.pixelMax >= pixelMax, !(fromDisk && !existing.isFromDisk) {
             if isFull { existing.isFullResolution = true }
             return
@@ -414,7 +416,7 @@ final class PageImagesDisplayView: UIView {
                 return
             }
             if self.layers[id] != nil {
-                let shown = self.cache.object(forKey: id as NSUUID)?.pixelMax ?? 1024
+                let shown = (self.cache.object(forKey: id as NSUUID) ?? self.layers[id]?.shown)?.pixelMax ?? 1024
                 self.requestDecode(item, bucket: Self.pixelBucket(for: CGFloat(shown)), allowPending: false)
             } else {
                 self.pendingImages[id] = nil
@@ -473,8 +475,7 @@ private final class DecodedPageImage {
 
 /// One on-screen image. Implicit animations are off so scrolling never lags.
 private final class PageImageLayer: CALayer {
-    private(set) var shownPixelMax = 0
-    private weak var shown: DecodedPageImage?
+    private(set) var shown: DecodedPageImage?
 
     override init() {
         super.init()
@@ -494,7 +495,6 @@ private final class PageImageLayer: CALayer {
     func show(_ entry: DecodedPageImage) {
         guard shown !== entry else { return }
         shown = entry
-        shownPixelMax = entry.pixelMax
         contents = entry.image
         backgroundColor = nil
     }
@@ -505,7 +505,6 @@ private final class PageImageLayer: CALayer {
 
     func clear() {
         shown = nil
-        shownPixelMax = 0
         contents = nil
         backgroundColor = nil
     }
