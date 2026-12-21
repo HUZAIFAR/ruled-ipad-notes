@@ -48,35 +48,31 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         notice = nil
     }
 
-    /// Finalizes a recording the user didn't stop and tells them it ended.
+    /// Ends a recording the user didn't stop and tells them, and that Record
+    /// continues it: a promise that it continues by itself might not be kept.
     /// `finishedOK` is the recorder's own verdict when it has one. The notice
     /// starts out from that and is corrected once the file has been checked.
-    private func stopRecordingUnexpectedly(_ reason: String, finishedOK: Bool = true, suffix: String = "") {
+    private func stopRecordingUnexpectedly(_ reason: String, finishedOK: Bool = true) {
         guard isRecording else { return }
-        guard let fileName = activeFileName else {
-            endRecording()
-            notice = reason + suffix
-            return
+        let active = recordings.first(where: { $0.id == activeRecordingID })
+        let title = active?.title
+        func text(_ outcome: (String) -> String) -> String {
+            [reason, title.map(outcome), "Tap Record to continue."].compactMap { $0 }.joined(separator: " ")
         }
+        var shown = text { finishedOK ? "“\($0)” is saved." : "“\($0)” may be incomplete." }
         endRecording { [weak self] playable in
-            guard let self,
-                  let title = self.recordings.first(where: { $0.fileName == fileName })?.title else { return }
-            if self.isRecording {
-                // Already recording a new part: only a problem is worth saying.
-                if !playable {
-                    self.notice = "Recording resumed, but “\(title)” couldn’t be saved properly and may not play."
-                }
-                return
+            guard let self, let title else { return }
+            if playable {
+                if self.notice == shown { self.notice = text { "“\($0)” is saved." } }
+            } else if self.notice == shown {
+                self.notice = text { "“\($0)” couldn’t be saved properly and may not play." }
+            } else {
+                // Dismissed, or recording again: only the problem is news.
+                self.notice = "“\(title)” couldn’t be saved properly and may not play."
             }
-            self.notice = (playable ? "\(reason) “\(title)” was saved."
-                : "\(reason) “\(title)” couldn’t be saved properly and may not play.") + suffix
         }
-        if let title = recordings.first(where: { $0.fileName == fileName })?.title {
-            notice = (finishedOK ? "\(reason) “\(title)” was saved."
-                : "\(reason) “\(title)” may be incomplete.") + suffix
-        } else {
-            notice = reason + suffix
-        }
+        lecture?.cutShort = Date()
+        notice = shown
     }
 
     private var recorder: AVAudioRecorder?
@@ -91,12 +87,23 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         var parts = 0
         /// How long the parts already closed are.
         var closedDuration: TimeInterval = 0
+        /// When something other than the user ended it. Record carries on
+        /// with it for a while after.
+        var cutShort: Date?
     }
     private var lecture: Lecture?
-    /// Set when an interruption ended a recording the user hadn't paused, until
-    /// it resumes, fails to, or the user takes over.
-    private var resumeAfterInterruption = false
-    private var resumeAttempts = 0
+    /// How long after a lecture was cut short Record still continues it.
+    private static let continueWindow: TimeInterval = 60 * 60
+
+    /// When an interruption ended a recording that may resume by itself. Nil
+    /// once it has, or can't, or the user has done something else.
+    private var interruptedAt: Date?
+    /// The longest interruption after which the microphone comes back on
+    /// without a tap: later, the user may no longer expect it.
+    private static let resumeWindow: TimeInterval = 5 * 60
+    /// Keeps the app running for the end of a short interruption (a declined
+    /// call) while the iPad is locked.
+    private var resumeTask: UIBackgroundTaskIdentifier = .invalid
     private var player: AVAudioPlayer?
     private var timer: Timer?
     private var isRequestingPermission = false
@@ -124,71 +131,93 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
                        name: UIApplication.willTerminateNotification, object: nil)
     }
 
-    /// A call, Siri, an alarm or another app took the audio session: the system
-    /// has already paused the recorder, so finish the file cleanly (it stays
-    /// playable) and say so; pause playback where it is. When the interruption
-    /// ends and the system says to resume, recording continues in a new part.
     @objc private func handleInterruption(_ note: Notification) {
         guard let info = note.userInfo,
               let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
               let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
         let options = AVAudioSession.InterruptionOptions(
             rawValue: (info[AVAudioSessionInterruptionOptionKey] as? UInt) ?? 0)
+        let reason = (info[AVAudioSessionInterruptionReasonKey] as? UInt)
+            .flatMap(AVAudioSession.InterruptionReason.init(rawValue:)) ?? .default
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
             switch type {
-            case .began:
-                if self.isPaused {
-                    self.finishPart() // still paused, for the user to resume
-                } else if self.isRecording {
-                    self.stopRecordingUnexpectedly(
-                        "Recording interrupted by a call or another app.",
-                        suffix: " It will continue in a new part when the interruption ends.")
-                    self.resumeAfterInterruption = true
-                    self.resumeAttempts = 0
-                }
-                if self.playingID != nil { self.pausePlayback() }
-            case .ended:
-                guard self.resumeAfterInterruption else { return }
-                if options.contains(.shouldResume) {
-                    self.resumeRecordingAfterInterruption()
-                } else {
-                    self.resumeAfterInterruption = false
-                    self.notice = (self.notice ?? "Recording was interrupted.")
-                        .replacingOccurrences(of: " It will continue in a new part when the interruption ends.",
-                                              with: " Tap Record to continue.")
-                }
-            @unknown default:
-                break
+            case .began: self?.interruptionBegan(reason)
+            case .ended: self?.interruptionEnded(shouldResume: options.contains(.shouldResume))
+            @unknown default: break
             }
         }
     }
 
-    /// Starts the next part of the lecture an interruption cut short. Starting
-    /// can fail while the other audio is still winding down, so it retries once.
-    private func resumeRecordingAfterInterruption() {
-        guard resumeAfterInterruption, !isRecording, lecture != nil else {
-            resumeAfterInterruption = false
+    /// Something took the audio session, and the system has already paused the
+    /// recorder and the player. Playback stays where it is. A recording's file
+    /// is closed: one the user had paused stays paused, a running one ends.
+    private func interruptionBegan(_ reason: AVAudioSession.InterruptionReason) {
+        if playingID != nil { pausePlayback() }
+        guard isRecording else { return }
+        guard !isPaused else {
+            finishPart()
             return
         }
-        stopPlayback()
-        if startPart() {
-            resumeAfterInterruption = false
-            errorMessage = nil
-            let resumedNotice = "Recording resumed after an interruption."
-            notice = resumedNotice
-            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
-                if self?.notice == resumedNotice { self?.notice = nil }
-            }
-        } else if resumeAttempts < 2 {
-            resumeAttempts += 1
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-                self?.resumeRecordingAfterInterruption()
-            }
-        } else {
-            resumeAfterInterruption = false
-            notice = "Recording couldn’t resume after the interruption. Tap Record to continue."
+        switch reason {
+        case .builtInMicMuted:
+            stopRecordingUnexpectedly("Recording stopped: closing the cover turns the microphone off.")
+        case .routeDisconnected:
+            stopRecordingUnexpectedly("Recording stopped: the microphone was disconnected.")
+        default:
+            stopRecordingUnexpectedly("Recording was interrupted by a call or another app.")
         }
+        // Only a call, Siri, an alarm or another app's audio is something the
+        // recording can pick up after by itself.
+        guard reason == .default else { return }
+        interruptedAt = Date()
+        resumeTask = UIApplication.shared.beginBackgroundTask(withName: "Ruled resuming a recording") { [weak self] in
+            self?.endResumeTask()
+        }
+    }
+
+    private func interruptionEnded(shouldResume: Bool) {
+        guard let began = interruptedAt else { return }
+        guard shouldResume, (0...Self.resumeWindow).contains(Date().timeIntervalSince(began)) else {
+            cancelAutomaticResume()
+            return
+        }
+        resumeRecording(interruptedAt: began, attemptsLeft: 3)
+    }
+
+    /// Carries on with the lecture an interruption cut short, in a new part.
+    /// Starting can fail while the other audio is still winding down, so it is
+    /// tried a few times. If it never works, the notice already says to tap Record.
+    private func resumeRecording(interruptedAt began: Date, attemptsLeft: Int) {
+        guard interruptedAt == began, !isRecording, !isRequestingPermission else { return }
+        if startPart() {
+            cancelAutomaticResume()
+            let resumed = "Recording resumed after an interruption."
+            notice = resumed
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+                if self?.notice == resumed { self?.notice = nil }
+            }
+            return
+        }
+        errorMessage = nil // the user didn't ask for this attempt
+        guard attemptsLeft > 1 else {
+            cancelAutomaticResume()
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            self?.resumeRecording(interruptedAt: began, attemptsLeft: attemptsLeft - 1)
+        }
+    }
+
+    /// The microphone won't start by itself any more.
+    private func cancelAutomaticResume() {
+        interruptedAt = nil
+        endResumeTask()
+    }
+
+    private func endResumeTask() {
+        guard resumeTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(resumeTask)
+        resumeTask = .invalid
     }
 
     /// Headphones unplugged: recording carries on with the built-in mic;
@@ -236,7 +265,16 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
 
     @objc private func handleForeground(_ note: Notification) {
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.isRecording, !self.isPaused else { return }
+            guard let self else { return }
+            // Back in Ruled with a resume still pending: the end of the call
+            // may be reported just now, but don't surprise the user later.
+            if let began = self.interruptedAt {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                    guard let self, self.interruptedAt == began, !self.isRecording else { return }
+                    self.cancelAutomaticResume()
+                }
+            }
+            guard self.isRecording, !self.isPaused else { return }
             self.updateRecordingElapsed()
             self.startTimer()
         }
@@ -432,12 +470,13 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         }
         if !startPart() {
             stopRecordingUnexpectedly("Recording couldn’t resume. What was recorded before is saved.")
+            errorMessage = nil
         }
     }
 
     func startRecording() {
         guard !isRecording, !isRequestingPermission else { return }
-        resumeAfterInterruption = false
+        cancelAutomaticResume()
         errorMessage = nil
         isRequestingPermission = true
         AVAudioApplication.requestRecordPermission { [weak self] granted in
@@ -449,8 +488,13 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
                     return
                 }
                 self.stopPlayback()
-                self.lecture = Lecture(title: self.nextRecordingTitle())
-                self.startPart()
+                if let cutShort = self.lecture?.cutShort,
+                   (0...Self.continueWindow).contains(Date().timeIntervalSince(cutShort)) {
+                    self.startPart()
+                } else {
+                    self.lecture = Lecture(title: self.nextRecordingTitle())
+                    self.startPart()
+                }
             }
         }
     }
@@ -496,6 +540,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
             let entry = AudioRecording(title: part == 1 ? lecture.title : "\(lecture.title) (part \(part))",
                                        fileName: fileName, created: Date(), duration: 0)
             self.lecture?.parts = part
+            self.lecture?.cutShort = nil
             recordings.insert(entry, at: 0)
             activeRecordingID = entry.id
             store.saveAudioRecordings(recordings, for: noteID)
@@ -537,7 +582,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     /// `onMeasured` is as for `finishPart`.
     private func endRecording(onMeasured: ((Bool) -> Void)? = nil) {
         isRequestingPermission = false
-        resumeAfterInterruption = false  // an interruption's own stop sets it again afterwards
+        cancelAutomaticResume()  // an interruption's own stop allows it again afterwards
         guard isRecording else { return }
         isRecording = false
         isPaused = false
@@ -580,6 +625,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         if playingID != nil { stopPlayback() }
         // Never end a recording as a side effect of tapping Play.
         guard !isRecording else { return }
+        cancelAutomaticResume()
         errorMessage = nil
         guard let url = SafeFileName.url(in: store.audioFolderURL(for: noteID), recording.fileName) else {
             errorMessage = "Couldn’t play this recording."
@@ -626,6 +672,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
 
     func resumePlayback() {
         guard let player, playingID != nil, isPlaybackPaused, !isRecording else { return }
+        cancelAutomaticResume()
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
         try? AVAudioSession.sharedInstance().setActive(true)
         guard player.play() else {
