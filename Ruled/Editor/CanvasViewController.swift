@@ -760,7 +760,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         // 2. Scribble to Erase (pen only — highlighting back and forth must never erase ink!)
         if model.tool == .pen,
            model.scribbleToErase,
-           let hits = PenGestures.detectScribble(stroke: candidate, in: existing, zoomScale: zoomScale) {
+           let hits = PenGestures.detectScribble(stroke: candidate, in: existing, zoomScale: zoomScale, isCovered: tapeOverlay.isCovered) {
             guard let base = popUndoStep(of: candidate, strokeCount: strokeCount) else { return false }
             let baseStrokes = base.strokes
             // The indices were found in `existing`; erase only if they still
@@ -782,7 +782,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         // 3. Circle to Lasso (pen only)
         if model.tool == .pen,
            model.circleToLasso,
-           let match = PenGestures.detectLassoLoop(stroke: candidate, in: existing, zoomScale: zoomScale) {
+           let match = PenGestures.detectLassoLoop(stroke: candidate, in: existing, zoomScale: zoomScale, isCovered: tapeOverlay.isCovered) {
             guard popUndoStep(of: candidate, strokeCount: strokeCount) != nil else { return false }
             clearRedoStack() // or Redo would put the ring back as ink
             refreshKnownStrokeCount(force: true)

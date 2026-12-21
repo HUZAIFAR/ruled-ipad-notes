@@ -132,7 +132,10 @@ enum PenGestures {
     /// indices of the strokes in `existing` to erase. Conservative by design:
     /// erasing writing by mistake is far worse than a scribble that doesn't
     /// erase. The geometry lives in `ScribbleCore`, which is tested offline.
-    static func detectScribble(stroke candidate: PKStroke, in existing: [PKStroke], zoomScale: CGFloat = 1.0) -> [Int]? {
+    /// Strokes with any part under covering tape (`isCovered`, asked about
+    /// points of the drawing) are left alone: nobody can see them go.
+    static func detectScribble(stroke candidate: PKStroke, in existing: [PKStroke], zoomScale: CGFloat = 1.0,
+                               isCovered: (CGPoint) -> Bool = { _ in false }) -> [Int]? {
         guard !existing.isEmpty, candidate.ink.inkType != .marker else { return nil }
         let z = max(zoomScale, 0.25)
         // Points on the drawn curve about every screen point (a path's own
@@ -156,6 +159,7 @@ enum PenGestures {
                 // So much ink under one stroke is never a mistake to erase.
                 if underIt > ScribbleCore.maxNearby { return nil }
             }
+            if visibleSamples(of: stroke).contains(where: isCovered) { continue }
             let path = stroke.path, isMasked = stroke.mask != nil
             for range in isMasked ? stroke.maskedPathRanges : [0...CGFloat(max(path.count - 1, 0))] {
                 // Points on the curve every couple of screen points, so a long
@@ -198,8 +202,10 @@ enum PenGestures {
     }
 
     /// Detects a closed loop drawn around existing strokes (Circle to Lasso).
-    /// Returns nil for normal letters like "o", "0", or empty circles.
-    static func detectLassoLoop(stroke candidate: PKStroke, in existing: [PKStroke], zoomScale: CGFloat = 1.0) -> LassoMatch? {
+    /// Returns nil for normal letters like "o", "0", or empty circles. Leaves
+    /// out strokes under covering tape, like `detectScribble`.
+    static func detectLassoLoop(stroke candidate: PKStroke, in existing: [PKStroke], zoomScale: CGFloat = 1.0,
+                                isCovered: (CGPoint) -> Bool = { _ in false }) -> LassoMatch? {
         guard !existing.isEmpty else { return nil }
         let z = max(zoomScale, 0.25)
         let pts = points(of: candidate, minStep: 3.0 / z)
@@ -226,6 +232,7 @@ enum PenGestures {
         guard turn >= 4.2, turn <= 9.5 else { return nil }
 
         let enclosed = strokeIndices(inside: pts, in: existing, minimumFraction: 0.62)
+            .filter { !visibleSamples(of: existing[$0]).contains(where: isCovered) }
         guard !enclosed.isEmpty else { return nil }
         return LassoMatch(enclosedIndices: enclosed)
     }
