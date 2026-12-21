@@ -2266,6 +2266,21 @@ def private_dir(path):
     return path
 
 
+def state_folder(root):
+    """Where the state for a --dir of one's own is kept: beside it, since assistants
+    can be pointed at the folder itself. It used to be inside, and moves out once."""
+    parent, name = os.path.split(root)
+    beside = os.path.join(parent, ".%s-state" % name)
+    inside = os.path.join(root, ".ruled-live")
+    try:
+        if os.path.isdir(inside) and not os.path.lexists(beside):
+            os.rename(inside, beside)
+        return private_dir(beside)
+    except OSError as error:
+        log("Keeping private state in %s: %s" % (inside, error))
+        return private_dir(inside)
+
+
 def move_old_state(root, state_dir):
     """Older versions kept their state in ~/RuledLive/.ruled-live, where Claude can read.
     Keep the receiver id and note state; old keys are dropped (iPads connect again)."""
@@ -2345,8 +2360,8 @@ def run():
     is_default = same_place(root, default_root)
     if args.test_mode and is_default:
         parser.error("--test-mode only works with a separate --dir")
-    state_dir = private_dir(os.path.realpath(os.path.expanduser(DEFAULT_STATE)) if is_default
-                            else os.path.join(root, ".ruled-live"))
+    state_dir = (private_dir(os.path.realpath(os.path.expanduser(DEFAULT_STATE))) if is_default
+                 else state_folder(root))
 
     devices = Devices(os.path.join(state_dir, "devices.json"))
     code = SecurityCode(os.path.join(state_dir, "code.json"))
