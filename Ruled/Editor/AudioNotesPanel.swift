@@ -35,6 +35,8 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     @Published private(set) var notice: String?
     /// The recording the panel is asking about before deleting it.
     @Published var confirmingDelete: AudioRecording?
+    /// A copy of a recording's file, named after it, in the share sheet.
+    @Published var sharing: SharedRecording?
     let clock = AudioNotesClock()
     private var recordingElapsed: TimeInterval {
         get { clock.recordingElapsed }
@@ -798,6 +800,20 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         saveIndex()
     }
 
+    /// Puts a copy of the file, named after the recording, in the share sheet.
+    /// Also for one that can't be played: other software may repair it.
+    func share(_ recording: AudioRecording) {
+        guard recording.id != activeRecordingID,
+              let url = SafeFileName.url(in: store.audioFolderURL(for: noteID), recording.fileName) else { return }
+        errorMessage = nil
+        Task { @MainActor [weak self] in
+            let copy = await SharedRecording.make(from: url, title: recording.title)
+            guard let self else { return }
+            self.sharing = copy
+            if copy == nil { self.errorMessage = "Couldn’t make a copy of this recording to share." }
+        }
+    }
+
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         DispatchQueue.main.async { [weak self, weak player] in
             guard let self, player === self.player else { return }
@@ -1049,7 +1065,17 @@ struct AudioNotesPanel: View {
                                         .font(.caption)
                                         .foregroundStyle(unplayable ? Color.orange : Color.secondary)
                                     }
-                                    Spacer()
+                                    Spacer(minLength: 0)
+                                    Button { audio.share(rec) } label: {
+                                        Image(systemName: "square.and.arrow.up")
+                                            .font(.subheadline)
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 44, height: 44)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Share \(rec.title)")
+                                    .disabled(inProgress || missing)
                                     Button(role: .destructive) { audio.confirmingDelete = rec } label: {
                                         Image(systemName: "trash")
                                             .font(.subheadline)
@@ -1076,6 +1102,10 @@ struct AudioNotesPanel: View {
         }
         .padding(18)
         .frame(minWidth: 280, idealWidth: 340, maxWidth: 380)
+        .sheet(item: $audio.sharing) { shared in
+            ShareSheet(url: shared.url)
+                .presentationDetents([.medium, .large])
+        }
         .alert("Delete this recording?",
                isPresented: Binding(get: { audio.confirmingDelete != nil },
                                     set: { if !$0 { audio.confirmingDelete = nil } }),
