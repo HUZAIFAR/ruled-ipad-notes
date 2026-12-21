@@ -436,7 +436,11 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         laser.isEnabled = !model.annotationsHidden && tool == .laser
         laser.allowsFinger = finger
         holdObserver.allowsFinger = finger
-        if tool != .box && !preservingCircleSelection { selection.clear() }
+        if tool != .box && !preservingCircleSelection {
+            // A Pencil double-tap can switch tools in the middle of a move.
+            if selection.isDragging { selection.cancelActiveDrag() }
+            selection.clear()
+        }
         preservingCircleSelection = false
     }
 
@@ -732,9 +736,14 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     /// Applies `edit` as one undoable step; `undo` holds the same parts as
     /// they were before. Undo applies `undo` and registers `edit` as the redo.
     func commit(_ edit: NoteEdit, undo: NoteEdit, actionName: String) {
-        if noteUndoManager.isUndoing || noteUndoManager.isRedoing {
+        let replaying = noteUndoManager.isUndoing || noteUndoManager.isRedoing
+        if edit.drawing != nil, replaying || selection.isDragging {
+            // Ink lifted for a move or resize would otherwise come back over
+            // this edit when the drag ends, and be saved meanwhile.
+            selection.cancelActiveDrag()
+        }
+        if replaying {
             if edit.drawing != nil {
-                selection.cancelActiveDrag()
                 selection.clear() // its stroke indices belong to the ink being replaced
             }
         } else {
