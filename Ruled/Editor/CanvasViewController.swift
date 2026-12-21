@@ -1922,6 +1922,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             let progress: (Double) -> Void = { value in
                 DispatchQueue.main.async { if model.exportProgress != nil { model.exportProgress = value } }
             }
+            // Pictures are read from their files, which a new one may not have yet.
+            model.store.waitForPendingWrites()
             let urls: [URL]
             do {
                 switch format {
