@@ -66,9 +66,19 @@ struct LibraryRootView: View {
         .alert("Your library couldn’t be read", isPresented: Binding(
             get: { store.libraryLoadFailed && !libraryWarningShown },
             set: { if !$0 { libraryWarningShown = true } })) {
+            Button("Repair Library") { store.repairLibrary() }
+            Button("Not Now", role: .cancel) {}
+        } message: {
+            Text(Self.libraryWarning)
+        }
+        .alert("Your Library", isPresented: Binding(
+            get: { store.repairNotice != nil }, set: { if !$0 { store.repairNotice = nil } })) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text(Self.libraryWarning(backup: store.libraryBackupName))
+            Text(store.repairNotice ?? "")
+        }
+        .onChange(of: store.libraryLoadFailed) { _, failed in
+            if !failed { restorePlace() }
         }
         // A save that didn't reach disk. Shown here once the editor is closed;
         // the editor shows its own note's failures while it is open.
@@ -111,15 +121,14 @@ struct LibraryRootView: View {
         }
     }
 
-    static func libraryWarning(backup: String?) -> String {
-        let kept = backup.map { "A copy of the file was kept as “\($0)”. " } ?? ""
-        return "Ruled couldn’t read the list of your folders and notes, so it is showing an empty library and won’t save changes to it. "
-            + kept + "Your notes’ own files haven’t been touched. Quit Ruled and open it again; if this keeps happening, don’t create new notes and contact support."
-    }
+    static let libraryWarning = "The list of your folders and notes is damaged. The notes themselves haven’t been touched, so don’t delete Ruled. "
+        + "Repair Library brings back every folder and note that can still be read, and keeps the damaged list too."
 
     /// Reopens the folder and note from last time, skipping anything deleted since.
     private func restorePlace() {
-        guard !restored else { return }
+        // With nothing listed there is nowhere to go, and the place must not
+        // be forgotten: it is restored once the library is repaired.
+        guard !restored, !store.libraryLoadFailed else { return }
         // Stop at the first folder that is gone: the ones below it went with it.
         var folders: [UUID] = []
         for part in storedPath.split(separator: ",") {
@@ -133,6 +142,22 @@ struct LibraryRootView: View {
         restored = true
         storedPath = folders.map(\.uuidString).joined(separator: ",")
         storedNote = openNote?.id.uuidString ?? ""
+    }
+}
+
+/// In place of the notes when library.json couldn't be read.
+private struct LibraryUnreadableView: View {
+    let repair: () -> Void
+
+    var body: some View {
+        ContentUnavailableView {
+            Label("Your Library Couldn’t Be Read", systemImage: "exclamationmark.triangle")
+        } description: {
+            Text(LibraryRootView.libraryWarning)
+        } actions: {
+            Button("Repair Library", action: repair)
+                .buttonStyle(.borderedProminent)
+        }
     }
 }
 
@@ -434,11 +459,15 @@ struct FolderView: View {
             .padding(.bottom, 40)
 
             if folders.isEmpty && notes.isEmpty {
-                Text(searching ? "No folders or notes match “\(query.trimmingCharacters(in: .whitespacesAndNewlines))”."
-                     : folderID == nil ? "Tap New Note to start writing, or make a folder to organize." : "This folder is empty.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .padding(.top, 8)
+                if store.libraryLoadFailed {
+                    LibraryUnreadableView(repair: store.repairLibrary)
+                } else {
+                    Text(searching ? "No folders or notes match “\(query.trimmingCharacters(in: .whitespacesAndNewlines))”."
+                         : folderID == nil ? "Tap New Note to start writing, or make a folder to organize." : "This folder is empty.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 8)
+                }
             }
         }
         // While a card is dragged inside a folder, the folders above it

@@ -50,13 +50,15 @@ final class LibraryStore: ObservableObject {
     }
     /// Bumped whenever a note's thumbnail file is rewritten.
     @Published private(set) var thumbnailVersions: [UUID: Int] = [:]
-    /// True when library.json exists but couldn't be read this launch. The
-    /// library then shows as empty and nothing is written to library.json
-    /// until the app is relaunched, so the real file is never replaced by
-    /// the empty one. The UI should tell the user (see `libraryBackupName`).
+    /// True when library.json couldn't be read this launch, or is gone while
+    /// notes' files are here. The library then shows as empty and nothing is
+    /// written to library.json, so the real file is never replaced by the
+    /// empty one, until the user has it repaired (see `repairLibrary`).
     @Published private(set) var libraryLoadFailed = false
     /// The copy of the unreadable library.json kept beside it, if one was made.
     @Published private(set) var libraryBackupName: String?
+    /// What a repair of the library did, for the UI to show and clear.
+    @Published var repairNotice: String?
     /// The most recent save that didn't reach disk (disk full, permissions…),
     /// for the UI to show. Set on the main thread; the UI clears it to nil
     /// once shown.
@@ -126,6 +128,7 @@ final class LibraryStore: ObservableObject {
         load()
         refreshNoteIDs()
         loadDeletedList()
+        checkForMissingNotes()
         let loaded = index
         libraryFile.withLock { $0.index = loaded }
         finishInterruptedSaves()
@@ -157,7 +160,12 @@ final class LibraryStore: ObservableObject {
     // MARK: Persistence
 
     private func load() {
-        guard FileManager.default.fileExists(atPath: indexURL.path) else { return } // genuine first launch
+        guard FileManager.default.fileExists(atPath: indexURL.path) else {
+            // A genuine first launch, unless notes are here: an empty library
+            // saved now would leave them out for good.
+            libraryLoadFailed = !idsWithFiles().isEmpty
+            return
+        }
         do {
             let data = try Data(contentsOf: indexURL)
             let damage = DecodingDamage()
@@ -168,10 +176,22 @@ final class LibraryStore: ObservableObject {
             if index.droppedEntryCount > 0 || damage.count > 0 {
                 // Unreadable entries are kept verbatim and written back on save,
                 // but damaged fields are saved as their defaults: keep a copy of
-                // the file as it was before anything is saved over it.
-                let backup = backUpLibraryFile()
+                // the file as it was before anything is saved over it. With no
+                // copy, nothing may be. Entries kept as they are lose nothing on
+                // a save, so one copy of them is enough, however often it changes.
+                let earlier = libraryCopies().first
+                let losesNothing = damage.count == 0 && index.droppedEntryCount == index.unreadableEntryCount
+                let backup = losesNothing ? earlier ?? backUpLibraryFile() : backUpLibraryFile()
+                libraryBackupName = backup
+                if backup == nil { libraryLoadFailed = true }
+                if index.droppedEntryCount > 0, earlier == nil {
+                    let count = index.droppedEntryCount
+                    repairNotice = "\(count) \(count == 1 ? "entry" : "entries") in the list of your folders and notes couldn’t be read, so something may be missing here. Nothing was deleted."
+                }
                 logLine("Ruled: \(index.droppedEntryCount) library entries and \(damage.count) fields could not be read; kept \(index.unreadableEntryCount) entries as they are and saved a copy to \(backup ?? "nowhere")")
             }
+            // Only in memory, until something else is saved.
+            index.refileLostItems()
         } catch {
             // Never write over a library we couldn't read: keep a uniquely named
             // copy beside it, and save nothing to library.json this session.
@@ -179,6 +199,13 @@ final class LibraryStore: ObservableObject {
             libraryBackupName = backUpLibraryFile()
             logLine("Ruled: library.json could not be read (\(error)); saved a copy to \(libraryBackupName ?? "nowhere"); library changes won't be saved until relaunch")
         }
+    }
+
+    /// Copies kept of damaged library.json files, by name.
+    private func libraryCopies() -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: rootURL.path)) ?? [])
+            .filter { $0.hasPrefix("library-unreadable-") && $0.hasSuffix(".json") }
+            .sorted()
     }
 
     /// Copies library.json to a file beside it named after its content
@@ -203,9 +230,7 @@ final class LibraryStore: ObservableObject {
         let backup = rootURL.appendingPathComponent("library-unreadable-\(Self.fingerprint(data)).json")
         if fm.fileExists(atPath: backup.path) { return backup.lastPathComponent }
         // Copies made by earlier versions are named by time: compare bytes.
-        let earlier = ((try? fm.contentsOfDirectory(atPath: rootURL.path)) ?? [])
-            .filter { $0.hasPrefix("library-unreadable-") && $0.hasSuffix(".json") }
-        for name in earlier {
+        for name in libraryCopies() {
             let url = rootURL.appendingPathComponent(name)
             let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
             if size == data.count, (try? Data(contentsOf: url)) == data { return name }
@@ -2723,6 +2748,130 @@ extension LibraryStore {
                 try? fm.removeItem(at: folder.appendingPathComponent(name))
             }
         }
+    }
+}
+
+// MARK: - Repairing the library
+
+extension LibraryStore {
+    /// Notes with anything of their own on disk. A thumbnail alone isn't.
+    private func idsWithFiles() -> Set<UUID> {
+        let fm = FileManager.default
+        var ids = Set<UUID>()
+        for folder in [notesURL, pdfsURL, stickiesURL, textBoxesURL, tapesURL, imagesURL, audioURL] {
+            for name in (try? fm.contentsOfDirectory(atPath: folder.path)) ?? [] {
+                if let id = UUID(uuidString: (name as NSString).deletingPathExtension) { ids.insert(id) }
+            }
+        }
+        return ids
+    }
+
+    /// When entries of library.json couldn't be read and there are notes on
+    /// disk that nothing lists, those entries were theirs: have it repaired.
+    private func checkForMissingNotes() {
+        guard !libraryLoadFailed, index.droppedEntryCount > 0 else { return }
+        let known = Set(index.notes.map(\.id)).union(deletedIDs.withLock { $0.all })
+        if !idsWithFiles().isSubset(of: known) { libraryLoadFailed = true }
+    }
+
+    /// Puts together a new library.json when the old one couldn't be read:
+    /// from what can still be read of it, then of the copies kept of earlier
+    /// damaged ones, then from the notes' own files. Notes that only have
+    /// files left go to a Recovered Notes folder, without their names. The
+    /// damaged file is kept beside the new one. Main thread.
+    func repairLibrary() {
+        guard libraryLoadFailed else { return }
+        let fm = FileManager.default
+        var sources: [Data] = []
+        if fm.fileExists(atPath: indexURL.path) {
+            do {
+                try keepDamagedLibraryFile()
+            } catch {
+                repairNotice = "The damaged list couldn’t be kept, so nothing was changed: \(error.localizedDescription)"
+                return
+            }
+            if let data = try? Data(contentsOf: indexURL) { sources.append(data) }
+        }
+        let copies = ((try? fm.contentsOfDirectory(at: rootURL, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
+            .filter { $0.lastPathComponent.hasPrefix("library-unreadable-") }
+            .map { (url: $0, date: (try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast) }
+            .sorted { $0.date > $1.date }
+
+        let deleted = deletedIDs.withLock { $0.all }
+        var rebuilt = sources.first.map(LibrarySalvage.read) ?? LibraryIndex()
+        var listed = Set(rebuilt.notes.map(\.id))
+        var missing = idsWithFiles().subtracting(listed).subtracting(deleted)
+        for copy in copies where !missing.isEmpty {
+            guard let data = try? Data(contentsOf: copy.url) else { continue }
+            // An older list also names notes deleted since: only take those
+            // that still have files, and the folders they are in.
+            let older = LibrarySalvage.read(data)
+            let found = older.notes.filter { missing.contains($0.id) }
+            rebuilt.notes += found
+            missing.subtract(found.map(\.id))
+            let folders = Dictionary(older.folders.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            var known = Set(rebuilt.folders.map(\.id))
+            for note in found {
+                var next = note.folderID
+                while let id = next, let folder = folders[id], known.insert(id).inserted {
+                    rebuilt.folders.append(folder)
+                    next = folder.parentID
+                }
+            }
+        }
+        if !missing.isEmpty {
+            let folder = Folder(name: "Recovered Notes")
+            rebuilt.folders.append(folder)
+            let notes = missing.map { recoveredNote($0, in: folder.id) }.sorted { $0.modified < $1.modified }
+            for (i, var note) in notes.enumerated() {
+                note.title = "Recovered Note \(i + 1)"
+                rebuilt.notes.append(note)
+            }
+        }
+        rebuilt.refileLostItems()
+
+        index = rebuilt
+        libraryLoadFailed = false
+        persist()
+        listed = Set(rebuilt.notes.map(\.id)).union(rebuilt.folders.map(\.id))
+        setDeletedEntries(deletedEntries.flatMap { $0.without(listed: listed) })
+
+        let named = rebuilt.notes.count - missing.count
+        var notice = "\(named) note\(named == 1 ? " is" : "s are") back"
+            + (rebuilt.folders.isEmpty ? "." : ", with \(rebuilt.folders.count) folder\(rebuilt.folders.count == 1 ? "" : "s").")
+        if !missing.isEmpty {
+            notice += " The names of \(missing.count) more \(missing.count == 1 ? "was" : "were") lost: look in the Recovered Notes folder."
+        }
+        repairNotice = notice
+    }
+
+    /// Makes sure an exact copy of library.json is beside it before it is
+    /// replaced. If its bytes can't be read to compare, the file itself is
+    /// renamed instead.
+    private func keepDamagedLibraryFile() throws {
+        if let data = try? Data(contentsOf: indexURL) {
+            guard let name = backUpLibraryFile(),
+                  try Data(contentsOf: rootURL.appendingPathComponent(name)) == data else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+        } else {
+            let name = "library-unreadable-\(Int(Date().timeIntervalSince1970))-original.json"
+            try FileManager.default.moveItem(at: indexURL, to: rootURL.appendingPathComponent(name))
+        }
+    }
+
+    /// An entry for a note known only by its files. The editor works out the
+    /// pages its ink needs when it opens it.
+    private func recoveredNote(_ id: UUID, in folderID: UUID) -> NoteMeta {
+        let pdf = CGPDFDocument(pdfURL(for: id) as CFURL)
+        let pages = min(PageLayout.maxPages, max(1, pdf?.numberOfPages ?? 1))
+        let files = [drawingURL(for: id), pdfURL(for: id), stickiesURL(for: id), textBoxesURL(for: id), tapesURL(for: id)]
+            .compactMap { try? FileManager.default.attributesOfItem(atPath: $0.path) }
+        let modified = files.compactMap { $0[.modificationDate] as? Date }.max() ?? Date()
+        let created = files.compactMap { $0[.creationDate] as? Date }.min() ?? modified
+        return NoteMeta(id: id, title: "Recovered Note", folderID: folderID, created: min(created, modified),
+                        modified: modified, pageCount: pages, paperStyle: pdf == nil ? .lined : .blank,
+                        hasPDF: pdf != nil, pdfPageMap: pdf == nil ? nil : (0..<pages).map { Optional($0) })
     }
 }
 
