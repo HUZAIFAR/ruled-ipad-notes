@@ -12,6 +12,7 @@ struct NoteEditorView: View {
     @State private var showPageBadge = false
     @State private var hideBadgeWork: DispatchWorkItem?
     @State private var unreadableAnswered = false
+    @State private var holdingAlerts = false
 
     private var unreadableTitle: String {
         model.unreadableLayers.contains(.drawing) ? "This note’s handwriting couldn’t be read"
@@ -152,32 +153,7 @@ struct NoteEditorView: View {
             audio.stopRecording()
             audio.stopPlayback()
         }
-        // A part of the note that couldn't be read is shown empty and never
-        // saved over. Say so; for handwriting, writing would otherwise be
-        // silently lost, so the only choices are to leave or start fresh.
-        .alert(unreadableTitle, isPresented: Binding(
-            get: { !model.unreadableLayers.isEmpty && !unreadableAnswered },
-            set: { if !$0 { unreadableAnswered = true } })) {
-            if model.unreadableLayers.contains(.drawing) {
-                Button("Close Note", role: .cancel) { close() }
-            } else {
-                Button("Leave As Is", role: .cancel) {}
-            }
-            Button("Start Fresh") {
-                let kept = model.startFresh(model.unreadableLayers)
-                if kept.contains(.drawing) { close() }
-            }
-        } message: {
-            Text(unreadableMessage)
-        }
-        .alert("Couldn’t save", isPresented: Binding(
-            get: { model.saveFailure != nil },
-            set: { if !$0 { model.saveFailure = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text((model.saveFailure?.description ?? "")
-                 + " Your changes are still here, and Ruled keeps trying to save them while this note is open.")
-        }
+        .editorAlerts(self, active: !showPages && !showAudio && !renaming && !confirmDeletePage)
         .alert("Rename Note", isPresented: $renaming) {
             TextField("Title", text: $renameText)
             Button("Cancel", role: .cancel) {}
@@ -191,6 +167,7 @@ struct NoteEditorView: View {
         }
         .sheet(isPresented: $showPages) {
             PagesOverview(model: model)
+                .editorAlerts(self, active: showPages)
         }
         .sheet(isPresented: $showAudio) {
             NavigationStack {
@@ -203,7 +180,92 @@ struct NoteEditorView: View {
                     }
             }
             .presentationDetents([.medium])
+            .editorAlerts(self, active: showAudio)
         }
+    }
+
+    // MARK: Alerts the editor raises
+
+    /// What the editor has to tell the user (not alerts the user asked for,
+    /// like Rename): shown over whichever sheet is up, one at a time.
+    fileprivate enum EditorAlert {
+        /// A part of the note couldn't be read. It is shown empty and never
+        /// saved over; for handwriting, writing would otherwise be silently
+        /// lost, so the only choices are to leave or start fresh.
+        case unreadable
+        case saveFailure(LibraryStore.SaveFailure)
+    }
+
+    fileprivate var editorAlert: EditorAlert? {
+        if !model.unreadableLayers.isEmpty && !unreadableAnswered { return .unreadable }
+        if let failure = model.saveFailure { return .saveFailure(failure) }
+        return nil
+    }
+
+    /// Shows the editor's alerts on `content` while `active`: the editor
+    /// itself, or the sheet that is up (an alert can't show from under one).
+    /// An alert is only settled by its buttons, so one hidden by a sheet
+    /// closing shows again on the editor.
+    fileprivate func alertHost<Content: View>(_ content: Content, active: Bool) -> some View {
+        let alert = editorAlert
+        return content.alert(alert.map(alertTitle) ?? "", isPresented: Binding(
+            get: { active && !holdingAlerts && editorAlert != nil },
+            set: { _ in }), presenting: alert) { alert in
+            alertActions(alert)
+        } message: { alert in
+            Text(alertMessage(alert))
+        }
+    }
+
+    private func alertTitle(_ alert: EditorAlert) -> String {
+        switch alert {
+        case .unreadable: return unreadableTitle
+        case .saveFailure: return "Couldn’t save"
+        }
+    }
+
+    private func alertMessage(_ alert: EditorAlert) -> String {
+        switch alert {
+        case .unreadable:
+            return unreadableMessage
+        case .saveFailure(let failure):
+            return failure.description
+                + " Your changes are still here, and Ruled keeps trying to save them while this note is open."
+        }
+    }
+
+    @ViewBuilder
+    private func alertActions(_ alert: EditorAlert) -> some View {
+        switch alert {
+        case .unreadable:
+            if model.unreadableLayers.contains(.drawing) {
+                Button("Close Note", role: .cancel) {
+                    settleAlert { unreadableAnswered = true }
+                    close()
+                }
+            } else {
+                Button("Leave As Is", role: .cancel) {
+                    settleAlert { unreadableAnswered = true }
+                }
+            }
+            Button("Start Fresh") {
+                settleAlert { unreadableAnswered = true }
+                let kept = model.startFresh(model.unreadableLayers)
+                if kept.contains(.drawing) { close() }
+            }
+        case .saveFailure:
+            Button("OK", role: .cancel) {
+                settleAlert { model.saveFailure = nil }
+            }
+        }
+    }
+
+    /// Settles the alert on screen, and holds the next one back a moment so
+    /// it presents as a new alert once this one has gone.
+    private func settleAlert(_ settle: () -> Void) {
+        holdingAlerts = true
+        settle()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { holdingAlerts = false }
     }
 
     private func close() {
@@ -219,6 +281,13 @@ struct NoteEditorView: View {
         let work = DispatchWorkItem { withAnimation(.easeIn(duration: 0.3)) { showPageBadge = false } }
         hideBadgeWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: work)
+    }
+}
+
+private extension View {
+    /// The editor's own alerts, shown here while `active`.
+    func editorAlerts(_ editor: NoteEditorView, active: Bool) -> some View {
+        editor.alertHost(self, active: active)
     }
 }
 
