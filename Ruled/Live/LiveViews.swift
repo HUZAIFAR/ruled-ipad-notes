@@ -564,17 +564,12 @@ struct LivePanel: View {
 }
 
 /// The way to the privacy policy from the consent question and the Live panel.
-/// Shows nothing until it has a page to open.
 struct LivePrivacyLink: View {
-    static let policy: URL? = nil
-
     var body: some View {
-        if let policy = Self.policy {
-            Link("Privacy Policy", destination: policy)
-                .font(.footnote)
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-        }
+        Link("Privacy Policy", destination: RuledLinks.privacyPolicy)
+            .font(.footnote)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
     }
 }
 
