@@ -268,6 +268,8 @@ final class LiveShareService: ObservableObject {
     /// Starts browsing again a little after the browser failed.
     private var browserRestart: Task<Void, Never>?
     private var syncTask: Task<Void, Never>?
+    /// Tries again when the note couldn't be captured just now.
+    private var captureRetry: Task<Void, Never>?
     /// The note the running pass is for.
     private var syncingNote: UUID?
     private var pairingTask: Task<Void, Never>?
@@ -703,9 +705,13 @@ final class LiveShareService: ObservableObject {
         } else if let requested = currentRequest, let source, let session = currentSession,
                   let computer = paired?.certificate {
             guard let snapshot = source.liveSnapshot() else {
-                Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: 500_000_000)
-                    self?.pump()
+                // One wait at a time, however often this is asked for meanwhile.
+                if captureRetry == nil {
+                    captureRetry = Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                        self?.captureRetry = nil
+                        self?.pump()
+                    }
                 }
                 return
             }
