@@ -65,10 +65,16 @@ final class LibraryDragSession: ObservableObject {
     /// How long a drag can go unheard before the bar hides.
     private static let quiet: TimeInterval = 0.4
 
-    /// A drag is starting with these items. It replaces any earlier one.
+    /// A drag is starting with these items. It replaces any earlier one,
+    /// except that a card picked up while a drag is over the library right
+    /// now (iPadOS lets you tap more items into a drag) joins that drag. A
+    /// drag that ended a moment ago has gone quiet, so it is replaced.
     func begin(_ items: [LibraryDragItem]) {
-        self.items = items
-        hide()
+        if isActive, ProcessInfo.processInfo.systemUptime - lastSeen < 0.15 {
+            self.items += items.filter { !self.items.contains($0) }
+        } else {
+            self.items = items
+        }
     }
 
     /// A drop target heard from the drag.
