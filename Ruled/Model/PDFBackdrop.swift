@@ -57,7 +57,9 @@ final class PDFBackdrop {
     /// One document per render lane, each used by one thread at a time.
     private final class DocumentHandle {
         let lock = NSLock()
-        var document: CGPDFDocument?
+        var document: CGPDFDocument? { didSet { extras = nil } }
+        /// Goes with `document`.
+        var extras: PDFExtras?
         var rendersSinceOpen = 0
         var lastPage = -1
     }
@@ -143,9 +145,11 @@ final class PDFBackdrop {
             costLock.unlock()
             return nil
         }
+        let extras = handle.extras ?? PDFExtras(url: url)
+        handle.extras = extras
         let start = CACurrentMediaTime()
         let image = PageBitmap.render(region: region, scale: scale) { ctx in
-            Self.draw(page, in: ctx, target: CGRect(origin: .zero, size: PageLayout.pageSize))
+            Self.draw(page, in: ctx, target: CGRect(origin: .zero, size: PageLayout.pageSize), extras: extras)
         }
         // Remember what whole pages cost, to spot heavy ones. (Rendering a
         // zoomed-in part of a page costs far more per pixel: every path is
@@ -276,7 +280,9 @@ final class PDFBackdrop {
         let url: URL
         let pageCount: Int
         private let reopenEvery: Int
-        private var document: CGPDFDocument?
+        private var document: CGPDFDocument? { didSet { extras = PDFExtras(url: url) } }
+        /// What goes with `document`, to pass to `PDFBackdrop.draw`.
+        private(set) var extras: PDFExtras
         private var pagesSinceOpen = 0
 
         init?(url: URL, reopenEvery: Int = 10) {
@@ -286,6 +292,7 @@ final class PDFBackdrop {
             self.url = url
             self.pageCount = document.numberOfPages
             self.reopenEvery = max(1, reopenEvery)
+            self.extras = PDFExtras(url: url)
             self.document = document
         }
 
@@ -329,7 +336,7 @@ final class PDFBackdrop {
         func draw(pageIndex: Int, in ctx: CGContext,
                   target: CGRect = CGRect(origin: .zero, size: PageLayout.pageSize)) -> Bool {
             guard let page = page(at: pageIndex) else { return false }
-            PDFBackdrop.draw(page, in: ctx, target: target)
+            PDFBackdrop.draw(page, in: ctx, target: target, extras: extras)
             return true
         }
     }
@@ -341,12 +348,13 @@ final class PDFBackdrop {
               let page = doc.page(at: pageIndex + 1) else {
             return
         }
-        draw(page, in: ctx, target: target)
+        draw(page, in: ctx, target: target, extras: PDFExtras(url: url))
     }
 
     /// Draws a `CGPDFPage` aspect-fit and centered into `target`, assuming a flipped
-    /// UIKit coordinate system (`(0,0)` top-left, `+y` downward).
-    static func draw(_ page: CGPDFPage, in ctx: CGContext, target: CGRect) {
+    /// UIKit coordinate system (`(0,0)` top-left, `+y` downward). Without
+    /// `extras` (made for the same file), the page's annotations are left out.
+    static func draw(_ page: CGPDFPage, in ctx: CGContext, target: CGRect, extras: PDFExtras? = nil) {
         var boxType: CGPDFBox = .cropBox
         var box = page.getBoxRect(.cropBox)
         if box.isEmpty || box.isNull {
@@ -382,6 +390,7 @@ final class PDFBackdrop {
         ctx.concatenate(transform)
         ctx.interpolationQuality = .high
         ctx.drawPDFPage(page)
+        extras?.drawAnnotations(of: page, box: boxType, in: ctx)
         ctx.restoreGState()
     }
 }

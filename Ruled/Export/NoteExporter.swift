@@ -705,7 +705,8 @@ enum NoteExporter {
         if let page {
             ctx.setFillColor(paperColor.uiColor.cgColor)
             ctx.fill(CGRect(origin: .zero, size: PageLayout.pageSize))
-            PDFBackdrop.draw(page, in: ctx, target: CGRect(origin: .zero, size: PageLayout.pageSize))
+            PDFBackdrop.draw(page, in: ctx, target: CGRect(origin: .zero, size: PageLayout.pageSize),
+                             extras: pdfReader?.extras)
         } else {
             PaperRenderer.drawPaper(in: ctx, style: style, color: paperColor)
         }
