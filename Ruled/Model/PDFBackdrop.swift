@@ -289,16 +289,38 @@ final class PDFBackdrop {
             self.document = document
         }
 
-        /// The 0-based page, or nil if there's no such page.
-        func page(at pageIndex: Int) -> CGPDFPage? {
+        /// The file couldn't be opened again (moved, deleted or damaged
+        /// since it was first opened).
+        struct Unavailable: Error {}
+
+        /// Set once reopening failed; the reader doesn't try again (a
+        /// damaged file took 2 s per attempt).
+        private(set) var isUnavailable = false
+
+        /// The 0-based page, or nil if there's no such page (the PDF may
+        /// list pages it doesn't have); throws `Unavailable` if the document
+        /// had to be opened again and couldn't be.
+        func requirePage(at pageIndex: Int) throws -> CGPDFPage? {
             guard pageIndex >= 0, pageIndex < pageCount else { return nil }
+            guard !isUnavailable else { throw Unavailable() }
             if pagesSinceOpen >= reopenEvery || document == nil {
                 document = nil // release the old one (and its decoded images) first
                 document = CGPDFDocument(url as CFURL)
                 pagesSinceOpen = 0
+                guard let document, document.isUnlocked else {
+                    self.document = nil
+                    isUnavailable = true
+                    throw Unavailable()
+                }
             }
             pagesSinceOpen += 1
             return document?.page(at: pageIndex + 1)
+        }
+
+        /// The 0-based page, or nil if there's no such page or the document
+        /// couldn't be opened again.
+        func page(at pageIndex: Int) -> CGPDFPage? {
+            (try? requirePage(at: pageIndex)) ?? nil
         }
 
         /// Draws a 0-based page like `PDFBackdrop.draw(_:in:target:)`; returns

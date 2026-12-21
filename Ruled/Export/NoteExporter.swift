@@ -154,14 +154,20 @@ enum NoteExporter {
                     let pageTexts = textBoxes.filter { $0.pageIndex == index }
                     let imgs = pageImages.filter { $0.pageIndex == index }
                     let pageTapes = tapes.filter { $0.pageIndex == index }
+                    var failure: Error?
                     let data = renderer.pngData { ctx in
-                        drawPage(index, of: drawing, style: style, paperColor: paperColor,
-                                 pdfReader: reader, pdfPageIndex: pdfPageIndex,
-                                 stickies: pageStickies, textBoxes: pageTexts,
-                                 pageImages: imgs, imagesFolder: imagesFolder,
-                                 tapes: pageTapes,
-                                 inked: inked, in: ctx.cgContext, inkScale: pngScale)
+                        do {
+                            try drawPage(index, of: drawing, style: style, paperColor: paperColor,
+                                         pdfReader: reader, pdfPageIndex: pdfPageIndex,
+                                         stickies: pageStickies, textBoxes: pageTexts,
+                                         pageImages: imgs, imagesFolder: imagesFolder,
+                                         tapes: pageTapes,
+                                         inked: inked, in: ctx.cgContext, inkScale: pngScale)
+                        } catch {
+                            failure = error
+                        }
                     }
+                    if let failure { throw failure }
                     let name = count == 1 ? base : "\(base) - Page \(index + 1)"
                     let url = folder.appendingPathComponent(name + ".png")
                     try data.write(to: url, options: .atomic)
@@ -212,24 +218,30 @@ enum NoteExporter {
             let bytes = (try? pdfURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
             chunk = pagesPerChunk(backgroundBytesPerPage: bytes / max(1, opened.pageCount))
         }
-        func closeBackground() {
+        // Throws BackgroundUnavailable if the background can't be opened
+        // again (moved, deleted or damaged since), rather than going on
+        // with plain paper for the rest of the note.
+        func closeBackground() throws {
             guard let pdfURL, reader != nil else { return }
             reader = nil // let the document and the images it decoded go first
-            reader = PDFBackdrop.PageReader(url: pdfURL, reopenEvery: .max)
+            guard let opened = PDFBackdrop.PageReader(url: pdfURL, reopenEvery: .max) else {
+                throw BackgroundUnavailable()
+            }
+            reader = opened
         }
 
-        func draw(_ index: Int, in cg: CGContext) {
+        func draw(_ index: Int, in cg: CGContext) throws {
             let pdfPageIndex = (pdfURL != nil && pdfPageMap != nil && index < pdfPageMap!.count) ? pdfPageMap![index] : nil
             let pageStickies = stickies.filter { $0.pageIndex == index }
             let pageTexts = textBoxes.filter { $0.pageIndex == index }
             let imgs = pageImages.filter { $0.pageIndex == index }
             let pageTapes = tapes.filter { $0.pageIndex == index }
-            drawPage(index, of: drawing, style: style, paperColor: paperColor,
-                     pdfReader: reader, pdfPageIndex: pdfPageIndex,
-                     stickies: pageStickies, textBoxes: pageTexts,
-                     pageImages: imgs, imagesFolder: imagesFolder,
-                     tapes: pageTapes,
-                     inked: inked, in: cg, inkScale: inkScale)
+            try drawPage(index, of: drawing, style: style, paperColor: paperColor,
+                         pdfReader: reader, pdfPageIndex: pdfPageIndex,
+                         stickies: pageStickies, textBoxes: pageTexts,
+                         pageImages: imgs, imagesFolder: imagesFolder,
+                         tapes: pageTapes,
+                         inked: inked, in: cg, inkScale: inkScale)
         }
 
         // Pages take most of the time; joining the chunks the last few percent.
@@ -249,7 +261,7 @@ enum NoteExporter {
                 progress(pagesShare * Double(index + 1) / Double(count))
             }
             partURLs.append(partURL)
-            if start < count { closeBackground() } // the images it decoded go with this chunk's context
+            if start < count { try closeBackground() } // the images it decoded go with this chunk's context
         }
         if partURLs.count == 1 {
             // Fits in one chunk: that chunk is the export, as it always was.
@@ -266,7 +278,7 @@ enum NoteExporter {
             // Never expected (the chunks are CoreGraphics' own files), but an
             // export that uses more memory beats no export: draw it in one go.
             NSLog("NoteExporter: %@; writing the PDF in one pass", error.description)
-            closeBackground()
+            try closeBackground()
             try writePages(0..<count, title: title, to: url, memoryBudget: nil,
                            cancellation: cancellation, draw: draw) { index in
                 progress(Double(index + 1) / Double(count))
@@ -295,7 +307,7 @@ enum NoteExporter {
     private static func writePages(_ pages: Range<Int>, title: String, to url: URL,
                                    memoryBudget: Int?,
                                    cancellation: ExportCancellation?,
-                                   draw: (Int, CGContext) -> Void,
+                                   draw: (Int, CGContext) throws -> Void,
                                    pageDone: (Int) -> Void) throws -> Int {
         let scale = pdfPageWidth / PageLayout.pageSize.width
         let pdfSize = CGSize(width: pdfPageWidth, height: PageLayout.pageSize.height * scale)
@@ -306,6 +318,7 @@ enum NoteExporter {
         ]
         let renderer = UIGraphicsPDFRenderer(bounds: CGRect(origin: .zero, size: pdfSize), format: format)
         var cancelled = false
+        var failure: Error?
         var written = 0
         let memoryAtStart = memoryBudget == nil ? 0 : memoryFootprint()
         try renderer.writePDF(to: url) { ctx in
@@ -319,17 +332,18 @@ enum NoteExporter {
                     let cg = ctx.cgContext
                     cg.saveGState()
                     cg.scaleBy(x: scale, y: scale)
-                    draw(index, cg)
+                    do { try draw(index, cg) } catch { failure = error }
                     cg.restoreGState()
                 }
+                if failure != nil { break }
                 written += 1
                 pageDone(index)
                 if let memoryBudget, memoryFootprint() - memoryAtStart > memoryBudget { break }
             }
         }
-        if cancelled {
+        if cancelled || failure != nil {
             try? FileManager.default.removeItem(at: url)
-            throw CancellationError()
+            throw failure ?? CancellationError()
         }
         return written
     }
@@ -559,6 +573,8 @@ enum NoteExporter {
     // MARK: Drawing
 
     /// Paper or PDF background first, then images, then ink, then text boxes, then tape, then sticky notes.
+    /// Throws `BackgroundUnavailable` if the PDF background had to be opened
+    /// again and couldn't be; a page the PDF doesn't have is drawn on paper.
     private static func drawPage(_ index: Int, of drawing: PKDrawing, style: PaperStyle,
                                  paperColor: PaperColor,
                                  pdfReader: PDFBackdrop.PageReader?, pdfPageIndex: Int?,
@@ -567,8 +583,14 @@ enum NoteExporter {
                                  pageImages: [PageImage] = [],
                                  imagesFolder: URL? = nil,
                                  tapes: [TapeStrip] = [],
-                                 inked: Set<Int>, in ctx: CGContext, inkScale: CGFloat) {
-        if let pdfReader, let pdfPageIndex, let page = pdfReader.page(at: pdfPageIndex) {
+                                 inked: Set<Int>, in ctx: CGContext, inkScale: CGFloat) throws {
+        let page: CGPDFPage?
+        do {
+            page = try pdfPageIndex.flatMap { try pdfReader?.requirePage(at: $0) }
+        } catch {
+            throw BackgroundUnavailable()
+        }
+        if let page {
             ctx.setFillColor(paperColor.uiColor.cgColor)
             ctx.fill(CGRect(origin: .zero, size: PageLayout.pageSize))
             PDFBackdrop.draw(page, in: ctx, target: CGRect(origin: .zero, size: PageLayout.pageSize))
