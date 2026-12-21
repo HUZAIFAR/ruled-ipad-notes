@@ -5,6 +5,7 @@ import UIKit
 /// highlight directly over photos, screenshots, and diagrams.
 struct PageImage: Codable, Identifiable, Equatable {
     static let minSide: CGFloat = 48
+    private static let longEnough: CGFloat = 360
     static let maxWidth: CGFloat = PageLayout.pageSize.width - 16
     static let maxHeight: CGFloat = PageLayout.pageSize.height - 16
 
@@ -16,13 +17,25 @@ struct PageImage: Codable, Identifiable, Equatable {
     var height: CGFloat
     var fileName: String
 
+    /// How far an image of this size may be scaled down: until its short side
+    /// is `minSide`. A very long, thin image would then not fit the page, so
+    /// it may be thinner than that as long as it is `longEnough`.
+    static func minScale(width: CGFloat, height: CGFloat) -> CGFloat {
+        min(minSide / min(width, height), longEnough / max(width, height))
+    }
+
     mutating func clampToPage() {
         if !width.isFinite { width = 240 }
         if !height.isFinite { height = 240 }
         if !x.isFinite { x = 48 }
         if !y.isFinite { y = 48 }
-        width = min(max(width, Self.minSide), Self.maxWidth)
-        height = min(max(height, Self.minSide), Self.maxHeight)
+        width = max(width, 1)
+        height = max(height, 1)
+        // Both sides together, so the picture is never stretched.
+        let grow = max(1, Self.minScale(width: width, height: height))
+        let scale = min(grow, Self.maxWidth / width, Self.maxHeight / height)
+        width *= scale
+        height *= scale
         x = min(max(x, 8), max(8, PageLayout.pageSize.width - width - 8))
         y = min(max(y, 8), max(8, PageLayout.pageSize.height - height - 8))
     }

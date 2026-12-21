@@ -643,7 +643,7 @@ final class PageImagesEditOverlay: UIView {
         let diagSq = w * w + h * h
         let proj = ((deltaScreen.x / z) * w + (deltaScreen.y / z) * h) / max(diagSq, 1)
         var scale = max(0.05, 1.0 + proj)
-        let minScale = max(PageImage.minSide / w, PageImage.minSide / h)
+        let minScale = min(1, PageImage.minScale(width: w, height: h))
         let roomX = max(PageImage.minSide, PageLayout.pageSize.width - 8 - items[i].x)
         let roomY = max(PageImage.minSide, PageLayout.pageSize.height - 8 - items[i].y)
         let maxScale = min(PageImage.maxWidth / w, PageImage.maxHeight / h, roomX / w, roomY / h)
