@@ -56,9 +56,25 @@ struct NoteEditorView: View {
         return !model.unreadableLayers.subtracting(noCopy).isEmpty
     }
 
+    /// Unlike the other parts, recordings are still shown (and new ones kept)
+    /// when their list can't be read: their files are found without it.
+    private var unreadableRecordingsMessage: String {
+        "The list of this note’s recordings couldn’t be fully read. The recordings themselves are kept, and any missing "
+            + "from the list are shown as “(recovered)”, but none can be deleted"
+            + (canStartFresh && !unreadableWithoutCopy.contains(.audio)
+                ? " unless you choose Start Fresh, which makes a new list of them." : " for now.")
+    }
+
     private var unreadableMessage: String {
-        let layers = model.unreadableLayers
-        let noCopy = unreadableWithoutCopy
+        let others = model.unreadableLayers.subtracting([.audio])
+        var parts: [String] = []
+        if !others.isEmpty { parts.append(unreadableMessage(for: others)) }
+        if model.unreadableLayers.contains(.audio) { parts.append(unreadableRecordingsMessage) }
+        return parts.joined(separator: " ")
+    }
+
+    private func unreadableMessage(for layers: Set<NoteLayer>) -> String {
+        let noCopy = unreadableWithoutCopy.intersection(layers)
         if layers.contains(.drawing) {
             let list = Self.list(layers)
             guard noCopy.contains(.drawing) else {
@@ -333,6 +349,7 @@ struct NoteEditorView: View {
                     settleAlert {
                         unreadableAnswered = true
                         let kept = model.startFresh(model.unreadableLayers)
+                        audio.saveListStartedFresh()
                         if kept.contains(.drawing) {
                             close()
                         } else if !kept.isEmpty {

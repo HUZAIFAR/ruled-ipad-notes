@@ -710,8 +710,24 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         }
     }
 
+    /// The note's list of recordings couldn't be read, so it isn't saved over
+    /// and nothing can be deleted: any file may be one it lists. New
+    /// recordings are safe, and are found again by their files.
+    var isListReadOnly: Bool { store.unreadableLayers(for: noteID).contains(.audio) }
+
+    /// The user chose to start the unreadable list over: save what's shown.
+    func saveListStartedFresh() {
+        guard !isListReadOnly, !recordings.isEmpty else { return }
+        store.saveAudioRecordings(recordings, for: noteID)
+        objectWillChange.send() // `isListReadOnly` has changed
+    }
+
     func delete(_ recording: AudioRecording) {
         guard recording.id != activeRecordingID else { return }
+        guard !isListReadOnly else {
+            errorMessage = "“\(recording.title)” can’t be deleted while this note’s list of recordings can’t be read."
+            return
+        }
         if playingID == recording.id { stopPlayback() }
         unplayableIDs.remove(recording.id)
         recordings.removeAll { $0.id == recording.id }
@@ -916,6 +932,13 @@ struct AudioNotesPanel: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            if audio.isListReadOnly {
+                Text("This note’s list of recordings couldn’t be read. Recordings play and new ones are kept, but none can be deleted for now.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             Divider()
 
             if audio.recordings.isEmpty {
@@ -970,7 +993,7 @@ struct AudioNotesPanel: View {
                                     }
                                     .buttonStyle(.plain)
                                     .accessibilityLabel("Delete \(rec.title)")
-                                    .disabled(inProgress)
+                                    .disabled(inProgress || audio.isListReadOnly)
                                 }
 
                                 if playing && audio.playbackDuration > 0 {
