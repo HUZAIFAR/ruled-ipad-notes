@@ -256,6 +256,8 @@ final class LiveShareService: ObservableObject {
     /// Starts browsing again a little after the browser failed.
     private var browserRestart: Task<Void, Never>?
     private var syncTask: Task<Void, Never>?
+    /// The note the running pass is for.
+    private var syncingNote: UUID?
     private var pairingTask: Task<Void, Never>?
     /// The certificate the Mac showed when asked for its code; checking the code must reach the same Mac.
     private var pairingCertificate: String?
@@ -402,6 +404,9 @@ final class LiveShareService: ObservableObject {
         guard let source else { return }
         let previous = currentSession
         guard session?.id != previous?.id || session?.provider != previous?.provider else { return }
+        // Pages still on their way go no further, not even to finish the pass.
+        finalJobs.removeAll { $0.snapshot.noteID == source.liveNoteID }
+        if syncingNote == source.liveNoteID { syncTask?.cancel() }
         let note = source.liveNoteID.uuidString
         if let session {
             guard let computer = paired?.certificate else { return }
@@ -586,9 +591,11 @@ final class LiveShareService: ObservableObject {
             updateBrowsing()  // nothing owed: browsing may stop
             return
         }
+        syncingNote = job.snapshot.noteID
         syncTask = Task { [weak self] in
             await self?.send(job)
             self?.syncTask = nil
+            self?.syncingNote = nil
             self?.pump()
         }
     }
@@ -635,6 +642,11 @@ final class LiveShareService: ObservableObject {
                 return
             default:
                 throw LiveError.refused(hello.text("message") ?? "\(paired.name) didn't accept the note.")
+            }
+            if job.state == .stopped {
+                // Only that this is the last copy: "Off" sends no more pages.
+                try await commit(job, over: connection)
+                return
             }
             let stored = hello.fields["pages"] as? [String: String] ?? [:]
             let drawing = snapshot.drawing, pageCount = snapshot.pageCount, style = snapshot.style
