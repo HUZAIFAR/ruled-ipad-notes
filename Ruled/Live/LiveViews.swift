@@ -146,7 +146,7 @@ struct LivePanel: View {
         if live.consent != .given {
             return "This note was shared with “\(session.title)”. It isn’t being sent unless you continue."
         }
-        return "This note was shared with “\(session.title)” on a computer that isn’t connected now, so it isn’t being sent. Connecting that computer again carries on."
+        return "This note was shared with “\(session.title)” on a computer that isn’t connected now, so it isn’t being sent. Connecting that computer again carries on. If Ruled Live was reinstalled on it, pick a session again."
     }
 
     // MARK: Provider Switcher
