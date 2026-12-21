@@ -178,7 +178,10 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             for delay in [0, 0.6] {
                 NotificationCenter.default.publisher(for: name)
                     .delay(for: .seconds(delay), scheduler: DispatchQueue.main)
-                    .sink { [weak self] _ in self?.claimKeyboard() }
+                    .sink { [weak self] _ in
+                        self?.claimKeyboard()
+                        self?.updateUndoState()
+                    }
                     .store(in: &cancellables)
             }
         }
@@ -1216,8 +1219,12 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     // after it, for undo (onUndoableChange; an editing session in a text box
     // or sticky is one action). The undo step puts the previous array back.
 
+    /// A text box or sticky changed since its last undo step.
+    private var typedSinceStep = false
+
     /// Registers a finished overlay action that is already on screen.
     private func overlayActionFinished(_ after: NoteEdit, before: NoteEdit, actionName: String) {
+        typedSinceStep = false
         // Never while undo or redo is running: the step would land on the wrong stack.
         guard !noteUndoManager.isUndoing, !noteUndoManager.isRedoing, after != before else { return }
         registerUndo(after, undo: before, actionName: actionName)
@@ -1226,6 +1233,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private func stickiesChanged(_ notes: [StickyNote]) {
         guard notes != lastStickies else { return }
         lastStickies = notes
+        typedSinceStep = true
+        updateUndoState()
         if model.stickyCount != notes.count { model.stickyCount = notes.count }
         markUnsaved(.stickies)
         LiveShareService.shared.noteDidChange()
@@ -1234,6 +1243,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private func textBoxesChanged(_ boxes: [PageTextBox]) {
         guard boxes != lastBoxes else { return }
         lastBoxes = boxes
+        typedSinceStep = true
+        updateUndoState()
         markUnsaved(.textBoxes)
         overlayVersion &+= 1
         LiveShareService.shared.noteDidChange()
@@ -1401,6 +1412,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         registerWaitingStepsNow()
         commitOpenOverlaySteps()
         registeringBeforeUndo = false
+        typedSinceStep = false
         gesturesPausedUntil = CACurrentMediaTime() + 0.5
         return true
     }
@@ -1800,7 +1812,9 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         // While the ink is hidden the canvas holds a blank stand-in drawing,
         // which undo and redo must not touch.
         let inkShown = hiddenDrawing == nil
-        let canUndo = inkShown && noteUndoManager.canUndo
+        // Typing isn't on the stack until it ends, but Undo puts it there first.
+        let hasTyped = typedSinceStep && Self.focusedText(in: view) != nil
+        let canUndo = inkShown && (noteUndoManager.canUndo || hasTyped)
         let canRedo = inkShown && noteUndoManager.canRedo
         if model.canUndo != canUndo { model.canUndo = canUndo }
         if model.canRedo != canRedo { model.canRedo = canRedo }
