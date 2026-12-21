@@ -2778,12 +2778,13 @@ extension LibraryStore {
         return (try? JSONDecoder().decode(ListedIDs.self, from: data))?.all
     }
 
-    /// Removes the copies kept of these notes' files that couldn't be read
-    /// (`<note id>.<ext>.unreadable-…`).
+    /// Removes what else is named after these notes: copies of files that
+    /// couldn't be read (`<note id>.<ext>.unreadable-…`) and what a write cut
+    /// short by a kill left behind.
     private func removeUnreadableCopies(of ids: Set<UUID>) {
         let fm = FileManager.default
         for folder in [notesURL, stickiesURL, textBoxesURL, tapesURL] {
-            for name in (try? fm.contentsOfDirectory(atPath: folder.path)) ?? [] where name.contains(".unreadable-") {
+            for name in (try? fm.contentsOfDirectory(atPath: folder.path)) ?? [] where name.dropFirst(36).first == "." {
                 guard let id = UUID(uuidString: String(name.prefix(36))), ids.contains(id) else { continue }
                 try? fm.removeItem(at: folder.appendingPathComponent(name))
             }
