@@ -92,6 +92,7 @@ IDLE_SECONDS = 60
 DIALOG_SECONDS = 120
 DIALOG_GAP = 60                 # at most one code dialog this often, whoever asks
 DIALOGS_PER_ADDRESS = 3         # code dialogs one address can open in an hour
+DIALOGS_PER_HOUR = 10           # code dialogs all addresses together can open in an hour
 ADDRESS_TRIES = 5               # wrong codes from one address before it waits for a new code
 CODE_TRIES = 20                 # wrong codes from anywhere before connecting locks until a new code
 TRACKED_ADDRESSES = 512
@@ -1472,6 +1473,7 @@ class PairingLimits:
         self.generation = None
         self.guesses = collections.OrderedDict()  # address -> [wrong codes, monotonic time of next try]
         self.dialogs = collections.OrderedDict()  # address -> [monotonic times of its dialogs]
+        self.all_dialogs = []  # monotonic times of every address's dialogs
         self.next_dialog = 0.0
         self.dialog_open = False
 
@@ -1481,6 +1483,7 @@ class PairingLimits:
             self.generation = generation
             self.guesses.clear()
             self.dialogs.clear()
+            self.all_dialogs.clear()
             self.next_dialog = 0.0
 
     @staticmethod
@@ -1784,7 +1787,8 @@ class Receiver:
 
     def _show_code(self, name, address):
         """Shows the code in a dialog on this computer: one at a time, at most one a
-        minute, and at most DIALOGS_PER_ADDRESS an hour for one address. Returns
+        minute, and at most DIALOGS_PER_ADDRESS an hour for one address and
+        DIALOGS_PER_HOUR for all of them (addresses are easy to change). Returns
         (a dialog shows the code now, seconds until another can be shown)."""
         limits = self.limits
         with limits.lock:
@@ -1797,10 +1801,14 @@ class Receiver:
             wait = limits.next_dialog - now
             if len(times) >= DIALOGS_PER_ADDRESS:
                 wait = max(wait, times[0] + 3600 - now)
+            limits.all_dialogs[:] = [t for t in limits.all_dialogs if now - t < 3600]
+            if len(limits.all_dialogs) >= DIALOGS_PER_HOUR:
+                wait = max(wait, limits.all_dialogs[0] + 3600 - now)
             if wait > 0:
                 _noise.log("%s (%s) asked for the security code again too soon; no dialog" % (name, address))
                 return False, int(math.ceil(wait))
             times.append(now)
+            limits.all_dialogs.append(now)
             limits.dialog_open = True
             limits.next_dialog = now + DIALOG_GAP
         code = pretty_code(self.code.current())
