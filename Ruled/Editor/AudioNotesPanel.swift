@@ -575,7 +575,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
             try activateSession(.playAndRecord, options: [.defaultToSpeaker])
         } catch {
             deactivateSession()
-            errorMessage = error.localizedDescription
+            errorMessage = "Couldn’t start recording: a call or another app is using the audio."
             return false
         }
 
