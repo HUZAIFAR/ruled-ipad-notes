@@ -208,7 +208,7 @@ struct NoteEditorView: View {
             Button("Cancel", role: .cancel) {}
             Button("Delete Page", role: .destructive) { model.canvas?.deletePage(pageToDelete - 1) }
         } message: {
-            Text("The ink on this page is removed and the pages after it move up. You can undo this.")
+            Text("Everything on this page is removed, and the pages after it move up. You can undo this.")
         }
         .sheet(isPresented: $showPages, onDismiss: { model.canvas?.claimKeyboard() }) {
             PagesOverview(model: model)

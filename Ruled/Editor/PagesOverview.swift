@@ -12,6 +12,8 @@ struct PagesOverview: View {
     @State private var pageToDelete = 0
     @State private var tab: OverviewTab = .all
     @State private var outline: [PDFOutlineEntry] = []
+    /// Page changes made here that Undo can still take back.
+    @State private var changes = 0
 
     private enum OverviewTab: Hashable {
         case all, bookmarked, outline
@@ -116,6 +118,15 @@ struct PagesOverview: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
+                // Only for what was changed here, not for ink written before.
+                if changes > 0 {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button { model.canvas?.undo() } label: {
+                            Label("Undo", systemImage: "arrow.uturn.backward")
+                        }
+                        .disabled(!model.canUndo)
+                    }
+                }
             }
         }
         .preferredColorScheme(.light)
@@ -127,6 +138,8 @@ struct PagesOverview: View {
                 }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .NSUndoManagerDidUndoChange)) { undone($0, by: -1) }
+        .onReceive(NotificationCenter.default.publisher(for: .NSUndoManagerDidRedoChange)) { undone($0, by: 1) }
         .onChange(of: model.bookmarkedPages) { _, new in
             if tab == .bookmarked && new.isEmpty { tab = .all }
         }
@@ -134,7 +147,7 @@ struct PagesOverview: View {
             Button("Cancel", role: .cancel) {}
             Button("Delete Page", role: .destructive) { delete(pageToDelete) }
         } message: {
-            Text("The ink on this page is removed and the pages after it move up. You can undo this.")
+            Text("Everything on this page is removed, and the pages after it move up. You can undo this.")
         }
     }
 
@@ -181,6 +194,7 @@ struct PagesOverview: View {
     private func toggleBookmark(_ index: Int) {
         if let canvas = model.canvas {
             canvas.toggleBookmark(index)
+            changes += 1
             return
         }
         if model.bookmarkedPages.contains(index) {
@@ -191,21 +205,32 @@ struct PagesOverview: View {
         model.store.setBookmarkedPages(model.bookmarkedPages, for: model.noteID)
     }
 
+    /// The note's last step was undone or redone (from here, or with a
+    /// keyboard): any page may look different.
+    private func undone(_ notification: Notification, by step: Int) {
+        guard let canvas = model.canvas, notification.object as? UndoManager === canvas.noteUndoManager else { return }
+        changes = max(0, changes + step)
+        thumbnails.update(canvas.activeDrawing, pdfPageMap: model.pdfPageMap, layers: canvas.pageLayersNow, from: 0)
+    }
+
     private func duplicate(_ index: Int) {
         guard let canvas = model.canvas else { return }
         canvas.duplicatePage(index)
+        changes += 1
         thumbnails.update(canvas.activeDrawing, pdfPageMap: model.pdfPageMap, layers: canvas.pageLayersNow, from: index + 1)
     }
 
     private func insert(after index: Int) {
         guard let canvas = model.canvas else { return }
         canvas.insertPage(after: index)
+        changes += 1
         thumbnails.update(canvas.activeDrawing, pdfPageMap: model.pdfPageMap, layers: canvas.pageLayersNow, from: index + 1)
     }
 
     private func delete(_ index: Int) {
         guard let canvas = model.canvas else { return }
         canvas.deletePage(index)
+        changes += 1
         thumbnails.update(canvas.activeDrawing, pdfPageMap: model.pdfPageMap, layers: canvas.pageLayersNow, from: index)
     }
 }
