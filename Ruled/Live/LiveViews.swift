@@ -107,6 +107,7 @@ struct LivePanel: View {
                     if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
                 }
                 .font(.subheadline.weight(.semibold))
+                turnOff
             }
         } else if let pairing = live.pairing {
             pairingView(pairing)
@@ -115,13 +116,41 @@ struct LivePanel: View {
                 if live.pairedMacMissing, !live.otherMacs.isEmpty {
                     otherMacs(missing: paired.name)
                 }
+                if live.waitingSession != nil { turnOff }
                 providerPicker
                 sessionPicker
                 status
                 macFooter(paired)
             }
         } else {
-            macList
+            VStack(alignment: .leading, spacing: 12) {
+                macList
+                turnOff
+            }
+        }
+    }
+
+    /// Off for this note where the session list, with its own Off row, isn't shown
+    /// or doesn't have the note's session.
+    @ViewBuilder
+    private var turnOff: some View {
+        if let session = live.currentSession ?? live.waitingSession {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(live.currentSession != nil
+                     ? "This note is shared with “\(session.title)”."
+                     : "This note was shared with “\(session.title)” on a computer that isn’t connected now, so it isn’t being sent. Connecting that computer again carries on.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Turn Off for This Note") { live.share(with: nil) }
+                    .font(.footnote.weight(.semibold))
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 12).fill(Color(uiColor: .secondarySystemBackground)))
         }
     }
 

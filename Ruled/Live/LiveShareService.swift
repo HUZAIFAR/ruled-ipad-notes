@@ -229,6 +229,9 @@ final class LiveShareService: ObservableObject {
     @Published private(set) var sessionList: SessionList = .idle
     /// The Claude session the open note is shared with, or nil when it stays on this iPad.
     @Published private(set) var currentSession: ClaudeSession?
+    /// The session chosen for the open note on a computer that isn't the paired one.
+    /// Nothing is sent to it, but the choice stands until it's turned off.
+    @Published private(set) var waitingSession: ClaudeSession?
     @Published private(set) var paired: PairedMac?
     @Published private(set) var macs: [Mac] = []
     @Published private(set) var localNetworkDenied = false
@@ -365,7 +368,11 @@ final class LiveShareService: ObservableObject {
     var otherMacs: [Mac] { macs.filter { $0.id != paired?.id } }
 
     var indicator: Indicator {
-        guard currentSession != nil else { return .off }
+        guard currentSession != nil else {
+            // Not being sent is what's expected here, unless the Mac has just
+            // turned this iPad away.
+            return waitingSession != nil && pairingError != nil ? .problem : .off
+        }
         if paired == nil || localNetworkDenied || lastError != nil { return .problem }
         if isSending || lastSent == nil { return .sending }
         return .upToDate
@@ -375,7 +382,7 @@ final class LiveShareService: ObservableObject {
 
     func attach(_ source: LiveNoteSource) {
         self.source = source
-        currentSession = noteSessions[source.liveNoteID.uuidString]
+        linksChanged()
         if currentSession != nil {
             // Closed a moment ago and open again: its next pass covers the last one.
             finalJobs.removeAll { $0.snapshot.noteID == source.liveNoteID }
@@ -393,7 +400,7 @@ final class LiveShareService: ObservableObject {
             finalJobs.append(Job(snapshot: snapshot, session: session, computer: computer, state: .closed))
         }
         self.source = nil
-        currentSession = nil
+        linksChanged()
         currentRequest = nil
         debounceTask?.cancel()
         stopHeartbeat()
@@ -402,10 +409,11 @@ final class LiveShareService: ObservableObject {
     }
 
     /// Shares the open note with a Claude session, or keeps it on this iPad (nil).
+    /// Off works with no computer paired too.
     func share(with session: ClaudeSession?) {
         guard let source else { return }
         let previous = currentSession
-        guard session?.id != previous?.id || session?.provider != previous?.provider else { return }
+        guard session?.id != previous?.id || session?.provider != previous?.provider || waitingSession != nil else { return }
         // Pages still on their way go no further, not even to finish the pass.
         finalJobs.removeAll { $0.snapshot.noteID == source.liveNoteID }
         if syncingNote == source.liveNoteID { syncTask?.cancel() }
@@ -465,8 +473,11 @@ final class LiveShareService: ObservableObject {
             active = links.filter { $0.value.computer == computer }.mapValues(\.session)
         }
         if noteSessions != active { noteSessions = active }
-        let current = source.flatMap { active[$0.liveNoteID.uuidString] }
+        let note = source?.liveNoteID.uuidString
+        let current = note.flatMap { active[$0] }
         if currentSession != current { currentSession = current }
+        let waiting = current == nil ? note.flatMap { links[$0]?.session } : nil
+        if waitingSession != waiting { waitingSession = waiting }
     }
 
     // MARK: The Mac's Claude sessions
