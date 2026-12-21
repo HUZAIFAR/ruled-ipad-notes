@@ -1445,8 +1445,21 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         scrollToPage(0, animated: true)
     }
 
+    /// The last page with anything on it, not the blank one kept after it. In
+    /// an empty note, the last page.
     func goToLastPage() {
-        scrollToPage(max(0, model.pageCount - 1), animated: true)
+        let last = model.pageCount - 1
+        scrollToPage(min(last, lastUsedPage ?? last), animated: true)
+    }
+
+    /// The last page (from 0) with ink, a sticky note, text box, image, tape
+    /// or PDF page on it.
+    private var lastUsedPage: Int? {
+        var used = overlayRects().map { PageLayout.pageIndex(atY: $0.midY) }
+        let ink = Self.bounds(of: activeDrawing.strokes)
+        if !ink.isEmpty { used.append(PageLayout.pageIndex(atY: ink.maxY)) }
+        if let pdf = model.pdfPageMap?.lastIndex(where: { $0 != nil }) { used.append(pdf) }
+        return used.max()
     }
 
     /// Every page-indexed layer as it is now, for the undo side of a page edit.
