@@ -211,6 +211,14 @@ final class LiveShareService: ObservableObject {
         case checking(Mac)
     }
 
+    /// The user's answer to LiveConsentView: notes may go to their own computer,
+    /// where AI assistants can read them. Until it's `given`, nothing is sent and
+    /// no computer is looked for.
+    enum Consent { case notAsked, declined, given }
+
+    /// Raise it when LiveConsentView says something new that needs a new answer.
+    private static let consentVersion = 1
+
     enum Indicator { case off, upToDate, sending, problem }
 
     enum SessionList: Equatable {
@@ -232,6 +240,7 @@ final class LiveShareService: ObservableObject {
     /// The session chosen for the open note on a computer that isn't the paired one.
     /// Nothing is sent to it, but the choice stands until it's turned off.
     @Published private(set) var waitingSession: ClaudeSession?
+    @Published private(set) var consent: Consent = .notAsked
     @Published private(set) var paired: PairedMac?
     @Published private(set) var macs: [Mac] = []
     @Published private(set) var localNetworkDenied = false
@@ -312,6 +321,8 @@ final class LiveShareService: ObservableObject {
     private enum Keys {
         static let noteSessions = "live.noteClaudeSessions"
         static let paired = "live.pairedMac"
+        /// The consentVersion agreed to, or 0 for "Not Now".
+        static let consent = "live.consent"
         static let deviceID = "live.deviceID"
     }
 
@@ -329,6 +340,9 @@ final class LiveShareService: ObservableObject {
         // Links from before computers were recorded belong to the one connected now.
         for note in links.keys where links[note]?.computer == nil {
             links[note]?.computer = mac?.certificate ?? LiveLink.unknownComputer
+        }
+        if let version = defaults.object(forKey: Keys.consent) as? Int {
+            consent = version == 0 ? .declined : version >= Self.consentVersion ? .given : .notAsked
         }
         if let mac, LiveKeychain.token(for: mac.id) != nil { paired = mac }
         linksChanged()
@@ -369,13 +383,69 @@ final class LiveShareService: ObservableObject {
 
     var indicator: Indicator {
         guard currentSession != nil else {
-            // Not being sent is what's expected here, unless the Mac has just
-            // turned this iPad away.
-            return waitingSession != nil && pairingError != nil ? .problem : .off
+            // Not being sent is what's expected here, unless it waits for the
+            // consent question or the Mac has just turned this iPad away.
+            let unexpected = pairingError != nil || (consent == .notAsked && paired != nil)
+            return waitingSession != nil && unexpected ? .problem : .off
         }
         if paired == nil || localNetworkDenied || lastError != nil { return .problem }
         if isSending || lastSent == nil { return .sending }
         return .upToDate
+    }
+
+    // MARK: Consent
+
+    func giveConsent() {
+        guard consent != .given else { return }
+        consent = .given
+        defaults.set(Self.consentVersion, forKey: Keys.consent)
+        linksChanged()
+        resetStatus()
+        updateBrowsing()
+        refreshSessions()
+        if currentSession != nil {
+            startHeartbeat()
+            requestSync()
+        }
+    }
+
+    /// "Not Now". Notes shared before the question keep their session, but nothing is sent.
+    func declineConsent() {
+        guard consent != .given else { return }
+        consent = .declined
+        defaults.set(0, forKey: Keys.consent)
+    }
+
+    /// Takes the consent back: everything stops at once, without a last word to the
+    /// computer, and every note goes back to Off.
+    func withdrawConsent() {
+        consent = .declined
+        defaults.set(0, forKey: Keys.consent)
+        stopSending()
+        stopHeartbeat()
+        cancelPairing()
+        pairingError = nil
+        links = [:]
+        saveLinks()
+        linksChanged()
+        resetStatus()
+        claudeSessions = []
+        sessionList = .idle
+        macs = []
+        updateBrowsing()
+    }
+
+    /// A note shared before Live asked for consent is open: ask now, so sharing
+    /// doesn't just stop without a word.
+    private func askAboutOpenNote() {
+        guard consent == .notAsked, paired != nil, waitingSession != nil else { return }
+        Task { [weak self] in
+            // Whatever the note shows on opening goes first.
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard let self, self.consent == .notAsked, self.waitingSession != nil,
+                  let editor = self.source as? UIViewController else { return }
+            LiveConsentView.present(over: editor)
+        }
     }
 
     // MARK: The open note
@@ -389,6 +459,7 @@ final class LiveShareService: ObservableObject {
         }
         resetStatus()
         updateBrowsing()
+        askAboutOpenNote()
         guard currentSession != nil else { return }
         startHeartbeat()
         requestSync()
@@ -465,11 +536,11 @@ final class LiveShareService: ObservableObject {
         }
     }
 
-    /// Works out again which notes are shared, after a choice was made or the
-    /// paired Mac changed.
+    /// Works out again which notes are shared, after a choice was made, the paired
+    /// Mac changed or the consent did.
     private func linksChanged() {
         var active: [String: ClaudeSession] = [:]
-        if let computer = paired?.certificate {
+        if consent == .given, let computer = paired?.certificate {
             active = links.filter { $0.value.computer == computer }.mapValues(\.session)
         }
         if noteSessions != active { noteSessions = active }
@@ -495,7 +566,7 @@ final class LiveShareService: ObservableObject {
 
     /// Asks the Mac for its Claude Code sessions.
     func refreshSessions() {
-        guard let paired, let token = LiveKeychain.token(for: paired.id) else { return }
+        guard consent == .given, let paired, let token = LiveKeychain.token(for: paired.id) else { return }
         guard let pin = paired.certificate else {
             forget(message: "Connect \(paired.name) again with the security code it shows.")
             return
@@ -754,6 +825,7 @@ final class LiveShareService: ObservableObject {
     /// certificate; otherwise it's why the others couldn't be reached.
     private func openPinned(_ mac: Mac, pin: String, timeout: TimeInterval,
                             preferred: NWEndpoint? = nil) async throws -> LiveConnection {
+        guard consent == .given else { throw LiveError.closed }
         var order = mac.endpoints
         for first in [goodEndpoints[mac.id], preferred].compactMap({ $0 }) {
             if let index = order.firstIndex(of: first) { order.insert(order.remove(at: index), at: 0) }
@@ -918,6 +990,7 @@ final class LiveShareService: ObservableObject {
     /// pass after closing a note or leaving the app needs the Mac's address).
     /// Never in the background once those sends are done.
     private var needsBrowsing: Bool {
+        guard consent == .given else { return false }
         let owed = syncTask != nil || !finalJobs.isEmpty || currentRequest != nil
         return owed || (!inBackground && (panelOpen || isSharing || pairing != nil))
     }
@@ -1037,6 +1110,7 @@ final class LiveShareService: ObservableObject {
 
     /// Step 1: the Mac shows its security code (a new one every day, and after each use).
     func connect(to mac: Mac) {
+        guard consent == .given else { return }
         pairingTask?.cancel()
         pairingError = nil
         pairingCertificate = nil

@@ -63,21 +63,28 @@ struct LivePanel: View {
     @State private var showAll = false
     @State private var code = ""
     @State private var confirmForget = false
+    @State private var confirmTurnOff = false
+    @Environment(\.dismiss) private var dismiss
     @FocusState private var codeFocused: Bool
     private static let shortList = 6
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Live to Computer")
-                    .font(.headline)
-                Text("Share this note with Claude Code, Antigravity, or Codex on your Mac or Windows PC as you write.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            if live.consent == .given {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Live to Computer")
+                        .font(.headline)
+                    Text("Share this note with Claude Code, Antigravity, or Codex on your Mac or Windows PC as you write.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Divider()
+                content
+            } else {
+                LiveConsentView { agreed in if !agreed { dismiss() } }
+                turnOff
             }
-            Divider()
-            content
         }
         .padding(width < 360 ? 16 : 20)
         .frame(width: width)
@@ -90,6 +97,12 @@ struct LivePanel: View {
             live.panelDidAppear()
         }
         .onDisappear { live.panelDidDisappear() }
+        .alert("Turn off Live to Computer?", isPresented: $confirmTurnOff) {
+            Button("Turn Off", role: .destructive) { live.withdrawConsent() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Ruled stops sending notes and looking for your computer, and every note goes back to Off. Pages already sent stay on the computer.")
+        }
     }
 
     @ViewBuilder
@@ -126,6 +139,10 @@ struct LivePanel: View {
             VStack(alignment: .leading, spacing: 12) {
                 macList
                 turnOff
+                Button("Turn Off Live to Computer…") { confirmTurnOff = true }
+                    .font(.footnote)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
             }
         }
     }
@@ -136,9 +153,7 @@ struct LivePanel: View {
     private var turnOff: some View {
         if let session = live.currentSession ?? live.waitingSession {
             VStack(alignment: .leading, spacing: 2) {
-                Text(live.currentSession != nil
-                     ? "This note is shared with “\(session.title)”."
-                     : "This note was shared with “\(session.title)” on a computer that isn’t connected now, so it isn’t being sent. Connecting that computer again carries on.")
+                Text(turnOffReason(session))
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -152,6 +167,14 @@ struct LivePanel: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 12).fill(Color(uiColor: .secondarySystemBackground)))
         }
+    }
+
+    private func turnOffReason(_ session: ClaudeSession) -> String {
+        if live.currentSession != nil { return "This note is shared with “\(session.title)”." }
+        if live.consent != .given {
+            return "This note was shared with “\(session.title)”. It isn’t being sent unless you continue."
+        }
+        return "This note was shared with “\(session.title)” on a computer that isn’t connected now, so it isn’t being sent. Connecting that computer again carries on."
     }
 
     // MARK: Provider Switcher
@@ -413,6 +436,7 @@ struct LivePanel: View {
             Spacer(minLength: 8)
             Menu {
                 Button("Forget This Mac", role: .destructive) { confirmForget = true }
+                Button("Turn Off Live to Computer…", role: .destructive) { confirmTurnOff = true }
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .font(.system(size: 17))
@@ -562,5 +586,75 @@ struct LivePanel: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+}
+
+/// Asked once, before Ruled looks for a computer or sends anything: where shared
+/// notes go, and which AI assistants can read them there. Raise
+/// `LiveShareService.consentVersion` if what it says changes in substance.
+struct LiveConsentView: View {
+    /// After the answer is stored: whether the user agreed.
+    let onAnswer: (Bool) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Share notes with your computer?")
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            point("laptopcomputer", "Notes you share go over your Wi‑Fi to Ruled Live, the companion on your own Mac or PC. That’s the whole note: its title, handwriting, typed text, images and PDF pages.")
+            point("sparkles", "AI assistants you run on that computer can read them: Claude Code (Anthropic), Codex (OpenAI) and Antigravity (Google). They may send them to those companies, under those companies’ own terms.")
+            point("hand.raised", "Ruled doesn’t send your notes anywhere else. You pick which notes to share. You can turn a note Off, or turn all of this off here, at any time.")
+            HStack(spacing: 12) {
+                Button { answer(false) } label: {
+                    Text("Not Now").frame(maxWidth: .infinity, minHeight: 30)
+                }
+                .buttonStyle(.bordered)
+                Button { answer(true) } label: {
+                    Text("Continue").frame(maxWidth: .infinity, minHeight: 30)
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+    }
+
+    private func point(_ symbol: String, _ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: symbol)
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 24)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.subheadline)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func answer(_ agreed: Bool) {
+        if agreed {
+            LiveShareService.shared.giveConsent()
+        } else {
+            LiveShareService.shared.declineConsent()
+        }
+        onAnswer(agreed)
+    }
+
+    /// As a sheet over the editor. Not while something else is on screen: the Live
+    /// panel asks the same question whenever it's opened.
+    @MainActor
+    static func present(over editor: UIViewController) {
+        guard let root = editor.viewIfLoaded?.window?.rootViewController, root.presentedViewController == nil else { return }
+        let sheet = UIHostingController(rootView: AnyView(EmptyView()))
+        sheet.rootView = AnyView(
+            ScrollView {  // for a small window or very large text
+                LiveConsentView { [weak sheet] _ in sheet?.dismiss(animated: true) }
+                    .padding(24)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(idealWidth: 440, maxWidth: 440)
+        )
+        sheet.modalPresentationStyle = .formSheet
+        sheet.isModalInPresentation = true  // it needs an answer
+        sheet.sizingOptions = .preferredContentSize
+        root.present(sheet, animated: true)
     }
 }
