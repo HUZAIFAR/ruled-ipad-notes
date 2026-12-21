@@ -13,6 +13,7 @@ struct EditorToolbar: View {
     /// Lives here, not in the button: ViewThatFits rebuilds the button when the
     /// layout variant changes, which used to close the open Live popover.
     @State private var showLive = false
+    @State private var barWidth: CGFloat = 0
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -32,6 +33,13 @@ struct EditorToolbar: View {
                 .ignoresSafeArea(edges: .top)
         )
         .background { cornerInsetReader }
+        .background {
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { barWidth = geo.size.width }
+                    .onChange(of: geo.size.width) { _, width in barWidth = width }
+            }
+        }
         .onChange(of: model.tool) { _, tool in
             // The long hint lives in a toast so the options row stays narrow.
             if tool == .tape { model.showToast("Drag over answers · tap to peel · hold to delete") }
@@ -134,6 +142,11 @@ struct EditorToolbar: View {
                     .onChange(of: inset) { _, inset in cornerInset = inset }
             }
         }
+    }
+
+    /// A popover can't be wider than its window, less a small margin.
+    private var livePanelWidth: CGFloat {
+        barWidth > 0 ? min(400, max(280, barWidth - 20)) : 400
     }
 
     // MARK: Groups
@@ -462,7 +475,7 @@ struct EditorToolbar: View {
 
             moreMenu(pages: pages, tight: tight)
 
-            ToolbarLiveButton(isPresented: $showLive, width: tight ? 36 : 44)
+            ToolbarLiveButton(isPresented: $showLive, width: tight ? 36 : 44, panelWidth: livePanelWidth)
 
             Menu {
                 Section("Share whole note") {
@@ -782,6 +795,7 @@ struct EditorToolbar: View {
 private struct ToolbarLiveButton: View {
     @Binding var isPresented: Bool
     var width: CGFloat = 44
+    let panelWidth: CGFloat
     @ObservedObject private var live = LiveShareService.shared
 
     var body: some View {
@@ -801,7 +815,7 @@ private struct ToolbarLiveButton: View {
                 }
         }
         .popover(isPresented: $isPresented, arrowEdge: .top) {
-            LivePanel()
+            LivePanel(width: panelWidth)
                 .presentationCompactAdaptation(.popover)
         }
         .accessibilityLabel("Live to Computer")
