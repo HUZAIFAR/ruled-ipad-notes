@@ -29,6 +29,8 @@ final class StickyNotesOverlay: UIView {
 
     /// Notes at the start of the current drag/resize gesture.
     private var gestureBefore: [StickyNote]?
+    /// The note the current text-editing session is in.
+    private var textSessionID: UUID?
     /// Notes when the current text-editing session began.
     private var textSessionBefore: [StickyNote]?
 
@@ -293,7 +295,7 @@ final class StickyNotesOverlay: UIView {
                 v.onResize = { [weak self] id, deltaScreen, ended in self?.resize(id, deltaScreen: deltaScreen, ended: ended) }
                 v.onDelete = { [weak self] id in self?.delete(id) }
                 v.onBringToFront = { [weak self] id in self?.bringToFront(id) }
-                v.onBeginEditing = { [weak self] _ in self?.beginTextSession() }
+                v.onBeginEditing = { [weak self] id in self?.beginTextSession(id) }
                 v.onEndEditing = { [weak self] _ in self?.endTextSessionSoon() }
                 addSubview(v)
                 views[note.id] = v
@@ -328,9 +330,13 @@ final class StickyNotesOverlay: UIView {
 
     // MARK: Text-editing sessions (one undo step per session)
 
-    private func beginTextSession() {
+    private func beginTextSession(_ id: UUID) {
         DispatchQueue.main.async { [weak self] in self?.revealEditingNote() }
-        guard !isApplyingExternalState, textSessionBefore == nil else { return }
+        guard !isApplyingExternalState else { return }
+        // Going straight from one note to another ends the first one's session.
+        if textSessionID != id { endTextSession() }
+        textSessionID = id
+        guard textSessionBefore == nil else { return }
         textSessionBefore = notes
     }
 

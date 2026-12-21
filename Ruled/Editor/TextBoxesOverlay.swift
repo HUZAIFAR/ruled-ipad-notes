@@ -68,12 +68,19 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         onUndoableChange?(current.before, boxes, current.actionName)
     }
 
+    /// Without the boxes that have nothing in them, which aren't kept.
+    private static func kept(_ boxes: [PageTextBox]) -> [PageTextBox] {
+        boxes.filter { !isBlank($0) }
+    }
+
     private func endSession() {
         guard let current = session else { return }
         session = nil
         flushPendingChanges()
-        guard current.before != boxes else { return }
-        onUndoableChange?(current.before, boxes, current.actionName)
+        // A step that only adds or removes an empty box would undo nothing.
+        let before = Self.kept(current.before)
+        guard before != Self.kept(boxes) else { return }
+        onUndoableChange?(before, boxes, current.actionName)
     }
 
     /// True while the overlay itself ends editing (dismissing or deleting a
@@ -116,6 +123,17 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
                        name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
         nc.addObserver(self, selector: #selector(keyboardWillHide(_:)),
                        name: UIResponder.keyboardWillHideNotification, object: nil)
+        for name in [UITextView.textDidBeginEditingNotification, UITextField.textDidBeginEditingNotification] {
+            nc.addObserver(self, selector: #selector(textEditingBegan(_:)), name: name, object: nil)
+        }
+    }
+
+    /// Typing started somewhere else (a sticky, the title, a search field):
+    /// the open box closes, or its toolbar would stay over the page.
+    @objc private func textEditingBegan(_ note: Notification) {
+        guard let field = note.object as? UIView, let window, field.window === window,
+              let id = activeID, let view = views[id], !field.isDescendant(of: view) else { return }
+        dismissEditing()
     }
 
     // MARK: Keyboard avoidance
@@ -303,8 +321,11 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
             // Editing continues on top of the host's state; undo returns to it.
             session = activeID == nil ? nil : (newBoxes, session!.actionName)
         }
-        boxes = newBoxes
+        // An empty box can't be seen or found once it isn't being edited, so
+        // undo and old files don't bring one back.
+        boxes = newBoxes.filter { $0.id == activeID || !Self.isBlank($0) }
         syncViews()
+        if activeID == nil { session = nil }  // the next box's session starts from its own state
         isApplyingExternalState = false
         layoutBoxes()
     }
@@ -518,16 +539,16 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         isEndingEditing = false
         // What was done in the editing session goes on the stack first, so
         // Undo brings the box back as it was when deleted, typing included.
-        // A box added in this session and never written in leaves no step.
-        let addedBlank = session.map { open in !open.before.contains { $0.id == id } } == true
-            && boxes.first { $0.id == id }.map(Self.isBlank) == true
-        if addedBlank {
+        // A box emptied in this session goes in one step from how it was
+        // before; one added and never written in leaves no step.
+        let before: [PageTextBox]
+        if let open = session, boxes.first(where: { $0.id == id }).map(Self.isBlank) == true {
             session = nil
-            flushPendingChanges()
+            before = Self.kept(open.before)
         } else {
             commitPendingUndoStep()
+            before = boxes
         }
-        let before = boxes
         boxes.removeAll { $0.id == id }
         views.removeValue(forKey: id)?.removeFromSuperview()
         fittingHeights.forget(id)
@@ -537,7 +558,7 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         }
         typingSaver.cancel()
         onChange?(boxes, true)
-        guard !addedBlank, before != boxes else { return }
+        guard before != boxes else { return }
         onUndoableChange?(before, boxes, "Delete Text Box")
     }
 }
