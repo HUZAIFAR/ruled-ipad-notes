@@ -28,7 +28,7 @@ When you export or share a note, it goes where you send it from the system's sha
 
 ## Deleting your data
 
-Deleting a note removes it and everything in it from Ruled. Deleted notes may stay in Recently Deleted for up to 30 days, where you can remove them for good sooner. Deleting the app removes everything it stored on the device.
+Deleting a note removes it and everything in it from Ruled. Deleted notes stay in Recently Deleted for about 30 days (longer if you don't open Ruled), unless you remove them for good sooner. Deleting the app removes everything it stored on the device.
 
 ## Children
 
