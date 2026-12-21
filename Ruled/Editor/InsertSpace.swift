@@ -154,9 +154,14 @@ final class InsertSpace: NSObject, UIGestureRecognizerDelegate {
             return
         }
 
-        let rect = moving.map(\.renderBounds).reduce(CGRect.null) { $0.union($1) }.insetBy(dx: -2, dy: -2)
-        let sharp = canvasView.traitCollection.displayScale * host.zoomScale
-        let scale = min(sharp, BoxSelection.maxSnapshotSide / max(rect.width, rect.height, 1))
+        let inkRect = moving.map(\.renderBounds).reduce(CGRect.null) { $0.union($1) }.insetBy(dx: -2, dy: -2)
+        // Only what is on the screen is pictured: the page doesn't scroll
+        // during the drag, and the picture only moves down.
+        let z = max(host.zoomScale, 0.01)
+        let screen = canvasView.bounds.insetBy(dx: -20, dy: -20).applying(CGAffineTransform(scaleX: 1 / z, y: 1 / z))
+        let onScreen = inkRect.intersection(screen)
+        let rect = onScreen.isEmpty ? CGRect(x: inkRect.minX, y: inkRect.minY, width: 1, height: 1) : onScreen
+        let scale = BoxSelection.snapshotScale(for: rect, sharpest: canvasView.traitCollection.displayScale * z)
         var image: UIImage?
         UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
             image = PKDrawing(strokes: moving).image(from: rect, scale: scale)
@@ -168,7 +173,7 @@ final class InsertSpace: NSObject, UIGestureRecognizerDelegate {
         place(snapshot, at: rect)
 
         drag = Drag(start: y, page: page, rect: rect)
-        hideRealInk(in: rect)
+        hideRealInk(in: inkRect)
         setScrolling(false) // the picture doesn't scroll with the page
     }
 

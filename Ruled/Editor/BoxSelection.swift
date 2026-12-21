@@ -17,6 +17,14 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
 
     /// Longest side, in pixels, of the picture that stands in for ink being moved/resized.
     static let maxSnapshotSide: CGFloat = 4096
+    /// The most pixels in that picture (4 bytes each): nearly two screens' worth.
+    static let maxSnapshotPixels: CGFloat = 6_000_000
+
+    /// The scale to draw such a picture of `rect` at, `sharpest` if it isn't too big.
+    static func snapshotScale(for rect: CGRect, sharpest: CGFloat) -> CGFloat {
+        min(sharpest, maxSnapshotSide / max(rect.width, rect.height, 1),
+            sqrt(maxSnapshotPixels / max(rect.width * rect.height, 1)))
+    }
 
     /// A press with no delay, so the lasso/box starts the moment the Pencil lands.
     private let press = UILongPressGestureRecognizer()
@@ -364,7 +372,7 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
             .applying(CGAffineTransform(scaleX: 1 / z, y: 1 / z))
         let pictured = rect.intersection(nearby)
         let snapRect = pictured.isNull ? rect : pictured
-        let scale = min(sharp, Self.maxSnapshotSide / max(snapRect.width, snapRect.height, 1))
+        let scale = Self.snapshotScale(for: snapRect, sharpest: sharp)
         var image: UIImage?
         UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
             image = PKDrawing(strokes: moving).image(from: snapRect, scale: scale)
