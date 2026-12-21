@@ -316,6 +316,9 @@ struct FolderView: View {
     @State private var selection: Set<UUID> = []
     @State private var bulkDelete: BulkDelete?
     @State private var showRecentlyDeleted = false
+    /// Selected notes waiting for the user to confirm duplicating so many.
+    @State private var duplicateRequest: [UUID] = []
+    private static let copiesWithoutAsking = 3
 
     /// Merge mode: tapping a note adds it to (or takes it out of) the merge,
     /// and the notes merge in the order they were tapped.
@@ -583,7 +586,7 @@ struct FolderView: View {
                     let picked = selectedItems(folders: folders, notes: notes)
                     let pickedNotes = picked.filter(\.isNote).map(\.id)
                     Group {
-                        Button("Duplicate") { duplicate(pickedNotes) }
+                        Button("Duplicate") { confirmDuplicate(pickedNotes) }
                             .disabled(pickedNotes.isEmpty)
                             .accessibilityHint("Makes a copy of each selected note.")
                         Spacer()
@@ -705,6 +708,7 @@ struct FolderView: View {
         } message: {
             Text(bulkDelete?.message ?? "")
         }
+        .modifier(DuplicateAlert(notes: $duplicateRequest, duplicate: duplicate))
         .sheet(isPresented: $showRecentlyDeleted) { RecentlyDeletedView() }
         .sheet(item: $moveRequest) { request in
             MoveSheet(items: request.items) {
@@ -807,6 +811,12 @@ struct FolderView: View {
 
     private static func count(_ n: Int, _ noun: String) -> String? {
         n == 0 ? nil : "\(n) \(noun)\(n == 1 ? "" : "s")"
+    }
+
+    /// Asks first when there are many: a slip after Select All would fill
+    /// the library with copies.
+    private func confirmDuplicate(_ noteIDs: [UUID]) {
+        if noteIDs.count > Self.copiesWithoutAsking { duplicateRequest = noteIDs } else { duplicate(noteIDs) }
     }
 
     private func duplicate(_ noteIDs: [UUID]) {
@@ -970,6 +980,25 @@ private struct KeepToolbarWhileSearching: ViewModifier {
             content.searchPresentationToolbarBehavior(.avoidHidingContent)
         } else {
             content
+        }
+    }
+}
+
+/// Asks before duplicating `notes`; shown while there are any.
+private struct DuplicateAlert: ViewModifier {
+    @Binding var notes: [UUID]
+    let duplicate: ([UUID]) -> Void
+
+    func body(content: Content) -> some View {
+        content.alert("Duplicate \(notes.count) Notes?",
+                      isPresented: Binding(get: { !notes.isEmpty }, set: { if !$0 { notes = [] } })) {
+            Button("Cancel", role: .cancel) { notes = [] }
+            Button("Duplicate") {
+                duplicate(notes)
+                notes = []
+            }
+        } message: {
+            Text("A copy of each selected note is made beside it.")
         }
     }
 }
