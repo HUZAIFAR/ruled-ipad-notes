@@ -9,7 +9,7 @@ Apple's privacy-manifest and export-compliance documentation as of December 2026
 
 | Item | How it was checked |
 |---|---|
-| Privacy manifest, `Ruled/PrivacyInfo.xcprivacy`: no tracking, no tracking domains, no collected data, and three required-reason APIs: **UserDefaults → CA92.1**, **file timestamps → C617.1**, **system boot time → 35F9.1** | The two scans under "Notes on the manifest", run on a Release device build. The file is in the built `.app`. |
+| Privacy manifest, `Ruled/PrivacyInfo.xcprivacy`: no tracking, no tracking domains, no collected data, and four required-reason APIs: **UserDefaults → CA92.1**, **file timestamps → C617.1**, **system boot time → 35F9.1**, **disk space → E174.1** | The two scans under "Notes on the manifest", run on a Release device build. The file is in the built `.app`. |
 | Export compliance: `ITSAppUsesNonExemptEncryption = NO` (build setting `INFOPLIST_KEY_ITSAppUsesNonExemptEncryption`) | The built `Info.plist` has `false`. |
 | Release device builds declare only `_ruledlive._tcp`. The simulator-only test type `_ruledlive-dev._tcp` is removed by the "Strip simulator-only Bonjour type" build phase. | `plutil -p` on the Info.plist of a clean Release-iphoneos build, an incremental one and an archive. Debug builds and simulator builds keep both types. |
 | App icon: a single 1024×1024 RGB PNG with no alpha channel | `sips` |
@@ -19,17 +19,18 @@ Apple's privacy-manifest and export-compliance documentation as of December 2026
 ### Notes on the manifest
 
 - **System boot time (35F9.1):** the page bitmap cache and the library's drag and drop read `ProcessInfo.systemUptime` to measure the time between events in the app, which is what 35F9.1 covers. Ruled also calls `CACurrentMediaTime()` (laser pointer fade, hold-to-snap timing), which isn't on Apple's list.
-- **File timestamps (C617.1):** the PNG/PDF export cleans up its own temp folder by modification date. Audio notes read `creationDateKey` on recordings in the app container, which C617.1 also covers. The CollaNote import reads file *sizes* (`fileSizeKey`) in the folder the user picks. That API isn't on Apple's list, so it needs no reason. If code is ever added that reads *timestamps* of user-picked files, add **3B52.1**.
+- **Disk space (E174.1):** when a PDF export comes out incomplete, the free space decides whether Ruled says that the storage is full.
+- **File timestamps (C617.1):** exports and shared recordings clean up their own temp folders by date, ZIP exports carry each file's modification date, Repair Library reads the dates of the notes' files and of the kept copies of the list, and audio notes read `creationDateKey` on recordings. All of these files are in the app's container, which C617.1 covers. The CollaNote import reads file *sizes* (`fileSizeKey`) in the folder the user picks. That API isn't on Apple's list, so it needs no reason. If code is ever added that reads *timestamps* of user-picked files, add **3B52.1**.
 - **Re-check after every merge**, on a Release device build. It takes two scans, because neither sees everything: `nm -u` lists imported symbols but not Objective-C selectors, and the selector scan misses imported constants.
 
   ```bash
   # Imported symbols
-  nm -u Ruled.app/Ruled | grep -E 'NSUserDefaults|ModificationDate|CreationDate|NSFileSystem|_stat|getattrlist|mach_absolute_time|VolumeAvailable'
+  nm -u Ruled.app/Ruled | grep -E 'NSUserDefaults|[Mm]odificationDate|[Cc]reationDate|NSFileSystem|_stat|getattrlist|mach_absolute_time|[Vv]olumeAvailable'
   # Objective-C selectors
   otool -v -s __TEXT __objc_methname Ruled.app/Ruled | grep -wE 'systemUptime|fileModificationDate|fileCreationDate|creationDate|modificationDate|attributesOfItemAtPath:error:|attributesOfFileSystemForPath:error:|volumeAvailableCapacity.*|activeInputModes'
   ```
 
-  Expected as of December 21, 2026: the first prints `NSUserDefaults` (also inside `AppStorage` symbols), `NSURLContentModificationDateKey`, `NSURLCreationDateKey` and `URLResourceValues.contentModificationDate`; the second prints only `systemUptime`. Anything else needs a reason in the manifest before uploading, or App Store Connect answers with ITMS-91053.
+  Expected as of December 21, 2026: the first prints `NSUserDefaults` (also inside `AppStorage` symbols), `NSFileCreationDate`, `NSFileModificationDate`, `NSURLContentModificationDateKey`, `NSURLCreationDateKey`, `NSURLVolumeAvailableCapacityKey` and the matching `URLResourceValues` getters; the second prints only `systemUptime` and `attributesOfItemAtPath:error:`. Anything else needs a reason in the manifest before uploading, or App Store Connect answers with ITMS-91053.
 
 ## Must do before submitting
 
