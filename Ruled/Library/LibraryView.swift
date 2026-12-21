@@ -217,6 +217,34 @@ private enum LibraryItem: Identifiable, Equatable {
         case .note(let n): return n.title
         }
     }
+
+    var isNote: Bool {
+        if case .note = self { return true }
+        return false
+    }
+
+    /// The folder it is in (nil: the top level).
+    var parentID: UUID? {
+        switch self {
+        case .folder(let f): return f.parentID
+        case .note(let n): return n.folderID
+        }
+    }
+}
+
+/// Items to pick a new folder for in the Move sheet.
+private struct MoveRequest: Identifiable {
+    let id = UUID()
+    let items: [LibraryItem]
+}
+
+/// Selected items waiting for the user to confirm their deletion, with the
+/// words the alert shows, worked out when Delete was tapped.
+private struct BulkDelete {
+    let notes: [UUID]
+    let folders: [UUID]
+    let title: String
+    let message: String
 }
 
 extension LibraryRootView {
@@ -280,7 +308,13 @@ struct FolderView: View {
     @State private var renameTarget: LibraryItem?
     @State private var renameText = ""
     @State private var deleteTarget: LibraryItem?
-    @State private var moveTarget: LibraryItem?
+    @State private var moveRequest: MoveRequest?
+
+    /// Select mode: tapping a card ticks it (notes and folders alike), to
+    /// move or delete several at once.
+    @State private var selecting = false
+    @State private var selection: Set<UUID> = []
+    @State private var bulkDelete: BulkDelete?
 
     /// Merge mode: tapping a note adds it to (or takes it out of) the merge,
     /// and the notes merge in the order they were tapped.
@@ -310,30 +344,46 @@ struct FolderView: View {
                     // Stays in merge mode, dimmed, so the notes don't shift
                     // under your finger as the mode starts.
                     NewNoteCard { createNote() }
-                        .disabled(merging || store.libraryLoadFailed)
-                        .opacity(merging || store.libraryLoadFailed ? 0.4 : 1)
+                        .disabled(merging || selecting || store.libraryLoadFailed)
+                        .opacity(merging || selecting || store.libraryLoadFailed ? 0.4 : 1)
                 }
 
                 ForEach(folders) { folder in
                     LibraryDropZone(destination: folder.id, accepts: canDragAndDrop, store: store,
                                     perform: moveDropped) { targeted in
-                        NavigationLink(value: folder.id) {
-                            FolderCard(folder: folder, itemCount: derived.itemCounts[folder.id] ?? 0,
-                                       location: searching ? store.locationName(of: folder.parentID) : nil,
-                                       dropTargeted: targeted)
+                        let card = FolderCard(folder: folder, itemCount: derived.itemCounts[folder.id] ?? 0,
+                                              location: searching ? store.locationName(of: folder.parentID) : nil,
+                                              dropTargeted: targeted)
+                        if selecting {
+                            // Ticks the folder instead of opening it.
+                            Button { toggleSelection(folder.id) } label: {
+                                card.overlay(alignment: .topTrailing) {
+                                    SelectionBadge(selected: selection.contains(folder.id))
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(selection.contains(folder.id) ? .isSelected : [])
+                        } else {
+                            NavigationLink(value: folder.id) { card }
+                                .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                     .disabled(merging)
                     .opacity(merging ? 0.4 : 1)
                     .libraryDraggable(canDragAndDrop) { [.folder(folder.id)] }
-                    .contextMenu { if !merging { contextMenu(for: .folder(folder)) } }
-                    .accessibilityActions { if !merging { moveAction(for: .folder(folder)) } }
+                    .contextMenu { if !merging && !selecting { contextMenu(for: .folder(folder)) } }
+                    .accessibilityActions { if !merging && !selecting { moveAction(for: .folder(folder)) } }
                 }
 
                 ForEach(notes) { note in
                     Button {
-                        if merging { toggleMerge(note.id) } else { openNote = OpenNote(id: note.id) }
+                        if merging {
+                            toggleMerge(note.id)
+                        } else if selecting {
+                            toggleSelection(note.id)
+                        } else {
+                            openNote = OpenNote(id: note.id)
+                        }
                     } label: {
                         NoteCard(note: note, version: store.thumbnailVersions[note.id] ?? 0,
                                  thumbnailURL: store.thumbnailURL(for: note.id),
@@ -342,23 +392,30 @@ struct FolderView: View {
                                  sharedProvider: sharedSessions[note.id.uuidString]?.provider,
                                  hasAudio: derived.audioNotes.contains(note.id))
                         .overlay(alignment: .topTrailing) {
-                            if merging { MergeBadge(position: mergeSelection.firstIndex(of: note.id).map { $0 + 1 }) }
+                            if merging {
+                                MergeBadge(position: mergeSelection.firstIndex(of: note.id).map { $0 + 1 })
+                            } else if selecting {
+                                SelectionBadge(selected: selection.contains(note.id))
+                            }
                         }
                     }
                     .buttonStyle(.plain)
                     .accessibilityValue(mergePositionLabel(note.id))
+                    .accessibilityAddTraits(selecting && selection.contains(note.id) ? .isSelected : [])
                     .libraryDraggable(canDragAndDrop) { [.note(note.id)] }
-                    .contextMenu { if !merging { contextMenu(for: .note(note)) } }
-                    .accessibilityActions { if !merging { moveAction(for: .note(note)) } }
+                    .contextMenu { if !merging && !selecting { contextMenu(for: .note(note)) } }
+                    .accessibilityActions { if !merging && !selecting { moveAction(for: .note(note)) } }
                 }
             }
             .padding(.horizontal, 28)
             .padding(.top, 12)
             .safeAreaInset(edge: .top, spacing: 0) {
-                if merging {
-                    Text(mergeSelection.isEmpty
-                         ? "Tap notes in the order you want them merged, or Select All."
-                         : "\(mergeSelection.count) selected. They merge in the numbered order, each starting on a new page.")
+                if merging || selecting {
+                    Text(merging
+                         ? (mergeSelection.isEmpty
+                            ? "Tap notes in the order you want them merged, or Select All."
+                            : "\(mergeSelection.count) selected. They merge in the numbered order, each starting on a new page.")
+                         : "Tap notes and folders to select them.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -422,7 +479,20 @@ struct FolderView: View {
                         Text(mergeSelection.count >= 2 ? "Merge \(mergeSelection.count)" : "Merge").bold()
                     }
                     .disabled(mergeSelection.count < 2 || mergeInProgress)
+                } else if selecting {
+                    let shown = folders.map(\.id) + notes.map(\.id)
+                    let allPicked = !shown.isEmpty && shown.allSatisfy(selection.contains)
+                    Button(allPicked ? "Deselect All" : "Select All") {
+                        if allPicked { selection.subtract(shown) } else { selection.formUnion(shown) }
+                    }
+                    .disabled(shown.isEmpty)
+
+                    Button { endSelecting() } label: { Text("Done").bold() }
                 } else {
+                    Button("Select") { startSelecting() }
+                        .disabled(folders.isEmpty && notes.isEmpty)
+                        .accessibilityHint("Pick notes and folders to move or delete several at once.")
+
                     Menu {
                         Picker("Sort By", selection: $sort) {
                             ForEach(LibrarySort.allCases) { Text($0.label).tag($0) }
@@ -454,6 +524,7 @@ struct FolderView: View {
                     .accessibilityLabel("Import")
 
                     Button {
+                        endSelecting()
                         mergeSelection = []
                         merging = true
                     } label: {
@@ -479,7 +550,34 @@ struct FolderView: View {
                 // Nothing made now would be saved into a library that couldn't be read.
                 .disabled(busy || store.libraryLoadFailed)
             }
+
+            if selecting {
+                ToolbarItemGroup(placement: .bottomBar) {
+                    let picked = selectedItems(folders: folders, notes: notes)
+                    let pickedNotes = picked.filter(\.isNote).map(\.id)
+                    Group {
+                        Button("Duplicate") { duplicate(pickedNotes) }
+                            .disabled(pickedNotes.isEmpty)
+                            .accessibilityHint("Makes a copy of each selected note.")
+                        Spacer()
+                        Text(Self.selectionSummary(picked))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                        Spacer()
+                        Button("Move…") { moveRequest = MoveRequest(items: picked) }
+                            .disabled(picked.isEmpty)
+                        Button("Delete", role: .destructive) { confirmDelete(picked) }
+                            .tint(.red)
+                            .disabled(picked.isEmpty)
+                    }
+                    // Nothing changed now would be saved into a library that couldn't be read.
+                    .disabled(busy || store.libraryLoadFailed)
+                }
+            }
         }
+        // A new search shows other items: don't act on ticks that are out of sight.
+        .onChange(of: query) { _, _ in selection = [] }
         .overlay {
             if busy {
                 ZStack {
@@ -567,8 +665,23 @@ struct FolderView: View {
         } message: {
             Text(deleteMessage)
         }
-        .sheet(item: $moveTarget) { item in
-            MoveSheet(item: item)
+        .alert(bulkDelete?.title ?? "", isPresented: Binding(get: { bulkDelete != nil },
+                                                             set: { if !$0 { bulkDelete = nil } })) {
+            Button("Cancel", role: .cancel) { bulkDelete = nil }
+            Button("Delete", role: .destructive) {
+                if let request = bulkDelete, !busy, !store.libraryLoadFailed {
+                    withAnimation(.snappy) { store.deleteItems(notes: request.notes, folders: request.folders) }
+                    endSelecting()
+                }
+                bulkDelete = nil
+            }
+        } message: {
+            Text(bulkDelete?.message ?? "")
+        }
+        .sheet(item: $moveRequest) { request in
+            MoveSheet(items: request.items) {
+                if selecting { endSelecting() }
+            }
         }
         .sheet(isPresented: $showNewNote, onDismiss: {
             guard let action = afterSheet else { return }
@@ -616,6 +729,73 @@ struct FolderView: View {
     private func beginImport(_ kind: ImportKind) {
         importKind = kind
         showImporter = true
+    }
+
+    // MARK: Select
+
+    private func startSelecting() {
+        endMerge()
+        selection = []
+        selecting = true
+    }
+
+    private func endSelecting() {
+        selecting = false
+        selection = []
+    }
+
+    private func toggleSelection(_ id: UUID) {
+        if selection.contains(id) { selection.remove(id) } else { selection.insert(id) }
+    }
+
+    /// The ticked items on screen, folders first, in the grid's order.
+    private func selectedItems(folders: [Folder], notes: [NoteMeta]) -> [LibraryItem] {
+        folders.filter { selection.contains($0.id) }.map(LibraryItem.folder)
+            + notes.filter { selection.contains($0.id) }.map(LibraryItem.note)
+    }
+
+    /// "2 notes, 1 folder", for the bar at the bottom.
+    fileprivate static func selectionSummary(_ items: [LibraryItem]) -> String {
+        let notes = items.filter(\.isNote).count
+        let folders = items.count - notes
+        guard !items.isEmpty else { return "None selected" }
+        return [count(notes, "note"), count(folders, "folder")].compactMap { $0 }.joined(separator: ", ")
+    }
+
+    private static func count(_ n: Int, _ noun: String) -> String? {
+        n == 0 ? nil : "\(n) \(noun)\(n == 1 ? "" : "s")"
+    }
+
+    private func duplicate(_ noteIDs: [UUID]) {
+        guard !busy, !store.libraryLoadFailed else { return }
+        for id in noteIDs { store.duplicateNote(id) }
+        endSelecting()
+    }
+
+    /// Asks before deleting, saying exactly what goes: the ticked items, and
+    /// how many notes inside the ticked folders go with them.
+    private func confirmDelete(_ items: [LibraryItem]) {
+        let noteIDs = items.filter(\.isNote).map(\.id)
+        let folderIDs = items.filter { !$0.isNote }.map(\.id)
+        let doomed = store.itemsToDelete(notes: noteIDs, folders: folderIDs)
+        let inside = doomed.notes.subtracting(noteIDs).count
+        let title: String
+        if items.count == 1, let only = items.first {
+            title = "Delete “\(only.name)”?"
+        } else {
+            title = "Delete " + [Self.count(noteIDs.count, "note"), Self.count(folderIDs.count, "folder")]
+                .compactMap { $0 }.joined(separator: " and ") + "?"
+        }
+        var message = ""
+        if !folderIDs.isEmpty {
+            let folders = folderIDs.count == 1 ? "The folder is" : "The folders are"
+            let it = folderIDs.count == 1 ? "it" : "them"
+            message = inside > 0
+                ? "\(folders) deleted with everything inside \(it) (\(Self.count(inside, "note") ?? "")). "
+                : "\(folders) deleted with any folders inside \(it). "
+        }
+        message += "This can’t be undone."
+        bulkDelete = BulkDelete(notes: noteIDs, folders: folderIDs, title: title, message: message)
     }
 
     // MARK: Merge
@@ -692,7 +872,7 @@ struct FolderView: View {
             renameTarget = item
         } label: { Label("Rename", systemImage: "pencil") }
 
-        Button { moveTarget = item } label: { Label("Move…", systemImage: "folder") }
+        Button { moveRequest = MoveRequest(items: [item]) } label: { Label("Move…", systemImage: "folder") }
 
         switch item {
         case .note(let n):
@@ -714,7 +894,7 @@ struct FolderView: View {
     /// The Move sheet as a VoiceOver action, for those who can't drag a card
     /// or open its context menu.
     private func moveAction(for item: LibraryItem) -> some View {
-        Button("Move…") { moveTarget = item }
+        Button("Move…") { moveRequest = MoveRequest(items: [item]) }
     }
 
     private var deleteTitle: String {
@@ -740,7 +920,9 @@ struct FolderView: View {
 // MARK: - Move
 
 private struct MoveSheet: View {
-    let item: LibraryItem
+    let items: [LibraryItem]
+    /// Called after the items have moved.
+    var onMoved: () -> Void = {}
     @EnvironmentObject private var store: LibraryStore
     @Environment(\.dismiss) private var dismiss
 
@@ -764,7 +946,7 @@ private struct MoveSheet: View {
                             .foregroundStyle(Color.accentColor)
                         Text(row.name)
                         Spacer()
-                        if currentParent == row.id {
+                        if currentParents == [row.id] {
                             Text("Current").font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -773,7 +955,7 @@ private struct MoveSheet: View {
                 .disabled(!enabled)
                 .opacity(enabled ? 1 : 0.4)
             }
-            .navigationTitle("Move “\(item.name)”")
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
@@ -796,23 +978,31 @@ private struct MoveSheet: View {
         return result
     }
 
-    private var currentParent: UUID? {
-        switch item {
-        case .folder(let f): return f.parentID
-        case .note(let n): return n.folderID
-        }
+    private var title: String {
+        if items.count == 1, let only = items.first { return "Move “\(only.name)”" }
+        return "Move \(items.count) Items"
     }
 
+    /// The folders the items are in now.
+    private var currentParents: Set<UUID?> { Set(items.map(\.parentID)) }
+
+    /// A folder can't go into itself or one of its subfolders, so neither
+    /// can a selection holding it; and somewhere everything already is
+    /// isn't a move.
     private func canMove(to target: UUID?) -> Bool {
-        guard target != currentParent else { return false }
-        if case .folder(let f) = item { return store.canMove(folder: f.id, to: target) }
-        return true
+        guard currentParents != [target] else { return false }
+        return items.allSatisfy { item in
+            guard case .folder(let f) = item else { return true }
+            return store.canMove(folder: f.id, to: target)
+        }
     }
 
     private func move(to target: UUID?) {
-        switch item {
-        case .folder(let f): store.moveFolder(f.id, to: target)
-        case .note(let n): store.moveNote(n.id, to: target)
+        let notes = items.filter(\.isNote).map(\.id)
+        let folders = items.filter { !$0.isNote }.map(\.id)
+        withAnimation(.snappy) {
+            _ = store.moveItems(notes: notes, folders: folders, to: target)
         }
+        onMoved()
     }
 }

@@ -320,3 +320,26 @@ struct MergeBadge: View {
         .accessibilityHidden(true)
     }
 }
+
+/// The circle on a card in select mode: ticked, or an empty ring.
+struct SelectionBadge: View {
+    let selected: Bool
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(selected ? Color.accentColor : Color.white.opacity(0.85))
+            Circle()
+                .strokeBorder(selected ? Color.white : Color.secondary.opacity(0.6), lineWidth: 2)
+            if selected {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+        }
+        .frame(width: 30, height: 30)
+        .shadow(color: .black.opacity(0.15), radius: 3, y: 1)
+        .padding(8)
+        .accessibilityHidden(true)
+    }
+}
