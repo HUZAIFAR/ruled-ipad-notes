@@ -141,6 +141,8 @@ Whether to offer it is your call. To let people save exported pages straight to 
 
 > Ruled is a handwriting notes app for iPad. Everything in it works on the iPad alone: notes, PDF import and annotation, audio notes, export and sharing.
 >
+> No Apple Pencil is needed. On an iPad where a Pencil hasn't been used in Ruled, a finger draws and two fingers scroll and zoom. The first time a Pencil is used, one finger starts to scroll instead, and Ruled says so. "Draw with Finger" in a note's ••• menu turns finger drawing on or off at any time.
+>
 > **Live to Computer** (the radio-waves button in a note's toolbar) is optional and off by default. It sends the note being written, over the local Wi‑Fi, to a free companion called Ruled Live that the user installs on their own Mac or Windows PC. AI coding assistants the user runs on that computer (such as Claude Code) can then read the handwriting and help. The connection is encrypted with TLS and pinned to the computer the user paired with a 6-digit code shown on that computer. Ruled does not send notes to us or to any server. It has no accounts, no analytics and no internet traffic of its own.
 >
 > Testing without a computer: open any note and tap Live to Computer. The panel lists computers running Ruled Live on the network, or explains how to install it. A screen recording of pairing and use is attached: [link]. The companion is available at [companion URL].

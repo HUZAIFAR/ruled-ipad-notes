@@ -135,7 +135,13 @@ final class NoteEditorModel: ObservableObject {
             canvas?.paperStyleDidChange()
         }
     }
-    @Published var fingerDrawing: Bool { didSet { defaults.set(fingerDrawing, forKey: Keys.finger) } }
+    @Published var fingerDrawing: Bool {
+        // Only what the user sets is kept as their choice.
+        didSet { if !isFollowingPencil { defaults.set(fingerDrawing, forKey: Keys.finger) } }
+    }
+    /// An Apple Pencil has been used in Ruled on this device.
+    private var pencilSeen: Bool
+    private var isFollowingPencil = false
 
     // Natural pen gestures
     @Published var scribbleToErase: Bool { didSet { defaults.set(scribbleToErase, forKey: Keys.scribbleToErase) } }
@@ -219,6 +225,7 @@ final class NoteEditorModel: ObservableObject {
         static let eraserMode = "eraser.mode.v2"
         static let eraserSize = "eraser.size"
         static let finger = "draw.withFinger"
+        static let pencilSeen = "pencil.seen"
         static let selectionMode = "selection.mode"
         static let scribbleToErase = "gesture.scribbleToErase"
         static let circleToLasso = "gesture.circleToLasso"
@@ -266,12 +273,9 @@ final class NoteEditorModel: ObservableObject {
         // Off by default so circling answers/formulas never interrupts writing; toggleable in ••• › Pen Gestures.
         circleToLasso = defaults.object(forKey: Keys.circleToLasso) as? Bool ?? false
         shapeSnapping = defaults.object(forKey: Keys.shapeSnapping) as? Bool ?? true
-        #if targetEnvironment(simulator)
-        let fingerDefault = true // the simulator has no Pencil
-        #else
-        let fingerDefault = false
-        #endif
-        fingerDrawing = defaults.object(forKey: Keys.finger) as? Bool ?? fingerDefault
+        // A finger draws until an Apple Pencil is used, or as the user set it.
+        pencilSeen = Self.pencilSeen(defaults)
+        fingerDrawing = defaults.object(forKey: Keys.finger) as? Bool ?? !pencilSeen
 
         // Failed saves of this note are shown in the editor; others wait for
         // the library.
@@ -298,6 +302,36 @@ final class NoteEditorModel: ObservableObject {
     /// library to show, as this editor no longer can.
     func stopShowingSaveFailures() {
         storeWatch = []
+    }
+
+    /// Whether an Apple Pencil has been used here. Not known on the first run
+    /// of a version that keeps track: fingers didn't draw by default before
+    /// it, so whoever has opened notes already is taken to have a Pencil, and
+    /// their fingers go on scrolling.
+    private static func pencilSeen(_ defaults: UserDefaults) -> Bool {
+        if let seen = defaults.object(forKey: Keys.pencilSeen) as? Bool { return seen }
+        #if targetEnvironment(simulator)
+        let seen = false // the simulator has no Pencil
+        #else
+        let seen = NoteViewState.hasAnyPosition
+        #endif
+        defaults.set(seen, forKey: Keys.pencilSeen)
+        return seen
+    }
+
+    /// An Apple Pencil was used on the page. The first time, a finger stops
+    /// drawing, so that it scrolls and a resting hand leaves no ink, unless
+    /// the user has set Draw with Finger themselves.
+    func pencilWasUsed() {
+        guard !pencilSeen else { return }
+        pencilSeen = true
+        defaults.set(true, forKey: Keys.pencilSeen)
+        guard fingerDrawing, defaults.object(forKey: Keys.finger) == nil else { return }
+        isFollowingPencil = true
+        fingerDrawing = false
+        isFollowingPencil = false
+        showToast("Apple Pencil draws, fingers scroll. To draw with a finger too, turn on Draw with Finger in the ••• menu.",
+                  for: 6)
     }
 
     /// Hands the note's ink to the canvas and lets go of it: kept here, it
@@ -390,11 +424,11 @@ final class NoteEditorModel: ObservableObject {
 
     private var toastToken = 0
 
-    func showToast(_ message: String) {
+    func showToast(_ message: String, for seconds: TimeInterval = 1.25) {
         toastToken &+= 1
         let token = toastToken
         statusToast = message
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.25) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
             if self?.toastToken == token { self?.statusToast = nil }
         }
     }

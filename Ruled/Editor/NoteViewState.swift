@@ -14,6 +14,11 @@ enum NoteViewState {
         (defaults.object(forKey: key(id)) as? Double).map { CGFloat($0) }
     }
 
+    /// Whether any note has been opened on this device (and not deleted since).
+    static var hasAnyPosition: Bool {
+        defaults.dictionaryRepresentation().keys.contains { $0.hasPrefix("note.position.") }
+    }
+
     static func save(_ position: CGFloat, for id: UUID) {
         defaults.set(Double(position), forKey: key(id))
     }

@@ -295,6 +295,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         tapeOverlay.install(on: canvasView)
         laser.install(on: canvasView)
         holdObserver.install(on: canvasView)
+        holdObserver.onPencilLifted = { [weak self] in self?.pencilLifted() }
         noteUndoManager.willUndoOrRedo = { [weak self] in self?.prepareForUndoOrRedo() ?? false }
         noteUndoManager.didUndoOrRedo = { [weak self] in self?.updateUndoState() }
         bindModel()
@@ -550,7 +551,19 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private func handlePencilTap() {
         guard Date().timeIntervalSince(lastPencilTap) > 0.25 else { return }
         lastPencilTap = Date()
+        model.pencilWasUsed()
         model.toggleEraser()
+    }
+
+    /// The Pencil left the page. Told to the model a moment later and only
+    /// between strokes, as changing who may draw could end a stroke.
+    private func pencilLifted() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self else { return }
+            let state = self.canvasView.drawingGestureRecognizer.state
+            guard state != .began, state != .changed, !self.selection.isDragging else { return }
+            self.model.pencilWasUsed()
+        }
     }
 
     // MARK: Drawing changes & natural pen gestures
@@ -1899,6 +1912,12 @@ private final class ShapeHoldObserver: NSObject, UIGestureRecognizerDelegate {
     static let stillRadius: CGFloat = 2
     private let recognizer = PassiveTouchObserver()
 
+    /// Called whenever an Apple Pencil leaves the page.
+    var onPencilLifted: (() -> Void)? {
+        get { recognizer.onPencilLifted }
+        set { recognizer.onPencilLifted = newValue }
+    }
+
     var allowsFinger = false {
         didSet {
             let types: [UITouch.TouchType] = allowsFinger ? [.pencil, .direct] : [.pencil]
@@ -1930,6 +1949,11 @@ private final class PassiveTouchObserver: UIGestureRecognizer {
     private var lastMovePoint: CGPoint?
     private var stillSince: CFTimeInterval = 0
     private var completedHoldDuration: CFTimeInterval = 0
+    var onPencilLifted: (() -> Void)?
+
+    private func reportPencil(in touches: Set<UITouch>) {
+        if touches.contains(where: { $0.type == .pencil }) { onPencilLifted?() }
+    }
 
     func consumeHoldDuration() -> CFTimeInterval {
         let d = completedHoldDuration
@@ -1956,6 +1980,7 @@ private final class PassiveTouchObserver: UIGestureRecognizer {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        reportPencil(in: touches)
         guard let tracked = trackedTouch, touches.contains(tracked) else { return }
         completedHoldDuration = max(0, CACurrentMediaTime() - stillSince)
         trackedTouch = nil
@@ -1963,6 +1988,7 @@ private final class PassiveTouchObserver: UIGestureRecognizer {
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        reportPencil(in: touches)
         guard let tracked = trackedTouch, touches.contains(tracked) else { return }
         completedHoldDuration = 0
         trackedTouch = nil

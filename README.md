@@ -40,7 +40,7 @@ A lined-paper handwriting notes app for iPad mini, inspired by Colla-style note 
 - Autosaves about a second after you stop writing (a little longer in very long notes), every few seconds while you keep writing, and whenever you leave the note or the app.
 - Fits any window: in a narrow window the note's toolbar takes extra rows and its tools scroll sideways, and it keeps clear of the window controls.
 
-Pencil-only drawing is the default on a real iPad, so one finger scrolls and two fingers zoom. You can turn on **Draw with Finger** in the ••• menu.
+Until you use an Apple Pencil, a finger draws and two fingers scroll and zoom. Once you use one, only the Pencil draws, so one finger scrolls and two fingers zoom. **Draw with Finger** in the ••• menu changes this at any time.
 
 ## Install on your iPad
 
