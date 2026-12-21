@@ -128,6 +128,20 @@ enum NoteExporter {
         return min(PageLayout.maxPages, max(1, last + 1))
     }
 
+    /// How many pages an export has: `used` (through the last page with
+    /// something on it), and for a PDF note at least every page of its PDF.
+    /// Blank paper after that is left out, as it is for other notes: writing
+    /// on the last page of a PDF used to add a page to every export.
+    static func pagesToExport(used: Int, pageCount: Int?, pdfPageMap: [Int?]?) -> Int {
+        var count = max(used, 1)
+        if let lastPDF = pdfPageMap?.lastIndex(where: { $0 != nil }) {
+            count = max(count, lastPDF + 1)
+        } else if let pageCount {
+            count = max(count, pageCount)
+        }
+        return min(PageLayout.maxPages, count)
+    }
+
     // MARK: Single note
 
     /// Writes the note as a PDF into a fresh export folder and returns its URL.
@@ -234,7 +248,7 @@ enum NoteExporter {
                                   progress: (Double) -> Void) throws -> [URL] {
         let layerCount = exportPageCount(for: drawing, stickies: stickies, textBoxes: textBoxes,
                                          pageImages: pageImages, tapes: tapes)
-        let count = min(PageLayout.maxPages, max(layerCount, pageCount ?? 1))
+        let count = pagesToExport(used: layerCount, pageCount: pageCount, pdfPageMap: pdfPageMap)
         let ink = PageInk(drawing)
         let folder = try freshExportFolder()
         let reader: PDFBackdrop.PageReader?
@@ -316,7 +330,7 @@ enum NoteExporter {
                          progress: (Double) -> Void = { _ in }) throws {
         let layerCount = exportPageCount(for: drawing, stickies: stickies, textBoxes: textBoxes,
                                          pageImages: pageImages, tapes: tapes)
-        let count = min(PageLayout.maxPages, max(layerCount, pageCount ?? 1))
+        let count = pagesToExport(used: layerCount, pageCount: pageCount, pdfPageMap: pdfPageMap)
         let ink = PageInk(drawing)
         var chunk = pagesPerChunk(backgroundBytesPerPage: 0)
         // The background, opened afresh for every chunk (see below).
