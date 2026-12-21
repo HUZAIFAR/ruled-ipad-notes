@@ -150,6 +150,8 @@ enum CollaNoteReader {
                     page = try object(from: load(name))
                 } catch let error as TooLarge {
                     throw error
+                } catch let error as CocoaError where error.isFileError {
+                    throw error // the file, not what is in it: worth another try later
                 } catch {
                     unreadPages += 1
                     return
