@@ -396,6 +396,18 @@ def local_networks():
     return networks
 
 
+def same_computer(peer, local):
+    """Whether a connection comes from this computer: from loopback, or from the
+    very address it was made to."""
+    try:
+        ip = ipaddress.ip_address(peer.split("%")[0])
+    except ValueError:
+        return False
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback or str(ip) == display_address(local.split("%")[0])
+
+
 def on_local_network(peer, networks, peer_scope=0, local_scope=0):
     """Whether `peer` is this computer itself or on the subnet of one of its
     interfaces (`networks`, from local_networks()). Tunnels never count: Teredo,
@@ -1342,12 +1354,25 @@ def pretty_code(code):
     return code[:3] + " " + code[3:]
 
 
+# Everything but the code comes in as arguments, so the script itself stays plain ASCII.
 CODE_DIALOG = """on run argv
-    set deviceName to item 1 of argv
-    set address to item 2 of argv
-    set code to item 3 of argv
-    display dialog "“" & deviceName & "” wants to connect to Ruled Live on this Mac." & return & return & "Security code:    " & code & return & return & "Type it on the iPad to connect. If you didn’t just tap Connect on your iPad, close this: nothing can connect without the code. (Request from " & address & ")" with title "Ruled Live" buttons {"Close"} default button "Close" with icon note giving up after %d
-end run""" % DIALOG_SECONDS
+    set message to (item 1 of argv) & return & return & (item 2 of argv) & "%s" & return & return & (item 3 of argv)
+    display dialog message with title "Ruled Live" buttons {"Close"} default button "Close" with icon note giving up after %d
+end run
+"""
+
+
+def code_dialog(device_name, address, code):
+    """The osascript command that shows the code, and the script for its standard
+    input. The code is only in the script: a command's arguments can be read by
+    every account on this Mac."""
+    script = CODE_DIALOG % (code, DIALOG_SECONDS)
+    return (["/usr/bin/osascript", "-",
+             "“%s” wants to connect to Ruled Live on this Mac." % device_name,
+             "Security code:    ",
+             "Type it on the iPad to connect. If you didn’t just tap Connect on your iPad, close this: "
+             "nothing can connect without the code. (Request from %s)" % address],
+            script.encode("ascii"))
 
 
 def show_code(device_name, address, code):
@@ -1374,8 +1399,8 @@ def show_code(device_name, address, code):
             log("Couldn't show the security code (%s); run ruled_live.py --code to see it" % error)
         return
     try:
-        subprocess.run(["/usr/bin/osascript", "-e", CODE_DIALOG, "--", device_name, address, code],
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        command, script = code_dialog(device_name, address, code)
+        subprocess.run(command, input=script, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        timeout=DIALOG_SECONDS + 20)
     except (OSError, subprocess.SubprocessError) as error:
         log("Couldn't show the security code: %s" % error)
@@ -1757,6 +1782,8 @@ class Handler(socketserver.BaseRequestHandler):
             peer_scope = self.client_address[3] if len(self.client_address) > 3 else 0
             local_scope = local[3] if len(local) > 3 else 0
             conn.local = on_local_network(conn.address, local_networks(), peer_scope, local_scope)
+            if not server.receiver.test_mode and same_computer(conn.address, local[0]):
+                conn.local = False  # another account on this computer, never an iPad
             server.wait_for_key(conn, self.request)
             self.request.settimeout(HANDSHAKE_SECONDS)
             try:
