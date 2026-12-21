@@ -1,3 +1,4 @@
+import ImageIO
 import PencilKit
 import SwiftUI
 
@@ -27,7 +28,8 @@ struct PagesOverview: View {
                                                                paperColor: model.paperColor,
                                                                pdfURL: model.pdfURL,
                                                                pdfPageMap: model.pdfPageMap,
-                                                               stickies: model.canvas?.currentStickies ?? []))
+                                                               layers: model.canvas?.pageLayersNow,
+                                                               imagesFolder: model.store.imagesFolderURL(for: model.noteID)))
     }
 
     var body: some View {
@@ -192,19 +194,19 @@ struct PagesOverview: View {
     private func duplicate(_ index: Int) {
         guard let canvas = model.canvas else { return }
         canvas.duplicatePage(index)
-        thumbnails.update(canvas.activeDrawing, pdfPageMap: model.pdfPageMap, stickies: canvas.currentStickies, from: index + 1)
+        thumbnails.update(canvas.activeDrawing, pdfPageMap: model.pdfPageMap, layers: canvas.pageLayersNow, from: index + 1)
     }
 
     private func insert(after index: Int) {
         guard let canvas = model.canvas else { return }
         canvas.insertPage(after: index)
-        thumbnails.update(canvas.activeDrawing, pdfPageMap: model.pdfPageMap, stickies: canvas.currentStickies, from: index + 1)
+        thumbnails.update(canvas.activeDrawing, pdfPageMap: model.pdfPageMap, layers: canvas.pageLayersNow, from: index + 1)
     }
 
     private func delete(_ index: Int) {
         guard let canvas = model.canvas else { return }
         canvas.deletePage(index)
-        thumbnails.update(canvas.activeDrawing, pdfPageMap: model.pdfPageMap, stickies: canvas.currentStickies, from: index)
+        thumbnails.update(canvas.activeDrawing, pdfPageMap: model.pdfPageMap, layers: canvas.pageLayersNow, from: index)
     }
 }
 
@@ -274,27 +276,31 @@ final class PageThumbnails: ObservableObject {
     private let paperColor: PaperColor
     private let pdfURL: URL?
     private var pdfPageMap: [Int?]?
-    private var stickies: [StickyNote]
+    /// Sticky notes, text boxes, images and tape.
+    private var layers: CanvasViewController.NoteEdit?
+    private let imagesFolder: URL?
     private let cache = NSCache<NSNumber, UIImage>()
     private var wanted = Set<Int>()
     private let queue = DispatchQueue(label: "ruled.page-thumbnails", qos: .userInitiated)
 
     // Touched only on `queue`.
-    /// Strokes touching each page, built once per drawing revision rather
-    /// than every cell scanning every stroke of the note.
-    private var strokeIndex: (revision: Int, pages: [Int: [PKStroke]])?
+    /// Built once per drawing revision rather than every cell scanning every
+    /// stroke of the note.
+    private var pageInk: (revision: Int, ink: PageInk)?
     /// The PDF background, open only while cells are being rendered.
     private var pdfReader: PDFBackdrop.PageReader?
     private var rendersSoFar = 0
 
     init(drawing: PKDrawing, style: PaperStyle, paperColor: PaperColor = .white,
-         pdfURL: URL? = nil, pdfPageMap: [Int?]? = nil, stickies: [StickyNote] = []) {
+         pdfURL: URL? = nil, pdfPageMap: [Int?]? = nil,
+         layers: CanvasViewController.NoteEdit? = nil, imagesFolder: URL? = nil) {
         self.drawing = drawing
         self.style = style
         self.paperColor = paperColor
         self.pdfURL = pdfURL
         self.pdfPageMap = pdfPageMap
-        self.stickies = stickies
+        self.layers = layers
+        self.imagesFolder = imagesFolder
         cache.countLimit = 60
     }
 
@@ -314,17 +320,22 @@ final class PageThumbnails: ObservableObject {
         let paperColor = paperColor
         let pdfURL = pdfURL
         let pdfPageIndex: Int? = (pdfURL != nil && pdfPageMap != nil && page >= 0 && page < pdfPageMap!.count) ? pdfPageMap![page] : nil
-        let pageStickies = stickies.filter { $0.pageIndex == page }
+        let stickies = layers?.stickies?.filter { $0.pageIndex == page } ?? []
+        let textBoxes = layers?.textBoxes?.filter { $0.pageIndex == page } ?? []
+        let images = layers?.images?.filter { $0.pageIndex == page } ?? []
+        let tapes = layers?.tapes?.filter { $0.pageIndex == page } ?? []
+        let imagesFolder = imagesFolder
         queue.async { [weak self] in
             guard let self, self.isStillWanted(page: page, revision: currentRevision) else { return }
             let image: UIImage
             if let hit = self.cache.object(forKey: key) {
                 image = hit
             } else {
-                image = Self.render(page, strokes: self.strokes(onPage: page, of: drawing, revision: currentRevision),
+                image = Self.render(page, ink: self.pageInk(of: drawing, revision: currentRevision),
                                     style: style, paperColor: paperColor, hasPDF: pdfURL != nil,
                                     pdfReader: self.openPDFReader(pdfURL), pdfPageIndex: pdfPageIndex,
-                                    stickies: pageStickies)
+                                    stickies: stickies, textBoxes: textBoxes, images: images,
+                                    imagesFolder: imagesFolder, tapes: tapes)
                 self.closePDFWhenIdle()
             }
             DispatchQueue.main.async { [weak self] in
@@ -354,10 +365,10 @@ final class PageThumbnails: ObservableObject {
         stateLock.unlock()
     }
 
-    func update(_ drawing: PKDrawing, pdfPageMap: [Int?]?, stickies: [StickyNote], from page: Int) {
+    func update(_ drawing: PKDrawing, pdfPageMap: [Int?]?, layers: CanvasViewController.NoteEdit, from page: Int) {
         self.drawing = drawing
         self.pdfPageMap = pdfPageMap
-        self.stickies = stickies
+        self.layers = layers
         for stale in page..<PageLayout.maxPages {
             cache.removeObject(forKey: stale as NSNumber)
         }
@@ -367,23 +378,11 @@ final class PageThumbnails: ObservableObject {
         stateLock.unlock()
     }
 
-    /// The strokes touching `page`, from an index of the whole drawing built
-    /// once per revision. Same order as in the drawing, so they render the same.
-    private func strokes(onPage page: Int, of drawing: PKDrawing, revision: Int) -> [PKStroke] {
-        if strokeIndex?.revision != revision {
-            var pages: [Int: [PKStroke]] = [:]
-            for stroke in drawing.strokes {
-                let bounds = stroke.renderBounds
-                let first = PageLayout.pageIndex(atY: bounds.minY)
-                let last = min(PageLayout.pageIndex(atY: bounds.maxY), PageLayout.maxPages - 1)
-                guard first <= last else { continue }
-                for p in first...last where bounds.intersects(PageLayout.pageRect(p)) {
-                    pages[p, default: []].append(stroke)
-                }
-            }
-            strokeIndex = (revision, pages)
-        }
-        return strokeIndex?.pages[page] ?? []
+    private func pageInk(of drawing: PKDrawing, revision: Int) -> PageInk {
+        if let pageInk, pageInk.revision == revision { return pageInk.ink }
+        let ink = PageInk(drawing)
+        pageInk = (revision, ink)
+        return ink
     }
 
     private func openPDFReader(_ url: URL?) -> PDFBackdrop.PageReader? {
@@ -403,22 +402,32 @@ final class PageThumbnails: ObservableObject {
         }
     }
 
-    private static func render(_ page: Int, strokes: [PKStroke], style: PaperStyle,
+    /// A photo no bigger than a thumbnail needs, without decoding all of it.
+    private static func photo(_ item: PageImage, in folder: URL, pixelsPerPoint: CGFloat) -> UIImage? {
+        guard let url = SafeFileName.url(in: folder, item.fileName),
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(32, max(item.width, item.height) * pixelsPerPoint),
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary).map { UIImage(cgImage: $0) }
+    }
+
+    /// The page as it is on screen: paper or PDF page, images, ink, text
+    /// boxes, tape (so an answer under it stays covered) and sticky notes.
+    private static func render(_ page: Int, ink: PageInk, style: PaperStyle,
                                paperColor: PaperColor, hasPDF: Bool, pdfReader: PDFBackdrop.PageReader?,
-                               pdfPageIndex: Int?, stickies: [StickyNote]) -> UIImage {
+                               pdfPageIndex: Int?, stickies: [StickyNote], textBoxes: [PageTextBox],
+                               images: [PageImage], imagesFolder: URL?, tapes: [TapeStrip]) -> UIImage {
         let width: CGFloat = 180
         let scale = width / PageLayout.pageSize.width
         let size = CGSize(width: width, height: PageLayout.pageSize.height * scale)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 2
         format.opaque = true
-        let rect = PageLayout.pageRect(page)
-        var ink: UIImage?
-        if !strokes.isEmpty {
-            UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
-                ink = PKDrawing(strokes: strokes).image(from: rect, scale: scale * 2)
-            }
-        }
+        format.preferredRange = .standard
+        let ink = ink.image(ofPage: page, scale: scale * 2)
         return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
             ctx.cgContext.scaleBy(x: scale, y: scale)
             if hasPDF, let pdfPageIndex {
@@ -428,7 +437,15 @@ final class PageThumbnails: ObservableObject {
             } else {
                 PaperRenderer.drawPaper(in: ctx.cgContext, style: style, color: paperColor, lineWidth: 1.5)
             }
+            if let imagesFolder {
+                for item in images {
+                    photo(item, in: imagesFolder, pixelsPerPoint: scale * 2)?
+                        .draw(in: CGRect(x: item.x, y: item.y, width: item.width, height: item.height))
+                }
+            }
             ink?.draw(in: CGRect(origin: .zero, size: PageLayout.pageSize))
+            for box in textBoxes { box.drawInExportContext(ctx.cgContext) }
+            for tape in tapes { tape.drawInExportContext(ctx.cgContext) }
             for sticky in stickies { sticky.drawInExportContext(ctx.cgContext) }
         }
     }

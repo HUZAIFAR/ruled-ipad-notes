@@ -1469,8 +1469,9 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         return used.max()
     }
 
-    /// Every page-indexed layer as it is now, for the undo side of a page edit.
-    private var pageLayersNow: NoteEdit {
+    /// Every page-indexed layer as it is now, for the undo side of a page edit
+    /// and the page thumbnails.
+    var pageLayersNow: NoteEdit {
         NoteEdit(pages: currentPages,
                  stickies: stickyOverlay.notes,
                  textBoxes: textOverlay.boxes,
