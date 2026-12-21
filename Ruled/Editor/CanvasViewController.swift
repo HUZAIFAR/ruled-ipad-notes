@@ -441,9 +441,12 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         // Text being edited may be scrolled past the end, clear of the keyboard.
         if Self.focusedText(in: view) != nil { maxY = max(maxY, offset.y) }
         let target = CGPoint(x: min(maxX, max(-inset.left, offset.x)), y: min(maxY, max(0, offset.y)))
-        if canvasView.contentOffset != target { canvasView.contentOffset = target }
+        let moves = canvasView.contentOffset != target
+        if moves { canvasView.contentOffset = target }
         positionRestored = true
-        if !opening || canvasView.contentOffset.y > 0 { refreshInkTiles() }
+        // Not for a change of height alone: the nudge would stop a scroll to a
+        // page that was just added.
+        if opening ? target.y > 0 : (moves || size.width != oldSize.width) { refreshInkTiles() }
     }
 
     /// Where the user is working, in drawing coordinates, if it is on screen:
