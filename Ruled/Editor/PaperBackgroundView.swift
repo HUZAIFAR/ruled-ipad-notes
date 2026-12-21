@@ -604,6 +604,13 @@ final class PaperBackgroundView: UIView {
     /// bitmaps of what is on screen (zoomed in only); and once scrolling
     /// pauses, the pages just above and below.
     private func planRenders(visible: ClosedRange<Int>?) {
+        // Nothing in the background: the cache was just trimmed so the
+        // suspended app stays small (`willEnterForeground` plans again).
+        guard !inBackground else {
+            detailWanted = [:]
+            renderQueue.setWanted([])
+            return
+        }
         let now = CACurrentMediaTime()
         let bucket = baseScale()
         let detail = detailHeld ? nil : detailScale(base: bucket)
