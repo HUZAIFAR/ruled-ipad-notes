@@ -41,6 +41,9 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
     private var selectedIndices: [Int] = []
     private var selectionRect: CGRect?
     private var keepCircleAction: (() -> Void)?
+    /// The selection came from a ring drawn with the pen: the pen comes back
+    /// when it is dismissed, as the user never picked the Select tool.
+    private var startedByPen = false
 
     var mode: SelectionMode = .lasso
 
@@ -198,7 +201,7 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
                 // A tap: tapping off the selection (or resize handle) dismisses it.
                 let pad = 14.0 / max(host.zoomScale, 0.25)
                 if let rect = selectionRect, rect.insetBy(dx: -pad, dy: -pad).contains(point) { break }
-                clear()
+                dismiss()
             case let .marquee(start):
                 canvasView.panGestureRecognizer.isEnabled = true
                 finishMarquee(from: start, to: point)
@@ -356,6 +359,7 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         guard !valid.isEmpty else { return }
         keepCircleAction = onKeepCircle
         select(valid, in: strokes)
+        startedByPen = true
     }
 
     private func select(_ indices: [Int], in strokes: [PKStroke]) {
@@ -544,19 +548,27 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
         let base = canvasView.drawing
         let chosen = Set(selectedIndices)
         let kept = base.strokes.enumerated().filter { !chosen.contains($0.offset) }.map(\.element)
-        clear()
+        dismiss()
         host.commit(PKDrawing(strokes: kept), previous: base, actionName: "Delete")
     }
 
     private func keepCircle() {
         let action = keepCircleAction
-        clear()
+        dismiss()
         action?()
     }
 
     // MARK: Layout
 
+    /// The user is done with the selection.
+    private func dismiss() {
+        let backToPen = startedByPen
+        clear()
+        if backToPen { host.model.backToInk() }
+    }
+
     func clear() {
+        startedByPen = false
         selectedIndices = []
         selectionRect = nil
         keepCircleAction = nil
