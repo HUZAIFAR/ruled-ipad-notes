@@ -937,7 +937,7 @@ final class LibraryStore: ObservableObject {
         var background: UIImage?
         if hasPDF, let firstPage = pdfMap.first ?? nil,
            let page = CGPDFDocument(pdfURL(for: newID) as CFURL)?.page(at: firstPage + 1) {
-            background = Self.renderThumbnailBackground(page, paperColor: first.paperColor)
+            background = Self.renderThumbnailBackground(page, of: pdfURL(for: newID), paperColor: first.paperColor)
         }
         let photos = images.filter { $0.pageIndex == 0 }.compactMap { item -> (PageImage, UIImage)? in
             Self.thumbnailPhoto(at: imagesFolder.appendingPathComponent(item.fileName)).map { (item, $0) }
@@ -1040,7 +1040,7 @@ final class LibraryStore: ObservableObject {
                 logLine("Ruled: couldn't copy an imported PDF (\(error))")
                 return fail(Self.isOutOfSpace(error) ? .diskFull : .copyFailed(error.localizedDescription))
             }
-            let background = document.page(at: 1).map { Self.renderThumbnailBackground($0, paperColor: .white) }
+            let background = document.page(at: 1).map { Self.renderThumbnailBackground($0, of: destURL, paperColor: .white) }
             if let png = Self.renderThumbnail(for: PKDrawing(), style: .blank, paperColor: .white,
                                               background: background).pngData() {
                 try? png.write(to: thumbURL, options: .atomic)
@@ -1743,7 +1743,7 @@ final class LibraryStore: ObservableObject {
             let key = "\(id.uuidString)-\(page)-\(job.paperColor.rawValue)" as NSString
             background = pdfBackgrounds.object(forKey: key)
             if background == nil, let doc = CGPDFDocument(pdfURL as CFURL), let pdfPage = doc.page(at: page + 1) {
-                let rendered = Self.renderThumbnailBackground(pdfPage, paperColor: job.paperColor)
+                let rendered = Self.renderThumbnailBackground(pdfPage, of: pdfURL, paperColor: job.paperColor)
                 pdfBackgrounds.setObject(rendered, forKey: key)
                 background = rendered
             }
@@ -1828,7 +1828,7 @@ final class LibraryStore: ObservableObject {
 
     /// A PDF page on the note's paper colour, at thumbnail size, to be passed
     /// to `renderThumbnail` as its background.
-    static func renderThumbnailBackground(_ page: CGPDFPage, paperColor: PaperColor) -> UIImage {
+    static func renderThumbnailBackground(_ page: CGPDFPage, of url: URL, paperColor: PaperColor) -> UIImage {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 2
         format.opaque = true
@@ -1836,7 +1836,8 @@ final class LibraryStore: ObservableObject {
             ctx.cgContext.scaleBy(x: thumbnailScale, y: thumbnailScale)
             ctx.cgContext.setFillColor(paperColor.uiColor.cgColor)
             ctx.cgContext.fill(CGRect(origin: .zero, size: PageLayout.pageSize))
-            PDFBackdrop.draw(page, in: ctx.cgContext, target: CGRect(origin: .zero, size: PageLayout.pageSize))
+            PDFBackdrop.draw(page, in: ctx.cgContext, target: CGRect(origin: .zero, size: PageLayout.pageSize),
+                             extras: PDFExtras(url: url))
         }
     }
 
