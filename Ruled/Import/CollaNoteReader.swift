@@ -55,6 +55,16 @@ enum CollaNoteReader {
     /// Most data read from one note in all, unpacked, so a crafted file can't
     /// make the import unpack gigabytes.
     static let maxNoteSize = 1024 * 1024 * 1024
+    /// Most ink read from one note, in points, a stroke counting as
+    /// `strokeCost` of them more: about 200 MB of memory. Far more than anyone
+    /// writes, but a small crafted file can hold it many times over.
+    static let maxInk = 10_000_000
+    static let strokeCost = 64
+    /// Most points in one stroke, several minutes without lifting the pen.
+    static let maxStrokePoints = 100_000
+    /// Most values in one JSON file, each of which becomes an object. A real
+    /// page has a few, its ink being in long strings.
+    static let maxJSONValues = 1_000_000
     /// PencilKit's pen draws thinner than CollaNote's for the same width;
     /// this factor was matched by eye against CollaNote's own page renders.
     static let widthBoost: CGFloat = 1.5
@@ -70,7 +80,7 @@ enum CollaNoteReader {
         /// Counts what each entry unpacks to against the note's limit.
         func counted(_ data: Data) throws -> Data {
             total += data.count
-            guard total <= maxNoteSize else { throw ReadError(message: "Note is too large") }
+            guard total <= maxNoteSize else { throw TooLarge() }
             return data
         }
         if isDir.boolValue {
@@ -78,9 +88,7 @@ enum CollaNoteReader {
             return try read(entries: files, fallbackName: fallbackName) { name in
                 let file = url.appendingPathComponent(name)
                 let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-                guard size <= maxEntrySize, size <= maxNoteSize - total else {
-                    throw ReadError(message: "Note is too large")
-                }
+                guard size <= maxEntrySize, size <= maxNoteSize - total else { throw TooLarge() }
                 return try counted(Data(contentsOf: file))
             }
         }
@@ -94,10 +102,7 @@ enum CollaNoteReader {
         let baseName = entries.first { $0 == "basenote.cdat" }
             ?? entries.first { $0.hasSuffix(".cnote") && !$0.contains("/") }
         var base: [String: Any] = [:]
-        if let baseName, let data = try? load(baseName),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            base = json
-        }
+        if let baseName, let json = try? object(from: load(baseName)) { base = json }
 
         // A page size that isn't a sensible finite size (it divides every
         // coordinate) falls back to CollaNote's usual page.
@@ -126,17 +131,19 @@ enum CollaNoteReader {
         let insetX = (ruled.width - pageSize.width * scale) / 2
 
         var strokes: [PKStroke] = []
+        var inkLeft = maxInk
         var pdfPages = 0
         for (index, (_, name)) in pages.enumerated() {
             try autoreleasepool {
-                let data = try load(name)
-                guard let page = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+                let page = try object(from: load(name))
                 if page["pdfPointer"] != nil { pdfPages += 1 }
                 let origin = PageLayout.pageRect(index).origin
-                let transform = CGAffineTransform(translationX: origin.x + insetX, y: origin.y).scaledBy(x: scale, y: scale)
+                let placement = Placement(
+                    transform: CGAffineTransform(translationX: origin.x + insetX, y: origin.y).scaledBy(x: scale, y: scale),
+                    scale: scale)
                 for blob in page["_dkDrawing"] as? [String] ?? [] {
                     guard !blob.isEmpty, let bytes = Data(base64Encoded: blob) else { continue }
-                    strokes += try decodeStrokes(bytes, transform: transform, scale: scale)
+                    try decodeStrokes(bytes, placement: placement, into: &strokes, inkLeft: &inkLeft)
                 }
             }
         }
@@ -157,70 +164,106 @@ enum CollaNoteReader {
             pdfPageCount: pdfPages)
     }
 
+    /// Going over one of the limits above.
+    private struct TooLarge: LocalizedError {
+        var errorDescription: String? { "Note is too large" }
+    }
+
+    /// The JSON object in `data`.
+    private static func object(from data: Data) throws -> [String: Any] {
+        let commas = data.withUnsafeBytes { raw in raw.reduce(into: 0) { if $1 == UInt8(ascii: ",") { $0 += 1 } } }
+        guard commas < maxJSONValues else { throw TooLarge() }
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw ReadError(message: "Not a page")
+        }
+        return object
+    }
+
     /// CollaNote dates are seconds since 1 January 2001.
     private static func date(_ value: Any?) -> Date? {
-        guard let n = value as? NSNumber, n.doubleValue > 0 else { return nil }
-        return Date(timeIntervalSinceReferenceDate: n.doubleValue)
+        (value as? NSNumber).flatMap { date($0.doubleValue) }
+    }
+
+    private static func date(_ seconds: Double) -> Date? {
+        guard seconds > 0, seconds.isFinite else { return nil }
+        return Date(timeIntervalSinceReferenceDate: seconds)
     }
 
     // MARK: Strokes
 
-    static func decodeStrokes(_ bytes: Data, transform: CGAffineTransform, scale: CGFloat) throws -> [PKStroke] {
-        var result: [PKStroke] = []
-        for field in try Protobuf.fields(bytes) where field.number == 1 {
-            guard case .bytes(let message) = field.value,
-                  let stroke = try stroke(from: message, transform: transform, scale: scale) else { continue }
-            result.append(stroke)
+    /// Where a page's points go on Ruled's canvas.
+    struct Placement {
+        let transform: CGAffineTransform
+        let scale: CGFloat
+    }
+
+    /// Adds the strokes in `bytes` to `strokes`.
+    static func decodeStrokes(_ bytes: Data, placement: Placement, into strokes: inout [PKStroke],
+                              inkLeft: inout Int) throws {
+        try bytes.withUnsafeBytes { raw in
+            try Protobuf.forEachField(raw) { number, value in
+                guard number == 1, case .bytes(let message) = value else { return }
+                try autoreleasepool {
+                    if let stroke = try stroke(from: message, placement: placement, inkLeft: &inkLeft) { strokes.append(stroke) }
+                }
+            }
         }
-        return result
     }
 
     private struct RawPoint {
-        var x: CGFloat = 0, y: CGFloat = 0, width: CGFloat = 0, time: Double = 0
+        var x: Float, y: Float, width: Float, time: Double
     }
 
-    private static func stroke(from message: Data, transform: CGAffineTransform, scale: CGFloat) throws -> PKStroke? {
+    private static func stroke(from message: UnsafeRawBufferPointer, placement: Placement,
+                               inkLeft: inout Int) throws -> PKStroke? {
         var points: [RawPoint] = []
-        var width: CGFloat = 3
+        var width: Float = 3
         var rgba: [CGFloat] = [0, 0, 0, 0]
         var tool = 1
-        var date = Date()
+        var created = Date()
 
-        for field in try Protobuf.fields(message) {
-            switch (field.number, field.value) {
+        inkLeft -= strokeCost
+        try Protobuf.forEachField(message) { number, value in
+            switch (number, value) {
             case (2, .bytes(let p)):
-                var point = RawPoint()
-                for f in try Protobuf.fields(p) {
-                    switch (f.number, f.value) {
-                    case (1, .fixed32(let v)): point.x = CGFloat(v)
-                    case (2, .fixed32(let v)): point.y = CGFloat(v)
-                    case (3, .fixed32(let v)): point.width = CGFloat(v)
-                    case (4, .fixed64(let v)): point.time = v
+                // Counted before it is kept. The format leaves zeros out,
+                // but a point with neither coordinate isn't one.
+                var x: Float?, y: Float?, pointWidth: Float = 0, time = 0.0
+                try Protobuf.forEachField(p) { number, value in
+                    switch (number, value) {
+                    case (1, .fixed32(let v)): x = v
+                    case (2, .fixed32(let v)): y = v
+                    case (3, .fixed32(let v)): pointWidth = v
+                    case (4, .fixed64(let v)): time = v
                     default: break
                     }
                 }
-                guard point.x.isFinite, point.y.isFinite else { continue }
-                points.append(point)
+                guard points.count < maxStrokePoints, x != nil || y != nil,
+                      (x ?? 0).isFinite, (y ?? 0).isFinite else { return }
+                inkLeft -= 1
+                guard inkLeft >= 0 else { throw TooLarge() }
+                points.append(RawPoint(x: x ?? 0, y: y ?? 0, width: pointWidth, time: time))
             case (3, .bytes(let s)):
-                for f in try Protobuf.fields(s) {
-                    switch (f.number, f.value) {
-                    case (1, .fixed32(let v)) where v.isFinite && v > 0: width = CGFloat(v)
+                try Protobuf.forEachField(s) { number, value in
+                    switch (number, value) {
+                    case (1, .fixed32(let v)) where v.isFinite && v > 0: width = v
                     case (2, .bytes(let c)):
-                        for cf in try Protobuf.fields(c) {
-                            if case .fixed32(let v) = cf.value, (1...4).contains(cf.number), v.isFinite {
-                                rgba[cf.number - 1] = CGFloat(min(max(v, 0), 1))
+                        try Protobuf.forEachField(c) { number, value in
+                            if case .fixed32(let v) = value, (1...4).contains(number), v.isFinite {
+                                rgba[number - 1] = CGFloat(min(max(v, 0), 1))
                             }
                         }
                     case (3, .varint(let v)): tool = Int(truncatingIfNeeded: v)
                     default: break
                     }
                 }
-            case (4, .fixed64(let v)) where v.isFinite && v > 0:
-                date = Date(timeIntervalSinceReferenceDate: v)
+            case (4, .fixed64(let v)):
+                created = date(v) ?? created
             default: break
             }
         }
-        guard let first = points.first else { return nil }
+        guard inkLeft >= 0 else { throw TooLarge() }
+        guard let first = points.first, let last = points.last else { return nil }
 
         let highlighter = tool == highlighterTool
         let alpha = highlighter ? CGFloat(0.5) : (rgba[3] > 0 ? rgba[3] : 1)
@@ -230,89 +273,77 @@ enum CollaNoteReader {
         // PencilKit treats points as spline controls, which pulls a stroke's ends
         // in. Repeating the first and last point keeps the ends where they were
         // written, and gives a one-point dot something to draw.
-        var placed = points
-        placed.insert(first, at: 0)
-        placed.append(points[points.count - 1])
+        points.insert(first, at: 0)
+        points.append(last)
 
-        let start = first.time
-        let strokePoints = placed.map { p -> PKStrokePoint in
-            let w = max(0.3, (p.width > 0 ? p.width : width) * scale * widthBoost)
-            return PKStrokePoint(location: CGPoint(x: p.x, y: p.y).applying(transform),
-                                 timeOffset: max(0, p.time - start),
+        let strokePoints = points.map { p -> PKStrokePoint in
+            let w = max(0.3, CGFloat(p.width > 0 ? p.width : width) * placement.scale * widthBoost)
+            return PKStrokePoint(location: CGPoint(x: CGFloat(p.x), y: CGFloat(p.y)).applying(placement.transform),
+                                 timeOffset: max(0, p.time - first.time),
                                  size: CGSize(width: w, height: w),
                                  opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
         }
-        let path = PKStrokePath(controlPoints: strokePoints, creationDate: date)
-        return PKStroke(ink: ink, path: path)
+        return PKStroke(ink: ink, path: PKStrokePath(controlPoints: strokePoints, creationDate: created))
     }
 }
 
 // MARK: - Protocol buffers
 
 /// Just enough of the protocol-buffer wire format to walk CollaNote's ink.
+/// Nothing is copied or collected: a small file can hold millions of fields.
 enum Protobuf {
     enum Value {
         case varint(UInt64)
         case fixed64(Double)
         case fixed32(Float)
-        case bytes(Data)
-    }
-
-    struct Field {
-        let number: Int
-        let value: Value
+        /// Only valid during the call it is passed to.
+        case bytes(UnsafeRawBufferPointer)
     }
 
     struct Malformed: Error {}
 
-    static func fields(_ data: Data) throws -> [Field] {
-        try data.withUnsafeBytes { raw -> [Field] in
-            let b = raw.bindMemory(to: UInt8.self)
-            var i = 0
-            var out: [Field] = []
+    /// Calls `body` with each field's number and value, in order.
+    static func forEachField(_ b: UnsafeRawBufferPointer, _ body: (Int, Value) throws -> Void) throws {
+        var i = 0
 
-            func varint() throws -> UInt64 {
-                var result: UInt64 = 0
-                var shift: UInt64 = 0
-                while true {
-                    guard i < b.count, shift < 64 else { throw Malformed() }
-                    let byte = b[i]
-                    i += 1
-                    result |= UInt64(byte & 0x7f) << shift
-                    if byte < 0x80 { return result }
-                    shift += 7
-                }
+        func varint() throws -> UInt64 {
+            var result: UInt64 = 0
+            var shift: UInt64 = 0
+            while true {
+                guard i < b.count, shift < 64 else { throw Malformed() }
+                let byte = b[i]
+                i += 1
+                result |= UInt64(byte & 0x7f) << shift
+                if byte < 0x80 { return result }
+                shift += 7
             }
+        }
 
-            while i < b.count {
-                let key = try varint()
-                let number = Int(key >> 3)
-                switch key & 7 {
-                case 0:
-                    out.append(Field(number: number, value: .varint(try varint())))
-                case 1:
-                    guard i + 8 <= b.count else { throw Malformed() }
-                    var bits: UInt64 = 0
-                    for k in 0..<8 { bits |= UInt64(b[i + k]) << (8 * UInt64(k)) }
-                    i += 8
-                    out.append(Field(number: number, value: .fixed64(Double(bitPattern: bits))))
-                case 5:
-                    guard i + 4 <= b.count else { throw Malformed() }
-                    var bits: UInt32 = 0
-                    for k in 0..<4 { bits |= UInt32(b[i + k]) << (8 * UInt32(k)) }
-                    i += 4
-                    out.append(Field(number: number, value: .fixed32(Float(bitPattern: bits))))
-                case 2:
-                    let length = try varint()
-                    guard length <= UInt64(b.count - i) else { throw Malformed() }
-                    let start = data.startIndex + i
-                    out.append(Field(number: number, value: .bytes(data.subdata(in: start..<start + Int(length)))))
-                    i += Int(length)
-                default:
-                    throw Malformed()
-                }
+        while i < b.count {
+            let key = try varint()
+            let number = Int(key >> 3)
+            switch key & 7 {
+            case 0:
+                try body(number, .varint(try varint()))
+            case 1:
+                guard b.count - i >= 8 else { throw Malformed() }
+                let bits = UInt64(littleEndian: b.loadUnaligned(fromByteOffset: i, as: UInt64.self))
+                i += 8
+                try body(number, .fixed64(Double(bitPattern: bits)))
+            case 5:
+                guard b.count - i >= 4 else { throw Malformed() }
+                let bits = UInt32(littleEndian: b.loadUnaligned(fromByteOffset: i, as: UInt32.self))
+                i += 4
+                try body(number, .fixed32(Float(bitPattern: bits)))
+            case 2:
+                let length = try varint()
+                guard length <= UInt64(b.count - i) else { throw Malformed() }
+                let start = i
+                i += Int(length)
+                try body(number, .bytes(UnsafeRawBufferPointer(rebasing: b[start..<i])))
+            default:
+                throw Malformed()
             }
-            return out
         }
     }
 }
