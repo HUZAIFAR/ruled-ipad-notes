@@ -937,7 +937,7 @@ struct AudioStatusPill: View {
                     }
                     if let notice = audio.notice {
                         Text(notice)
-                            .lineLimit(2)
+                            .lineLimit(4)
                             .multilineTextAlignment(.leading)
                     } else {
                         Text(audio.isPaused ? "Recording paused" : "Recording audio")
@@ -948,7 +948,7 @@ struct AudioStatusPill: View {
                 } else if let notice = audio.notice {
                     Image(systemName: "exclamationmark.triangle.fill")
                     Text(notice)
-                        .lineLimit(2)
+                        .lineLimit(4)
                         .multilineTextAlignment(.leading)
                 }
             }
