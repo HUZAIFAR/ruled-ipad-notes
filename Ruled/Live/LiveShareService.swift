@@ -305,7 +305,27 @@ final class LiveShareService: ObservableObject {
         let drawnImages: Set<UUID>
         let stickies: [StickyNote]
         let tapes: [TapeStrip]
+
+        init(_ snapshot: LiveSnapshot) {
+            noteID = snapshot.noteID
+            editedAt = snapshot.editedAt
+            pageCount = snapshot.pageCount
+            style = snapshot.style
+            paperColor = snapshot.paperColor
+            pdfPageMap = snapshot.pdfPageMap
+            overlayVersion = snapshot.overlayVersion
+            textBoxes = snapshot.textBoxes
+            pageImages = snapshot.pageImages
+            drawnImages = Set(snapshot.cachedImages.keys)
+            stickies = snapshot.stickies
+            tapes = snapshot.tapes
+        }
     }
+    /// The page on screen, drawn while leaving the app: by the time the Mac answers,
+    /// Ruled may be in the background and unable to draw it.
+    private var leavingPage: (key: FingerprintKey, page: Int, png: Task<Data?, Never>)?
+    /// Goes up each time the app enters the background.
+    private var timesInBackground = 0
     private var retryDelay: TimeInterval = 2
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private let defaults = UserDefaults.standard
@@ -356,6 +376,7 @@ final class LiveShareService: ObservableObject {
         center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.inBackground = true
+                self?.timesInBackground += 1
                 self?.updateBrowsing()
             }
         }
@@ -760,14 +781,9 @@ final class LiveShareService: ObservableObject {
             let drawing = snapshot.drawing, pageCount = snapshot.pageCount, style = snapshot.style
             let paperColor = snapshot.paperColor, pdfPageMap = snapshot.pdfPageMap
             let textBoxes = snapshot.textBoxes, pageImages = snapshot.pageImages
-            let drawnImages = Set(snapshot.cachedImages.keys)
             let stickies = snapshot.stickies, tapes = snapshot.tapes
-            let key = FingerprintKey(noteID: snapshot.noteID, editedAt: snapshot.editedAt,
-                                     pageCount: pageCount, style: style,
-                                     paperColor: paperColor, pdfPageMap: pdfPageMap,
-                                     overlayVersion: snapshot.overlayVersion,
-                                     textBoxes: textBoxes, pageImages: pageImages,
-                                     drawnImages: drawnImages, stickies: stickies, tapes: tapes)
+            let key = FingerprintKey(snapshot)
+            let drawnImages = key.drawnImages
             let fingerprints: [Int: String]
             if let cached = fingerprintCache, cached.key == key {
                 fingerprints = cached.fingerprints
@@ -784,9 +800,11 @@ final class LiveShareService: ObservableObject {
                 .filter { stored[String($0)] != fingerprints[$0] }
             if showsStatus(job) { pagesLeft = queue.count }
 
-            if queue.first == snapshot.currentPage {
-                let page = queue.removeFirst()
-                try await sendPage(page, of: snapshot, fingerprint: fingerprints[page] ?? "0", over: connection)
+            // A page that can't be drawn now stays in the queue, so the note isn't
+            // called complete; it goes when Ruled is open again.
+            if let page = queue.first, page == snapshot.currentPage,
+               try await sendPage(page, of: snapshot, key: key, fingerprint: fingerprints[page] ?? "0", over: connection) {
+                queue.removeFirst()
                 if showsStatus(job) { pagesLeft = queue.count }
             }
             // "Away" and "closed" tell the computer the pages are complete, so say
@@ -801,7 +819,8 @@ final class LiveShareService: ObservableObject {
             var sentMore = false
             while let page = queue.first {
                 if givesWay(job, started: started) || Task.isCancelled || !isPaired(with: pin) { break }
-                try await sendPage(page, of: snapshot, fingerprint: fingerprints[page] ?? "0", over: connection)
+                guard try await sendPage(page, of: snapshot, key: key, fingerprint: fingerprints[page] ?? "0",
+                                         over: connection) else { break }
                 queue.removeFirst()
                 if showsStatus(job) { pagesLeft = queue.count }
                 sentMore = true
@@ -865,8 +884,12 @@ final class LiveShareService: ObservableObject {
         return name.isEmpty ? nil : String(name.prefix(60))
     }
 
-    private func sendPage(_ page: Int, of snapshot: LiveSnapshot, fingerprint: String,
-                          over connection: LiveConnection) async throws {
+    /// Draws a page, or returns nil in the background: iOS keeps background apps off
+    /// the GPU, which draws the ink, so the page could come out without any and the
+    /// Mac would keep it as if it were right.
+    private func render(_ page: Int, of snapshot: LiveSnapshot) async -> Data? {
+        guard !inBackground else { return nil }
+        let before = timesInBackground
         let drawing = snapshot.drawing, style = snapshot.style
         let paperColor = snapshot.paperColor
         let pdfURL = snapshot.pdfURL
@@ -876,17 +899,37 @@ final class LiveShareService: ObservableObject {
         let stickies = snapshot.stickies, tapes = snapshot.tapes
         let idx = page - 1
         let pdfPageIndex: Int? = (pdfURL != nil && snapshot.pdfPageMap != nil && idx >= 0 && idx < snapshot.pdfPageMap!.count) ? snapshot.pdfPageMap![idx] : nil
-        let png = await Task.detached(priority: .userInitiated) {
+        let png: Data = await Task.detached(priority: .userInitiated) {
             NoteExporter.pagePNG(idx, of: drawing, style: style, paperColor: paperColor,
                                  pdfURL: pdfURL, pdfPageIndex: pdfPageIndex,
                                  textBoxes: textBoxes, pageImages: pageImages,
                                  cachedImages: cachedImages, stickies: stickies, tapes: tapes)
         }.value
+        return timesInBackground == before ? png : nil
+    }
+
+    /// Sends a page, and returns false when it can't be drawn now.
+    private func sendPage(_ page: Int, of snapshot: LiveSnapshot, key: FingerprintKey, fingerprint: String,
+                          over connection: LiveConnection) async throws -> Bool {
+        var drawn: Data?
+        if let ready = leavingPage, ready.page == page, ready.key == key { drawn = await ready.png.value }
+        if drawn == nil { drawn = await render(page, of: snapshot) }
+        guard let png = drawn else { return false }
         let reply = try await connection.request(["type": "page", "index": page, "fingerprint": fingerprint],
                                                  payload: png, timeout: LivePages.uploadTimeout(bytes: png.count))
         guard reply.type == "ok" else {
             throw LiveError.refused(reply.text("message") ?? "The Mac couldn't save page \(page).")
         }
+        return true
+    }
+
+    /// Draws the page on screen now if the Mac may not have it yet.
+    private func drawLeavingPage() {
+        guard let snapshot = source?.liveSnapshot() else { return }
+        let key = FingerprintKey(snapshot)
+        if fingerprintCache?.key == key, lastSent != nil, lastError == nil, !isSending { return }
+        let page = snapshot.currentPage
+        leavingPage = (key, page, Task { [weak self] in await self?.render(page, of: snapshot) })
     }
 
     private func commit(_ job: Job, state: LiveState, over connection: LiveConnection) async throws {
@@ -946,6 +989,7 @@ final class LiveShareService: ObservableObject {
             }
         }
         if isSharing {
+            drawLeavingPage()
             requestSync(.away)
         } else {
             pump()
@@ -953,6 +997,7 @@ final class LiveShareService: ObservableObject {
     }
 
     private func appDidBecomeActive() {
+        leavingPage = nil
         guard isSharing else { return }
         retryDelay = 2
         requestSync(.writing)
