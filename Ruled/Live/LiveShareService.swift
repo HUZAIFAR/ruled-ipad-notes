@@ -1111,7 +1111,8 @@ final class LiveShareService: ObservableObject {
         guard browser == nil, browserRestart == nil else { return }
         let parameters = NWParameters()
         parameters.includePeerToPeer = false
-        let browser = NWBrowser(for: .bonjourWithTXTRecord(type: Self.serviceType, domain: nil), using: parameters)
+        // This network only: with no domain given, wide-area ones are searched too.
+        let browser = NWBrowser(for: .bonjourWithTXTRecord(type: Self.serviceType, domain: "local."), using: parameters)
         browser.stateUpdateHandler = { [weak self, weak browser] state in
             MainActor.assumeIsolated {
                 guard let self, let browser, self.browser === browser else { return }  // a stopped browser
