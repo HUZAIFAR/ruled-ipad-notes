@@ -376,6 +376,10 @@ final class LiveShareService: ObservableObject {
     func attach(_ source: LiveNoteSource) {
         self.source = source
         currentSession = noteSessions[source.liveNoteID.uuidString]
+        if currentSession != nil {
+            // Closed a moment ago and open again: its next pass covers the last one.
+            finalJobs.removeAll { $0.snapshot.noteID == source.liveNoteID }
+        }
         lastSent = nil
         lastError = nil
         retryDelay = 2
@@ -563,9 +567,17 @@ final class LiveShareService: ObservableObject {
         pump()
     }
 
-    /// Something else is waiting: a long upload stops early and the next pass
-    /// carries on, the page on screen first again.
-    private var hasNewerWork: Bool { currentRequest != nil || !finalJobs.isEmpty }
+    /// How long a closed note's last pages may hold up the note that's open now.
+    private static let closingPassLimit: TimeInterval = 15
+
+    /// Whether a long upload stops early for something else that's waiting. The
+    /// open note's next pass carries on where this one stopped, the page on screen
+    /// first again. A closed note has no next pass, so its pages get a while longer.
+    private func givesWay(_ job: Job, started: Date) -> Bool {
+        guard currentRequest != nil || !finalJobs.isEmpty else { return false }
+        if job.state == .writing || job.state == .away || source?.liveNoteID == job.snapshot.noteID { return true }
+        return Date().timeIntervalSince(started) > Self.closingPassLimit
+    }
 
     /// Starts the next pass if none is running. One pass at a time.
     private func pump() {
@@ -612,6 +624,7 @@ final class LiveShareService: ObservableObject {
             if job.state == .writing { retryLater() }
             return
         }
+        let started = Date()
         let isFinal = job.state != .writing
         if !isFinal { isSending = true }
         defer {
@@ -645,7 +658,7 @@ final class LiveShareService: ObservableObject {
             }
             if job.state == .stopped {
                 // Only that this is the last copy: "Off" sends no more pages.
-                try await commit(job, over: connection)
+                try await commit(job, state: .stopped, over: connection)
                 return
             }
             let stored = hello.fields["pages"] as? [String: String] ?? [:]
@@ -681,21 +694,25 @@ final class LiveShareService: ObservableObject {
                 try await sendPage(page, of: snapshot, fingerprint: fingerprints[page] ?? "0", over: connection)
                 if !isFinal { pagesLeft = queue.count }
             }
-            try await commit(job, over: connection)
+            // "Away" and "closed" tell the computer the pages are complete, so say
+            // so only once they are. Until then, and if this pass ends early, the
+            // note counts as still being written and goes stale by itself.
+            try await commit(job, state: queue.isEmpty ? job.state : .writing, over: connection)
             if !isFinal && isPaired(with: pin) {
                 lastSent = Date()
                 lastError = nil
             }
 
             var sentMore = false
-            for page in queue {
-                if hasNewerWork || Task.isCancelled || !isPaired(with: pin) { break }
+            while let page = queue.first {
+                if givesWay(job, started: started) || Task.isCancelled || !isPaired(with: pin) { break }
                 try await sendPage(page, of: snapshot, fingerprint: fingerprints[page] ?? "0", over: connection)
-                if !isFinal { pagesLeft -= 1 }
+                queue.removeFirst()
+                if !isFinal { pagesLeft = queue.count }
                 sentMore = true
             }
             if sentMore {
-                try await commit(job, over: connection)
+                try await commit(job, state: queue.isEmpty ? job.state : .writing, over: connection)
                 if !isFinal && isPaired(with: pin) { lastSent = Date() }
             }
             retryDelay = 2
@@ -778,14 +795,14 @@ final class LiveShareService: ObservableObject {
         }
     }
 
-    private func commit(_ job: Job, over connection: LiveConnection) async throws {
+    private func commit(_ job: Job, state: LiveState, over connection: LiveConnection) async throws {
         let snapshot = job.snapshot
         let reply = try await connection.request([
             "type": "commit", "title": snapshot.title,
             "sessionId": job.session.id, "sessionTitle": job.session.title,
             "sessionProvider": job.session.provider.rawValue,
             "pageCount": snapshot.pageCount, "currentPage": snapshot.currentPage,
-            "paperStyle": snapshot.style.rawValue, "state": job.state.rawValue,
+            "paperStyle": snapshot.style.rawValue, "state": state.rawValue,
             "editedAt": Self.timestamp.string(from: snapshot.editedAt),
         ], timeout: 10)
         guard reply.type == "ok" else {
