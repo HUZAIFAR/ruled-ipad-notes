@@ -21,13 +21,15 @@ struct LibraryRootView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            FolderView(folderID: nil, openNote: $openNote)
+            FolderView(folderID: nil, openNote: $openNote, exporter: exporter, importer: importer)
                 .navigationDestination(for: UUID.self) { id in
-                    FolderView(folderID: id, openNote: $openNote)
+                    FolderView(folderID: id, openNote: $openNote, exporter: exporter, importer: importer)
                 }
         }
-        .environmentObject(exporter)
-        .environmentObject(importer)
+        // The progress cards below only stop touches: VoiceOver and a
+        // keyboard could still change the library under them.
+        .disabled(exporter.job != nil || importer.job != nil)
+        .accessibilityHidden(exporter.job != nil || importer.job != nil)
         // Search can delete the folder you are standing in, or one above it:
         // step back out to the nearest folder that still exists.
         .onChange(of: store.index.folders.map(\.id)) { _, ids in
@@ -40,6 +42,7 @@ struct LibraryRootView: View {
                 ZStack {
                     Color.black.opacity(0.15).ignoresSafeArea()
                     ExportProgressCard(job: job, onCancel: exporter.cancel)
+                        .accessibilityAddTraits(.isModal)
                 }
                 .transition(.opacity)
             }
@@ -49,6 +52,7 @@ struct LibraryRootView: View {
                 ZStack {
                     Color.black.opacity(0.15).ignoresSafeArea()
                     ExportProgressCard(job: job)
+                        .accessibilityAddTraits(.isModal)
                 }
                 .transition(.opacity)
             }
@@ -306,8 +310,10 @@ struct FolderView: View {
     let folderID: UUID?
     @Binding var openNote: OpenNote?
     @EnvironmentObject private var store: LibraryStore
-    @EnvironmentObject private var exporter: LibraryExporter
-    @EnvironmentObject private var importer: CollaNoteImporter
+    /// Only called, not watched: watching them would redraw the whole folder
+    /// on every step of their progress.
+    let exporter: LibraryExporter
+    let importer: CollaNoteImporter
     /// What the file picker is open for. One `fileImporter` serves both:
     /// SwiftUI only honours a single importer per view.
     private enum ImportKind { case collaNote, pdf }
@@ -555,7 +561,6 @@ struct FolderView: View {
                         Button { beginImport(.collaNote) } label: {
                             Label("Import from CollaNote", systemImage: "tray.and.arrow.down")
                         }
-                        .disabled(importer.job != nil)
                     } label: {
                         Image(systemName: "square.and.arrow.down")
                     }
