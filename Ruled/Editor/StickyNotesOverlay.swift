@@ -117,8 +117,7 @@ final class StickyNotesOverlay: UIView {
                 dismissKeyboard()
             }
         }
-        textSaveWork?.cancel()  // the host saves the state it hands us
-        textSaveWork = nil
+        typingSaver.cancel()  // the host saves the state it hands us
         gestureBefore = nil
         if textSessionBefore != nil { textSessionBefore = newNotes }  // later edits undo back to this state
         notes = newNotes
@@ -262,14 +261,14 @@ final class StickyNotesOverlay: UIView {
 
     // MARK: Internal sync
 
-    private var textSaveWork: DispatchWorkItem?
+    private lazy var typingSaver = TypingSaver(pause: 0.45) { [weak self] in
+        guard let self else { return }
+        self.onChange?(self.notes, nil)
+    }
 
-    /// Flushes any debounced sticky-note text edits immediately.
+    /// Reports typing that is still waiting to be saved immediately.
     func flushPendingChanges() {
-        guard let work = textSaveWork else { return }
-        work.cancel()
-        textSaveWork = nil
-        onChange?(notes, nil)
+        typingSaver.flush()
     }
 
     private func syncViews() {
@@ -360,14 +359,7 @@ final class StickyNotesOverlay: UIView {
         if let view = views[id], OverlayKeyboard.obstruction(in: self) > 0 {
             OverlayKeyboard.reveal(view.caretRect(in: self), in: self, canvas: canvasView)
         }
-        textSaveWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.textSaveWork = nil
-            self.onChange?(self.notes, nil)
-        }
-        textSaveWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
+        typingSaver.typed()
     }
 
     private func updateColor(_ id: UUID, color: StickyColor) {

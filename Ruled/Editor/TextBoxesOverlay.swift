@@ -253,33 +253,14 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    /// Typing is saved after a short pause instead of on every keystroke
-    /// (each save JSON-encodes every box, writes the file, and nudges Live).
-    private static let textSaveDelay: TimeInterval = 0.6
-    private var textSaveWork: DispatchWorkItem?
+    private lazy var typingSaver = TypingSaver(pause: 0.6) { [weak self] in
+        guard let self else { return }
+        self.onChange?(self.boxes, true)
+    }
 
-    /// Flushes any debounced text-box edits immediately.
+    /// Reports typing that is still waiting to be saved immediately.
     func flushPendingChanges() {
-        guard let work = textSaveWork else { return }
-        work.cancel()
-        textSaveWork = nil  // cleared first: onChange → host save may call back in here
-        onChange?(boxes, true)
-    }
-
-    private func cancelPendingTextSave() {
-        textSaveWork?.cancel()
-        textSaveWork = nil
-    }
-
-    private func scheduleTextSave() {
-        textSaveWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.textSaveWork = nil
-            self.onChange?(self.boxes, true)
-        }
-        textSaveWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.textSaveDelay, execute: work)
+        typingSaver.flush()
     }
 
     // Pure passthrough: NEVER mutate state inside hitTest (hover/accessibility queries trigger it).
@@ -316,7 +297,7 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
                 for v in views.values { v.setEditingChrome(false) }
             }
         }
-        cancelPendingTextSave()  // the host saves the state it hands us
+        typingSaver.cancel()  // the host saves the state it hands us
         if session != nil {
             // Editing continues on top of the host's state; undo returns to it.
             session = activeID == nil ? nil : (newBoxes, session!.actionName)
@@ -469,7 +450,7 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         views[id]?.configure(with: boxes[i], active: activeID == id)
         rasterScheduler.invalidate()  // a new font size can change the box's height
         layoutBoxes()
-        cancelPendingTextSave()
+        typingSaver.cancel()
         onChange?(boxes, true)
     }
 
@@ -482,7 +463,7 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         if let view = views[id], OverlayKeyboard.obstruction(in: self) > 0 {
             OverlayKeyboard.reveal(view.caretRect(in: self), in: self, canvas: canvasView)
         }
-        scheduleTextSave()
+        typingSaver.typed()
     }
 
     private func move(_ id: UUID, deltaScreen: CGPoint, ended: Bool) {
@@ -494,7 +475,7 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         boxes[i].clampToPage()
         boxes[i].y = shownFrame(of: boxes[i]).minY
         layoutBoxes()
-        if ended { cancelPendingTextSave() }
+        if ended { typingSaver.cancel() }
         onChange?(boxes, ended)
     }
 
@@ -519,7 +500,7 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
             takeShownFrame(i)
         }
         layoutBoxes()
-        if ended { cancelPendingTextSave() }
+        if ended { typingSaver.cancel() }
         onChange?(boxes, ended)
     }
 
@@ -552,7 +533,7 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
             activeID = nil
             session = nil
         }
-        cancelPendingTextSave()
+        typingSaver.cancel()
         onChange?(boxes, true)
         guard !addedBlank, before != boxes else { return }
         onUndoableChange?(before, boxes, "Delete Text Box")

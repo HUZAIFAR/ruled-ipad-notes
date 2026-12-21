@@ -77,6 +77,46 @@ struct FittingHeights<Fit: Equatable> {
     }
 }
 
+/// Reports typing for saving after a short pause rather than on every
+/// keystroke (each save writes every item and nudges Live), and every few
+/// seconds while there is no pause, so a kill never costs more than that.
+final class TypingSaver {
+    private let pause: TimeInterval
+    private let longestWait: TimeInterval = 4
+    private let save: () -> Void
+    private var work: DispatchWorkItem?
+    /// When the oldest keystroke not reported yet was typed.
+    private var waitingSince: CFTimeInterval = 0
+
+    init(pause: TimeInterval, save: @escaping () -> Void) {
+        self.pause = pause
+        self.save = save
+    }
+
+    func typed() {
+        let now = CACurrentMediaTime()
+        if work == nil { waitingSince = now }
+        work?.cancel()
+        let item = DispatchWorkItem { [weak self] in self?.flush() }
+        work = item
+        let delay = min(pause, max(0, waitingSince + longestWait - now))
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    /// Reports typing still waiting right away.
+    func flush() {
+        guard work != nil else { return }
+        cancel()  // first: saving may call back in here
+        save()
+    }
+
+    /// Forgets typing still waiting, when something else saves it.
+    func cancel() {
+        work?.cancel()
+        work = nil
+    }
+}
+
 /// The text view of a text box or sticky, which is made as tall as its text.
 /// While typing, UITextView scrolls to the caret before the box has grown;
 /// this scrolls it back, so the text sits where exports draw it. Only text
