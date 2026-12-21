@@ -599,7 +599,6 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         noteUndoManager.enableUndoRegistration()
         isApplyingInternalChange = false
         refreshKnownStrokeCount(force: true)
-        updateUndoState() // no undo or redo while the ink is hidden
     }
 
     private static func clamp(_ value: CGFloat, to range: ClosedRange<CGFloat>) -> CGFloat {
@@ -1392,11 +1391,23 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     // MARK: Commands from the toolbar
 
     func undo() {
+        showInkForUndo()
         noteUndoManager.undo()
     }
 
     func redo() {
+        showInkForUndo()
         noteUndoManager.redo()
+    }
+
+    /// Hidden handwriting comes back before an undo or redo: PencilKit's steps
+    /// act on the canvas, which holds a blank stand-in meanwhile, and a change
+    /// nobody can see is no help.
+    private func showInkForUndo() {
+        guard hiddenDrawing != nil else { return }
+        model.annotationsHidden = false
+        model.inkHidden = false
+        applyAnnotationsVisibility()
     }
 
     /// Runs before every Undo and Redo, from the toolbar or the system;
@@ -1811,13 +1822,10 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     }
 
     private func updateUndoState() {
-        // While the ink is hidden the canvas holds a blank stand-in drawing,
-        // which undo and redo must not touch.
-        let inkShown = hiddenDrawing == nil
         // Typing isn't on the stack until it ends, but Undo puts it there first.
         let hasTyped = typedSinceStep && Self.focusedText(in: view) != nil
-        let canUndo = inkShown && (noteUndoManager.canUndo || hasTyped)
-        let canRedo = inkShown && noteUndoManager.canRedo
+        let canUndo = noteUndoManager.canUndo || hasTyped
+        let canRedo = noteUndoManager.canRedo
         if model.canUndo != canUndo { model.canUndo = canUndo }
         if model.canRedo != canRedo { model.canRedo = canRedo }
     }
