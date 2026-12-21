@@ -264,6 +264,7 @@ enum NoteExporter {
         let format = UIGraphicsImageRendererFormat()
         format.scale = pngScale
         format.opaque = true
+        format.preferredRange = .standard // not 16-bit wide colour: 2.6 times the file for the same page
         let renderer = UIGraphicsImageRenderer(size: PageLayout.pageSize, format: format)
         let base = fileName(title)
         var urls: [URL] = []
