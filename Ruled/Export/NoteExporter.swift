@@ -161,6 +161,14 @@ enum NoteExporter {
         let folder = try freshExportFolder()
         let url = folder.appendingPathComponent(fileName(title) + ".pdf")
         do {
+            let blank = drawing.strokes.isEmpty && stickies.isEmpty && textBoxes.isEmpty && pageImages.isEmpty && tapes.isEmpty
+            if blank, let pdfURL, let pdfPageMap, isWholePDF(pdfURL, pdfPageMap) {
+                // Nothing on it and no page moved: the imported file itself,
+                // with its own page size, links and text.
+                try FileManager.default.copyItem(at: pdfURL, to: url)
+                progress(1)
+                return url
+            }
             try ExportActivity.shared.run {
                 try onPlainPaperIfNeeded(pdfURL, cancellation) { background in
                     try writePDF(drawing: drawing, title: title, style: style,
@@ -176,6 +184,16 @@ enum NoteExporter {
             throw isOutOfSpace(error) ? OutOfSpace() : error
         }
         return url
+    }
+
+    /// Whether the note shows every page of the PDF in order, and no paper
+    /// page but blank ones after it.
+    private static func isWholePDF(_ url: URL, _ map: [Int?]) -> Bool {
+        guard let document = CGPDFDocument(url as CFURL), document.isUnlocked, document.numberOfPages > 0,
+              map.count >= document.numberOfPages else { return false }
+        return map.enumerated().allSatisfy { page, pdfPage in
+            pdfPage == (page < document.numberOfPages ? page : nil)
+        }
     }
 
     /// Runs `write` with the PDF background, or without it if it can't be opened.
