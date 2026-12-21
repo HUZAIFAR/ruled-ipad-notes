@@ -25,7 +25,9 @@ enum ZipWriter {
                 try checkCancelled()
                 let values = try url.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey])
                 let isFolder = values.isDirectory == true
-                let name = Data((path + (isFolder ? "/" : "")).utf8)
+                // Accented letters as one character each, as Windows expects
+                // (file URLs split them in two).
+                let name = Data((path + (isFolder ? "/" : "")).precomposedStringWithCanonicalMapping.utf8)
                 let stamp = dosTime(values.contentModificationDate ?? Date())
                 let start = offset
                 let (crc, size) = isFolder ? (0, 0) : try copy(url, to: out, at: start + 30 + name.count, checkCancelled)
@@ -44,10 +46,10 @@ enum ZipWriter {
                 offset = start + 30 + name.count + size
 
                 directory.append32(0x0201_4b50)
-                directory.append16(20)
+                directory.append16(3 << 8 | 20) // made on Unix: from MS-DOS, some tools convert the names again
                 directory += common
                 for v in [0, 0, 0] { directory.append16(v) } // comment, disk, internal attributes
-                directory.append32(isFolder ? 0x10 : 0) // MS-DOS folder flag
+                directory.append32(isFolder ? 0o040755 << 16 | 0x10 : 0o100644 << 16) // Unix mode, MS-DOS folder flag
                 directory.append32(start)
                 directory += name
                 count += 1
