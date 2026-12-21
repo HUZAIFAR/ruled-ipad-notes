@@ -124,7 +124,10 @@ struct PagesOverview: View {
                         Button { model.canvas?.undo() } label: {
                             Label("Undo", systemImage: "arrow.uturn.backward")
                         }
-                        .disabled(!model.canUndo)
+                        // Not under the question whether to delete a page:
+                        // undoing could change which page that is.
+                        .disabled(!model.canUndo || confirmDelete)
+                        .keyboardShortcut("z", modifiers: .command)
                     }
                 }
             }
