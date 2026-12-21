@@ -754,6 +754,8 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     /// shown in whole seconds); playback time every tick for the slider.
     private func startTimer() {
         stopTimer()
+        // Nothing to update behind a locked screen; the foreground starts it.
+        guard UIApplication.shared.applicationState != .background else { return }
         let t = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
             guard let self else { return }
             if self.isRecording, !self.isPaused {
