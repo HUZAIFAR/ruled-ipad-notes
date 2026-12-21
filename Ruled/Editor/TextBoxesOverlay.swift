@@ -6,7 +6,10 @@ import UIKit
 /// Only the box being edited takes touches directly. Every other box is
 /// transparent to hit-testing, so Apple Pencil ink and finger scrolling go to
 /// the canvas underneath; a tap recognizer on the canvas activates a box
-/// (finger always, Pencil only when no inking tool is selected).
+/// (finger always, Pencil only when no inking tool is selected). With Draw
+/// with Finger on, a finger tap on a box opens it rather than leaving a dot
+/// of ink: drawing waits for that tap to fail, which it does as soon as the
+/// finger moves.
 final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
     private unowned let host: CanvasViewController
     private var canvasView: PKCanvasView { host.canvasView }
@@ -98,6 +101,8 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
     static let tapGestureName = "ruled.textBoxes.tap"
     private let boxTap = UITapGestureRecognizer()
     private var tapTouchType: UITouch.TouchType = .direct
+    /// The tap's touch is a finger that came down on a box it could open.
+    private var fingerTapOnBox = false
 
     init(host: CanvasViewController) {
         self.host = host
@@ -164,11 +169,10 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         }
     }
 
+    /// A finger tap always opens a box; a Pencil tap only when the Pencil
+    /// isn't writing on the canvas.
     private func canActivate(with type: UITouch.TouchType) -> Bool {
-        switch type {
-        case .pencil: return !toolOwnsCanvasTouches
-        default: return !(host.model.fingerDrawing && toolOwnsCanvasTouches)
-        }
+        type != .pencil || !toolOwnsCanvasTouches
     }
 
     private func tapAction(at point: CGPoint, touchType: UITouch.TouchType) -> TapAction? {
@@ -202,12 +206,25 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        fingerTapOnBox = false
         guard gestureRecognizer === boxTap, !isHidden, !boxes.isEmpty else { return false }
+        let onBox = inactiveBox(at: touch.location(in: self)) != nil
         if touch.type == .pencil {
-            guard canActivate(with: .pencil), inactiveBox(at: touch.location(in: self)) != nil else { return false }
+            guard canActivate(with: .pencil), onBox else { return false }
         }
         tapTouchType = touch.type
+        fingerTapOnBox = touch.type != .pencil && onBox
         return true
+    }
+
+    /// With Draw with Finger on, the canvas's drawing waits for a finger tap
+    /// that came down on a box to fail (the finger moves or a second one
+    /// lands), so tapping a box opens it without a dot of ink, and a stroke
+    /// started on a box still draws. Pencil touches never wait.
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+        gestureRecognizer === boxTap && other === canvasView.drawingGestureRecognizer
+            && fingerTapOnBox && host.model.fingerDrawing
     }
 
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -267,7 +284,8 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
 
     // Pure passthrough: NEVER mutate state inside hitTest (hover/accessibility queries trigger it).
     // Only the box being edited (and its toolbar/handles) takes touches; all
-    // other boxes are activated by the canvas tap above.
+    // other boxes are activated by the canvas tap above, in every mode, so
+    // ink, scrolling and zooming that start on them reach the canvas.
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard !isHidden, alpha > 0.01 else { return nil }
         if let id = activeID, let view = views[id], !view.isHidden {
@@ -277,15 +295,6 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
                 // Text under covering tape is hidden; the touch goes through to peel it.
                 return isUnderCoveringTape(point) ? nil : view.hitTest(local, with: event)
             }
-        }
-        // With finger drawing on and an inking tool selected, every touch on the
-        // canvas is ink, so the canvas tap can't open a box. Boxes then take
-        // touches directly again (tap to edit), as they did before.
-        guard host.model.fingerDrawing, toolOwnsCanvasTouches else { return nil }
-        for case let view as TextBoxView in subviews.reversed() where !view.isHidden && view.boxID != activeID {
-            let local = convert(point, to: view)
-            guard view.point(inside: local, with: event) else { continue }
-            return isUnderCoveringTape(point) ? nil : view.hitTest(local, with: event)
         }
         return nil
     }
