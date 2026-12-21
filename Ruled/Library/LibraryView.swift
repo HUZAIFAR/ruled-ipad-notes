@@ -328,6 +328,7 @@ struct FolderView: View {
                     .opacity(merging ? 0.4 : 1)
                     .libraryDraggable(canDragAndDrop) { [.folder(folder.id)] }
                     .contextMenu { if !merging { contextMenu(for: .folder(folder)) } }
+                    .accessibilityActions { if !merging { moveAction(for: .folder(folder)) } }
                 }
 
                 ForEach(notes) { note in
@@ -348,6 +349,7 @@ struct FolderView: View {
                     .accessibilityValue(mergePositionLabel(note.id))
                     .libraryDraggable(canDragAndDrop) { [.note(note.id)] }
                     .contextMenu { if !merging { contextMenu(for: .note(note)) } }
+                    .accessibilityActions { if !merging { moveAction(for: .note(note)) } }
                 }
             }
             .padding(.horizontal, 28)
@@ -707,6 +709,12 @@ struct FolderView: View {
 
         Divider()
         Button(role: .destructive) { deleteTarget = item } label: { Label("Delete", systemImage: "trash") }
+    }
+
+    /// The Move sheet as a VoiceOver action, for those who can't drag a card
+    /// or open its context menu.
+    private func moveAction(for item: LibraryItem) -> some View {
+        Button("Move…") { moveTarget = item }
     }
 
     private var deleteTitle: String {
