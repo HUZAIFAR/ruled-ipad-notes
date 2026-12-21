@@ -422,6 +422,12 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         let fileName = "\(UUID().uuidString).m4a"
         let url = folder.appendingPathComponent(fileName)
 
+        // NOTE: an .m4a only becomes playable when the recorder finishes it (the
+        // index is written last), so a jetsam kill mid-recording leaves a file
+        // that shows as "interrupted and can't be played". Switching new
+        // recordings to a crash-tolerant container (linear-PCM .caf, or
+        // segments every N minutes) needs testing on a device under memory
+        // pressure; existing .m4a files must keep playing either way.
         let settings: [String: Any] = [
             AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
             AVSampleRateKey: 44100.0,
