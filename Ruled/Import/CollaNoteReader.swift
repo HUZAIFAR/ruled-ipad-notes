@@ -61,10 +61,11 @@ enum CollaNoteReader {
     /// make the import unpack gigabytes.
     static let maxNoteSize = 1024 * 1024 * 1024
     /// Most ink read from one note, in points, a stroke counting as
-    /// `strokeCost` of them more: about 200 MB of memory. Far more than anyone
-    /// writes, but a small crafted file can hold it many times over.
-    static let maxInk = 10_000_000
-    static let strokeCost = 64
+    /// `strokeCost` of them more: about 800 MB of memory at the most, while the
+    /// note is saved. Far more than anyone writes, but a small crafted file can
+    /// hold it many times over.
+    static let maxInk = 6_000_000
+    static let strokeCost = 32
     /// Most points in one stroke, several minutes without lifting the pen.
     static let maxStrokePoints = 100_000
     /// Most values in one JSON file, each of which becomes an object. A real
