@@ -617,6 +617,9 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
     func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
         claimKeyboard()
+        // They come before this stroke's step: above it, undoing one that
+        // replaced the ink would leave the stroke out for good.
+        registerWaitingStepsNow()
     }
 
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
