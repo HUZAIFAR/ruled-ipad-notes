@@ -800,10 +800,10 @@ enum NoteExporter {
         return folder
     }
 
-    /// A private temp folder for the chunks of one PDF export, outside the
+    /// A temp folder for the chunks of one PDF export or merge, outside the
     /// export folders (a folder export shares its whole folder). Chunks left
     /// behind by an export that never finished are removed after a day.
-    private static func freshPartsFolder() throws -> URL {
+    static func freshPartsFolder() throws -> URL {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("ExportParts", isDirectory: true)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)

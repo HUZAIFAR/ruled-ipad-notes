@@ -845,8 +845,7 @@ final class LibraryStore: ObservableObject {
         var recordings: [AudioRecording] = []
         var bookmarks = Set<Int>()
         var pdfMap: [Int?] = []
-        let mergedPDF = PDFDocument()
-        var sourcePDFs: [PDFDocument] = [] // kept open until the merged PDF is written
+        var mergedPDF = MergedPDF()
 
         /// Copies a source's image or recording file under a fresh name;
         /// nil when the source file is missing (the original can't show it either).
@@ -901,18 +900,11 @@ final class LibraryStore: ObservableObject {
             if let map = source.pdfMap, map.contains(where: { $0 != nil }) {
                 // A PDF background that can't be opened would silently become
                 // plain paper in the merge.
-                guard let document = PDFDocument(url: pdfURL(for: id)), !document.isLocked,
-                      document.pageCount > 0 else { throw MergeError.unreadable(source.meta.title) }
-                let shown = Set(map.prefix(span).compactMap { $0 })
-                    .filter { $0 >= 0 && $0 < document.pageCount }
-                    .sorted()
-                for page in shown {
-                    mergedPage[page] = mergedPDF.pageCount
-                    // A page that can't be copied stays as a blank one, so the map still lines up.
-                    let copy = (document.page(at: page)?.copy() as? PDFPage) ?? PDFPage()
-                    mergedPDF.insert(copy, at: mergedPDF.pageCount)
+                let shown = Set(map.prefix(span).compactMap { $0 }).sorted()
+                guard let added = mergedPDF.add(shown, from: pdfURL(for: id)) else {
+                    throw MergeError.unreadable(source.meta.title)
                 }
-                sourcePDFs.append(document)
+                mergedPage = added
             }
             for p in 0..<span {
                 if let map = source.pdfMap, p < map.count, let entry = map[p], let merged = mergedPage[entry] {
@@ -937,10 +929,9 @@ final class LibraryStore: ObservableObject {
             throw MergeError.writeFailed(error.localizedDescription)
         }
         let hasPDF = mergedPDF.pageCount > 0
-        if hasPDF, !mergedPDF.write(to: pdfURL(for: newID)) {
+        if hasPDF, (try? mergedPDF.write(to: pdfURL(for: newID))) == nil {
             throw MergeError.writeFailed("the combined PDF couldn’t be written.")
         }
-        sourcePDFs.removeAll()
 
         let first = sources[0].meta
         var background: UIImage?
