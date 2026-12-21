@@ -576,6 +576,76 @@ final class LibraryStore: ObservableObject {
         }
     }
 
+    // MARK: Several at once
+
+    /// Moves notes and folders into `folderID` (nil: the top level) with one
+    /// save. Left where they are: a folder that would land in itself or in
+    /// one of its own subfolders, anything already there, and anything inside
+    /// a folder that is moving too (it goes along with that folder). Nothing
+    /// moves if the destination folder is gone. Returns how many items moved.
+    @discardableResult
+    func moveItems(notes noteIDs: [UUID], folders folderIDs: [UUID], to folderID: UUID?) -> Int {
+        guard folderID == nil || folder(folderID) != nil else { return 0 }
+        let moving = Set(folderIDs)
+        /// Whether a folder (or the folder a note is in) is, or is inside, one of the moving folders.
+        func travelsWithMovingFolder(_ start: UUID?) -> Bool {
+            var visited = Set<UUID>()
+            var current = start
+            while let id = current, visited.insert(id).inserted {
+                if moving.contains(id) { return true }
+                current = folder(id)?.parentID
+            }
+            return false
+        }
+        let now = Date()
+        var moved = 0
+        for id in folderIDs {
+            guard let i = index.folders.firstIndex(where: { $0.id == id }),
+                  index.folders[i].parentID != folderID,
+                  !travelsWithMovingFolder(index.folders[i].parentID),
+                  canMove(folder: id, to: folderID) else { continue }
+            index.folders[i].parentID = folderID
+            index.folders[i].modified = now
+            moved += 1
+        }
+        for id in noteIDs {
+            guard let i = index.notes.firstIndex(where: { $0.id == id }),
+                  index.notes[i].folderID != folderID,
+                  !travelsWithMovingFolder(index.notes[i].folderID) else { continue }
+            index.notes[i].folderID = folderID
+            moved += 1
+        }
+        guard moved > 0 else { return 0 }
+        touchFolder(folderID)
+        persist()
+        return moved
+    }
+
+    /// Notes and folders that `deleteItems` would delete: the notes given,
+    /// plus each folder with all its subfolders and every note inside them.
+    func itemsToDelete(notes noteIDs: [UUID], folders folderIDs: [UUID]) -> (notes: Set<UUID>, folders: Set<UUID>) {
+        var folders = Set<UUID>()
+        for id in folderIDs where folder(id) != nil {
+            folders.insert(id)
+            folders.formUnion(descendantFolderIDs(of: id))
+        }
+        let given = Set(noteIDs)
+        let notes = index.notes.filter { given.contains($0.id) || ($0.folderID.map(folders.contains) ?? false) }
+        return (Set(notes.map(\.id)), folders)
+    }
+
+    /// Deletes notes and folders (each with everything inside it) with one
+    /// save. Files go the way `deleteNote`'s do: after any duplicate or merge
+    /// already copying them.
+    func deleteItems(notes noteIDs: [UUID], folders folderIDs: [UUID]) {
+        let doomed = itemsToDelete(notes: noteIDs, folders: folderIDs)
+        guard !doomed.notes.isEmpty || !doomed.folders.isEmpty else { return }
+        index.folders.removeAll { doomed.folders.contains($0.id) }
+        index.notes.removeAll { doomed.notes.contains($0.id) }
+        persist()
+        if !doomed.notes.isEmpty { removeFiles(for: Array(doomed.notes)) }
+    }
+
     // MARK: Merging
 
     enum MergeError: LocalizedError {
