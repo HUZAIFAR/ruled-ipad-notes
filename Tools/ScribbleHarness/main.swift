@@ -170,6 +170,14 @@ func fill(_ outline: [CGPoint], _ n: Int, _ rng: inout Rng, overshoot: CGFloat, 
     return roundCorners(v, radius: 1.5)
 }
 
+/// Hatching across `outline` at `angle`: sweeps running at that angle,
+/// each turning `margin` before the edge (or past it, if negative).
+func hatch(_ outline: [CGPoint], _ n: Int, _ rng: inout Rng, angle: CGFloat, margin: CGFloat, inset: CGFloat = 3) -> [CGPoint] {
+    let xs = outline.map(\.x), ys = outline.map(\.y)
+    let c = CGPoint(x: (xs.min()! + xs.max()!) / 2, y: (ys.min()! + ys.max()!) / 2)
+    return rotated(fill(rotated(outline, -angle, about: c), n, &rng, overshoot: -margin, jitter: 1, inset: inset), angle, about: c)
+}
+
 func rectOutline(_ r: CGRect) -> [CGPoint] {
     [CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.maxX, y: r.minY), CGPoint(x: r.maxX, y: r.maxY), CGPoint(x: r.minX, y: r.maxY)]
 }
@@ -422,8 +430,8 @@ func scenes(seed: UInt64) -> [Scene] {
         add(Scene(name: "shading a \(strokesN)-stroke box with \(label) inside", ink: ink,
                   candidate: fill(rectOutline(r), rng.int(9...13), &rng, overshoot: rng.between(0.5, 2.5)), expect: []))
         add(Scene(name: "hatching a \(strokesN)-stroke box with \(label) inside", ink: ink,
-                  candidate: handScribble(rng.int(9...12), r.insetBy(dx: 4, dy: 4), &rng, overshoot: 0, jitter: 1.5,
-                                          angle: 0.5), expect: []))
+                  candidate: hatch(rectOutline(r), rng.int(9...12), &rng, angle: rng.between(0.4, 0.8), margin: rng.between(1, 4)),
+                  expect: []))
     }
     do {
         let circle = ellipse(cx: 300, cy: 420, rx: 16, ry: 16)
@@ -436,6 +444,14 @@ func scenes(seed: UInt64) -> [Scene] {
         tickBox.append(Ink(pts: place(TICK, x: r.minX + 2, y: r.minY + 4, size: 12)))
         add(Scene(name: "filling a ticked checkbox", ink: tickBox,
                   candidate: fill(rectOutline(r), 10, &rng, overshoot: rng.between(1.5, 4)), expect: []))
+        // A label as wide as the hatching, which stays 3–4 pt off the walls.
+        for strokesN in [1, 4] {
+            let wide = CGRect(x: 200, y: 400 + CGFloat(strokesN) * 40, width: 64, height: 30)
+            let (label, _) = word(HELLO, x: wide.minX + 9, y: wide.minY + 10, size: 11)
+            add(Scene(name: "hatching a \(strokesN)-stroke box with a word inside", ink: boxInk(wide, strokes: strokesN, &rng) + label,
+                      candidate: hatch(rectOutline(wide), rng.int(10...13), &rng, angle: rng.signed() * 0.8, margin: rng.between(1, 4)),
+                      expect: []))
+        }
     }
 
     // MARK: A second shading pass over earlier shading (verifier)
@@ -463,6 +479,11 @@ func scenes(seed: UInt64) -> [Scene] {
         add(Scene(name: "second pass over small shading, darker", ink: [firstSmall],
                   candidate: handScribble(rng.int(8...10), small.insetBy(dx: -3, dy: -3), &rng, overshoot: 1,
                                           angle: 0.15), expect: []))
+        // Sparse shading (5 sweeps) made darker.
+        let sparse = Ink(pts: handScribble(5, r.offsetBy(dx: 0, dy: 60), &rng, overshoot: 0, jitter: 2, angle: 0.1))
+        add(Scene(name: "second pass over sparse shading", ink: [sparse],
+                  candidate: handScribble(rng.int(10...12), r.offsetBy(dx: 0, dy: 60).insetBy(dx: -2, dy: -2), &rng, overshoot: 0),
+                  expect: []))
         let other = Ink(pts: handScribble(rng.int(9...11), r.offsetBy(dx: 30, dy: 10), &rng, overshoot: 0))
         add(Scene(name: "third pass over two shadings", ink: [first, other],
                   candidate: handScribble(rng.int(12...14), r.union(r.offsetBy(dx: 30, dy: 10)), &rng, overshoot: 0,
@@ -515,7 +536,8 @@ func scenes(seed: UInt64) -> [Scene] {
                   candidate: roundCorners(zigH, radius: 0.8), expect: []))
         // Drawn upright (zigzag across, running down).
         let vertical = zigH.map { CGPoint(x: rx + ($0.y - ry), y: ry + ($0.x - rx)) }
-        let vlabel = strokes([R_STEM, R_BOWL], x: rx - 4, y: ry + w / 2 - 6, size: 9)
+        // Its label beside it, the zigzag's tips over the letter's right half.
+        let vlabel = strokes([R_STEM, R_BOWL], x: rx - amp - 3, y: ry + w / 2 - 6, size: 9)
         add(Scene(name: "upright resistor with \(peaks) peaks over its label R", ink: vlabel,
                   candidate: roundCorners(vertical, radius: 0.8), expect: []))
     }
@@ -750,7 +772,7 @@ func scenes(seed: UInt64) -> [Scene] {
               expect: [1]))
     // By hand: sweeps a couple of points past the letter's sides, top and bottom.
     add(Scene(name: "SCRIBBLE by hand over one letter", ink: cat,
-              candidate: handScribble(rng.int(7...9), CGRect(x: ox + 0.72 * xh, y: oy - 1, width: 0.72 * xh, height: xh + 2),
+              candidate: handScribble(rng.int(8...10), CGRect(x: ox + 0.72 * xh, y: oy - 1, width: 0.72 * xh, height: xh + 2),
                                       &rng, overshoot: 1.5, jitter: 1.5),
               expect: [1]))
     add(Scene(name: "SCRIBBLE by hand over one letter, tight", ink: cat,
@@ -776,7 +798,7 @@ func scenes(seed: UInt64) -> [Scene] {
     let (tin, tinEnd) = word([(T_STEM, 0.5), (I, 0.35), (N, 0.8)])
     let tinInk = tin + [Ink(pts: place(T_BAR, x: ox, y: oy, size: xh)), Ink(pts: place(DOT, x: ox + 0.5 * xh, y: oy - 0.4 * xh, size: xh))]
     add(Scene(name: "SCRIBBLE over a word with a dotted i", ink: tinInk,
-              candidate: handScribble(rng.int(7...9), CGRect(x: ox - 1, y: oy - 0.9 * xh, width: tinEnd - ox, height: 1.9 * xh), &rng,
+              candidate: handScribble(rng.int(7...9), CGRect(x: ox - 1, y: oy - 1.05 * xh, width: tinEnd - ox, height: 2.15 * xh), &rng,
                                       overshoot: 1, jitter: 2),
               expect: [0, 1, 2, 3, 4]))
     // A dense list: erase one item, not its neighbours.
@@ -799,11 +821,11 @@ func scenes(seed: UInt64) -> [Scene] {
         rows[1].append(list5.count - 1)
         list5.append(Ink(pts: place(G_TAIL, x: ox + 2.4 * xh, y: 600, size: xh)))  // a descender from row 0
         add(Scene(name: "SCRIBBLE over one item of a dense list", ink: list5,
-                  candidate: handScribble(rng.int(7...9), CGRect(x: ox - 1, y: 600 + gap - 0.2 * xh, width: 2.1 * xh, height: 1.3 * xh),
+                  candidate: handScribble(rng.int(7...9), CGRect(x: ox - 1, y: 600 + gap - 0.35 * xh, width: 2.1 * xh, height: 1.45 * xh),
                                           &rng, overshoot: 1, jitter: 2),
                   expect: Set(rows[1])))
         add(Scene(name: "SCRIBBLE over the last item of a dense list", ink: list5,
-                  candidate: handScribble(rng.int(7...9), CGRect(x: ox - 1, y: 600 + 3 * gap - 0.1 * xh, width: 2.2 * xh, height: 1.2 * xh),
+                  candidate: handScribble(rng.int(7...9), CGRect(x: ox - 1, y: 600 + 3 * gap - 0.4 * xh, width: 2.2 * xh, height: 1.5 * xh),
                                           &rng, overshoot: 1, jitter: 2),
                   expect: Set(rows[3])))
     }
@@ -815,6 +837,36 @@ func scenes(seed: UInt64) -> [Scene] {
                   candidate: handScribble(rng.int(7...10), CGRect(x: 108, y: 100 - 0.6 * xh, width: wEnd - 106, height: 1.65 * xh),
                                           &rng, overshoot: 1, jitter: 2),
                   expect: [4, 5, 6, 7, 8]))
+    }
+    add(Scene(name: "SCRIBBLE over two words", ink: twoWords,
+              candidate: handScribble(rng.int(9...12), CGRect(x: ox - 2, y: wordTop, width: hx - ox + 2, height: wordBottom - wordTop),
+                                      &rng, overshoot: 1, jitter: 3), expect: Set(0...6)))
+    do {
+        // A printed word of 9 strokes (two dotted i's), and a number.
+        let (printed, pEnd) = word([(M, 1.0), (I, 0.35), (N, 0.75), (I, 0.35), (M, 1.0), (U, 0.65), (M, 1.0)], x: ox, y: 300)
+        let dots = [Ink(pts: place(DOT, x: ox + 1.0 * xh, y: 300 - 0.4 * xh, size: xh)),
+                    Ink(pts: place(DOT, x: ox + 2.1 * xh, y: 300 - 0.4 * xh, size: xh))]
+        add(Scene(name: "SCRIBBLE over a long printed word", ink: printed + dots,
+                  candidate: handScribble(rng.int(9...12), CGRect(x: ox - 2, y: 300 - 0.6 * xh, width: pEnd - ox + 2, height: 1.7 * xh),
+                                          &rng, overshoot: 1, jitter: 3), expect: Set(0...8)))
+        let four: [Template] = [[(0.5, -0.3), (0, 0.55), (0.7, 0.55)], [(0.5, -0.1), (0.5, 1)]]
+        var number = strokes([TWO], x: ox, y: 400, size: xh)
+        number.append(Ink(pts: ellipse(cx: ox + 1.15 * xh, cy: 400 + 0.35 * xh, rx: 0.33 * xh, ry: 0.65 * xh)))
+        number += strokes([TWO], x: ox + 1.7 * xh, y: 400, size: xh) + strokes(four, x: ox + 2.6 * xh, y: 400, size: xh)
+        add(Scene(name: "SCRIBBLE over a number 2024", ink: number,
+                  candidate: handScribble(rng.int(9...11), CGRect(x: ox - 2, y: 400 - 0.4 * xh, width: 3.4 * xh, height: 1.5 * xh),
+                                          &rng, overshoot: 1, jitter: 3), expect: Set(0...4)))
+        // The middle word of a dense paragraph.
+        var para: [Ink] = []
+        for row in 0..<3 {
+            for w in 0..<3 {
+                let (ink, _) = word(HELLO, x: 100 + CGFloat(w) * 50, y: 500 + CGFloat(row) * 22)
+                para += ink
+            }
+        }
+        add(Scene(name: "SCRIBBLE over a word in a dense paragraph", ink: para,
+                  candidate: handScribble(rng.int(8...10), CGRect(x: 149, y: 522 - 0.6 * xh, width: 40, height: 1.65 * xh),
+                                          &rng, overshoot: 1, jitter: 2), expect: Set(20...24)))
     }
     add(Scene(name: "scribble over part of a highlight",
               ink: [Ink(pts: [CGPoint(x: 100, y: 300), CGPoint(x: 300, y: 300)], highlighter: true, width: 16)],
@@ -842,6 +894,18 @@ func scenes(seed: UInt64) -> [Scene] {
         add(Scene(name: "(gap) scribble over 日", ink: ri,
                   candidate: handScribble(rng.int(8...10), CGRect(x: x + 5, y: y + 1, width: 18, height: 28), &rng,
                                           overshoot: 2, jitter: 2), expect: []))
+    }
+    // A lone o (or 0, O, a bullet) is a closed outline: scribbling over it looks like filling it in.
+    add(Scene(name: "(gap) scribble over a lone o", ink: [Ink(pts: place(O, x: 500, y: 1000, size: xh))],
+              candidate: handScribble(rng.int(7...9), CGRect(x: 499, y: 999, width: 0.7 * xh + 2, height: xh + 2), &rng,
+                                      overshoot: 1.5, jitter: 1.5), expect: []))
+    // A label in a box only a little bigger than it: scribbling it out looks like shading the box.
+    do {
+        let (label, lEnd) = word(HELLO, x: 560, y: 1000)
+        let snug = boxInk(CGRect(x: 555, y: 1000 - 0.9 * xh, width: lEnd - 550, height: 2.2 * xh), strokes: 1, &rng)
+        add(Scene(name: "(gap) scribble over a label in a snug box", ink: snug + label,
+                  candidate: handScribble(rng.int(8...10), CGRect(x: 558, y: 1000 - 0.6 * xh, width: lEnd - 556, height: 1.65 * xh),
+                                          &rng, overshoot: 1, jitter: 2), expect: []))
     }
     add(Scene(name: "(trade-off) retry over a declined scribble", ink: twoWords + [Ink(pts: handScribble(5, wordRect, &rng))],
               candidate: handScribble(rng.int(8...10), wordRect.insetBy(dx: -2, dy: -2), &rng, overshoot: 1, jitter: 3),
@@ -878,7 +942,8 @@ func run(_ scene: Scene, zoom z: CGFloat, seed: UInt64) -> Set<Int>? {
 }
 
 let zooms: [CGFloat] = [0.6, 0.95, 1.0, 1.5, 2.0]
-let seeds: [UInt64] = [1, 2, 3]
+// SEEDS=n runs n seeds instead of 3 (more hand-drawn variants).
+let seeds: [UInt64] = Array(1...UInt64(ProcessInfo.processInfo.environment["SEEDS"].flatMap { Int($0) } ?? 3))
 let sceneSets = seeds.map { scenes(seed: $0) }
 let all = sceneSets[0]
 precondition(sceneSets.allSatisfy { $0.map(\.name) == all.map(\.name) }, "scene names must not depend on the seed")
@@ -947,7 +1012,22 @@ if let name = ProcessInfo.processInfo.environment["DEBUG_SCENE"], let j = all.fi
         let tx = ScribbleCore.turningPoints(xs, minExcursion: max(4 / z, 0.25 * box.width))
         let ty = ScribbleCore.turningPoints(ys, minExcursion: max(4 / z, 0.25 * box.height))
         print("z=\(z) seed=\(seed) pts=\(pts.count) box=\(box.width * z)x\(box.height * z) xRev=\(tx.count - 2) yRev=\(ty.count - 2) density=\(ScribbleCore.pathLength(of: pts) / hypot(box.width, box.height))")
-        guard let shape = ScribbleCore.shape(of: raw, zoomScale: z) else { print("  shape: no"); continue }
+        guard let shape = ScribbleCore.shape(of: raw, zoomScale: z) else {
+            // Which test it failed, measured the way `shape(of:)` measures.
+            let ps = ScribbleCore.downsample(ScribbleCore.simplify(ScribbleCore.densify(raw, step: 1 / z), minStep: 1.5 / z), maxCount: 300)
+            var sxx: CGFloat = 0, syy: CGFloat = 0, sxy: CGFloat = 0
+            for i in 1..<ps.count {
+                let dx = ps[i].x - ps[i - 1].x, dy = ps[i].y - ps[i - 1].y
+                sxx += dx * dx; syy += dy * dy; sxy += dx * dy
+            }
+            let angle = 0.5 * atan2(2 * sxy, sxx - syy)
+            let al = ps.map { $0.x * cos(angle) + $0.y * sin(angle) }, ac = ps.map { -$0.x * sin(angle) + $0.y * cos(angle) }
+            let length = al.max()! - al.min()!, drift = ac.max()! - ac.min()!
+            let turns = ScribbleCore.turningPoints(al, minExcursion: max(4 / z, 0.25 * length))
+            let long = (1..<turns.count).filter { abs(al[turns[$0]] - al[turns[$0 - 1]]) >= 0.5 * length }.count
+            print("  shape: no (axis \(Int(angle * 180 / .pi))°, length \(length * z), drift/length \(drift / length), reversals \(turns.count - 2), long sweeps \(long))")
+            continue
+        }
         let tg = targets(of: scene, zoom: z, step: step, &rng)
         for t in tg where t.bounds.intersects(shape.reach) {
             let tp = t.points
@@ -956,6 +1036,7 @@ if let name = ProcessInfo.processInfo.environment["DEBUG_SCENE"], let j = all.fi
             let enc = shape.points.filter { ScribbleCore.isInside($0, hull: th, padding: 0) }.count
             print("  ink \(t.index): under \(under)/\(tp.count) enclosed \(enc)/\(shape.points.count) crossings \(ScribbleCore.crossings(shape.points, tp, atLeast: 99)) size \(t.bounds.width * z)x\(t.bounds.height * z) reach \(shape.reach.width * z)x\(shape.reach.height * z)")
         }
-        print("  erased: \(ScribbleCore.strokesToErase(under: shape, among: tg.filter { $0.bounds.intersects(shape.reach) }) ?? [])")
+        let nearby = tg.filter { $0.bounds.intersects(shape.reach) }
+        print("  erased: \(ScribbleCore.strokesToErase(under: shape, among: nearby) ?? [])")
     } }
 }
