@@ -28,6 +28,23 @@ struct LiveReply {
     let fields: [String: Any]
     var type: String { fields["type"] as? String ?? "" }
     func string(_ key: String) -> String? { fields[key] as? String }
+    /// Text to show. It can come from anything on the network, so it's kept short.
+    func text(_ key: String) -> String? { string(key).map { $0.clipped(bytes: 400) } }
+}
+
+extension String {
+    /// The start of the text, on one line and at most `bytes` long in UTF-8.
+    func clipped(bytes: Int) -> String {
+        var result = "", used = 0
+        for character in self {
+            let breaks = character.unicodeScalars.contains { $0.properties.generalCategory == .control }
+            let next = breaks ? " " : character
+            used += next.utf8.count
+            if used > bytes { break }
+            result.append(next)
+        }
+        return result
+    }
 }
 
 /// One TLS connection to Ruled Live on a Mac. Every message, both ways, is

@@ -110,11 +110,11 @@ extension ClaudeSession {
 
     init?(fields: [String: Any]) {
         guard let id = fields["id"] as? String, UUID(uuidString: id) != nil,
-              let title = fields["title"] as? String else { return nil }
+              let title = (fields["title"] as? String)?.clipped(bytes: 400) else { return nil }
         self.id = id
         self.provider = (fields["provider"] as? String).flatMap(AgentProvider.init(rawValue:)) ?? .claude
         self.title = title
-        project = fields["project"] as? String ?? ""
+        project = (fields["project"] as? String)?.clipped(bytes: 400) ?? ""
         lastActive = (fields["lastActive"] as? String).flatMap { Self.isoFormatter.date(from: $0) }
     }
 }
@@ -161,6 +161,8 @@ final class LiveShareService: ObservableObject {
 
     /// Adverts tried per Mac, so a flood of fake ones can't stall a send for long.
     private static let maxEndpoints = 4
+    /// Macs listed at most.
+    private static let maxListed = 20
 
     struct PairedMac: Codable, Equatable {
         let id: String
@@ -437,7 +439,7 @@ final class LiveShareService: ObservableObject {
                     case "unauthorized":
                         self.forget(message: "\(paired.name) needs its security code again. Connect again.")
                     default:
-                        self.sessionList = .failed(reply.string("message") ?? "\(mac.name) couldn’t list its sessions.")
+                        self.sessionList = .failed(reply.text("message") ?? "\(mac.name) couldn’t list its sessions.")
                     }
                 }
             } catch {
@@ -569,7 +571,7 @@ final class LiveShareService: ObservableObject {
                 forget(message: "\(paired.name) needs its security code again. Connect again.")
                 return
             default:
-                throw LiveError.refused(hello.string("message") ?? "\(paired.name) didn't accept the note.")
+                throw LiveError.refused(hello.text("message") ?? "\(paired.name) didn't accept the note.")
             }
             let stored = hello.fields["pages"] as? [String: String] ?? [:]
             let drawing = snapshot.drawing, pageCount = snapshot.pageCount, style = snapshot.style
@@ -666,10 +668,15 @@ final class LiveShareService: ObservableObject {
 
     /// Takes the paired Mac's name from what it says over a pinned connection.
     private func adoptName(_ name: String?, for macID: String) {
-        guard let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
-              paired?.id == macID, paired?.name != name else { return }
-        paired?.name = String(name.prefix(60))
+        guard let name = Self.computerName(name), paired?.id == macID, paired?.name != name else { return }
+        paired?.name = name
         savePaired()
+    }
+
+    /// A computer's name as it's shown: one short line, or nil when there's nothing in it.
+    private static func computerName(_ name: String?) -> String? {
+        let name = name?.clipped(bytes: 200).trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return name.isEmpty ? nil : String(name.prefix(60))
     }
 
     private func sendPage(_ page: Int, of snapshot: LiveSnapshot, fingerprint: String,
@@ -692,7 +699,7 @@ final class LiveShareService: ObservableObject {
         let reply = try await connection.request(["type": "page", "index": page, "fingerprint": fingerprint],
                                                  payload: png, timeout: LivePages.uploadTimeout(bytes: png.count))
         guard reply.type == "ok" else {
-            throw LiveError.refused(reply.string("message") ?? "The Mac couldn't save page \(page).")
+            throw LiveError.refused(reply.text("message") ?? "The Mac couldn't save page \(page).")
         }
     }
 
@@ -707,7 +714,7 @@ final class LiveShareService: ObservableObject {
             "editedAt": Self.timestamp.string(from: snapshot.editedAt),
         ], timeout: 10)
         guard reply.type == "ok" else {
-            throw LiveError.refused(reply.string("message") ?? "The Mac couldn't save the note.")
+            throw LiveError.refused(reply.text("message") ?? "The Mac couldn't save the note.")
         }
     }
 
@@ -876,6 +883,7 @@ final class LiveShareService: ObservableObject {
                 if let value = txt["id"], !value.isEmpty { id = value }
                 if let value = txt["name"], !value.isEmpty { display = value }
             }
+            display = Self.computerName(display) ?? "Computer"
             adverts[id, default: []].append((display, result.endpoint))
         }
         var found: [Mac] = adverts.map { id, list in
@@ -883,6 +891,9 @@ final class LiveShareService: ObservableObject {
             return Mac(id: id, name: sorted[0].name, endpoints: sorted.map(\.endpoint))
         }
         found.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        if found.count > Self.maxListed {  // a flood of adverts can't bury the panel, or hide the paired Mac
+            found = found.filter { $0.id == paired?.id } + found.filter { $0.id != paired?.id }.prefix(Self.maxListed)
+        }
         let wasMissing = pairedMacMissing
         macs = found
         if !found.isEmpty { localNetworkDenied = false }
@@ -935,10 +946,10 @@ final class LiveShareService: ObservableObject {
                     self.pairing = .enterCode(mac, message: self.codeNotShown(reply, mac: mac))
                 case "denied":
                     self.pairing = nil
-                    self.pairingError = reply.string("reason") ?? "\(mac.name) refused."
+                    self.pairingError = reply.text("reason") ?? "\(mac.name) refused."
                 default:
                     self.pairing = nil
-                    self.pairingError = reply.string("message") ?? "\(mac.name) couldn’t connect."
+                    self.pairingError = reply.text("message") ?? "\(mac.name) couldn’t connect."
                 }
             } catch {
                 guard let self, !Task.isCancelled else { return }
@@ -965,7 +976,7 @@ final class LiveShareService: ObservableObject {
                     guard let token = reply.string("token"), token.count == 64 else { throw LiveError.badReply }
                     self.finishPairing(with: mac, token: token, certificate: pin, name: reply.string("receiverName"))
                 case "denied":
-                    let message = reply.string("reason") ?? "That code isn’t right."
+                    let message = reply.text("reason") ?? "That code isn’t right."
                     if (reply.fields["triesLeft"] as? Int ?? 0) > 0 {
                         self.pairing = .enterCode(mac, message: message)
                     } else {
@@ -973,7 +984,7 @@ final class LiveShareService: ObservableObject {
                         self.pairingError = message
                     }
                 default:
-                    self.pairing = .enterCode(mac, message: reply.string("message") ?? "\(mac.name) couldn’t check the code.")
+                    self.pairing = .enterCode(mac, message: reply.text("message") ?? "\(mac.name) couldn’t check the code.")
                 }
             } catch {
                 guard let self, !Task.isCancelled else { return }
@@ -1000,9 +1011,9 @@ final class LiveShareService: ObservableObject {
                     self.pairing = .enterCode(mac, message: self.codeNotShown(reply, mac: mac))
                 case "denied":
                     self.pairing = nil
-                    self.pairingError = reply.string("reason") ?? "\(mac.name) refused."
+                    self.pairingError = reply.text("reason") ?? "\(mac.name) refused."
                 default:
-                    self.pairing = .enterCode(mac, message: reply.string("message") ?? "\(mac.name) couldn’t show its code.")
+                    self.pairing = .enterCode(mac, message: reply.text("message") ?? "\(mac.name) couldn’t show its code.")
                 }
             } catch {
                 guard let self, !Task.isCancelled, case .enterCode = self.pairing else { return }
@@ -1015,7 +1026,8 @@ final class LiveShareService: ObservableObject {
     /// shows one at most every minute). Older receivers don't say; nil then.
     private func codeNotShown(_ reply: LiveReply, mac: Mac) -> String? {
         guard (reply.fields["shown"] as? Bool) == false else { return nil }
-        let wait = max(1, reply.fields["retryAfter"] as? Int ?? 60)
+        // Nothing has proved who it is yet, so the number can be anything.
+        let wait = min(max(1, reply.fields["retryAfter"] as? Int ?? 60), 24 * 60 * 60)
         let time = wait < 90 ? "\(wait) seconds" : "\((wait + 59) / 60) minutes"
         return "\(mac.name) showed its code moments ago. Look for it there, or tap Show the Code Again in \(time)."
     }
@@ -1038,7 +1050,7 @@ final class LiveShareService: ObservableObject {
     private func finishPairing(with mac: Mac, token: String, certificate: String, name: String?) {
         if let previous = paired, previous.id != mac.id { LiveKeychain.delete(previous.id) }
         LiveKeychain.save(token, for: mac.id)
-        paired = PairedMac(id: mac.id, name: name ?? mac.name, certificate: certificate)
+        paired = PairedMac(id: mac.id, name: Self.computerName(name) ?? mac.name, certificate: certificate)
         savePaired()
         pairing = nil
         pairingError = nil
