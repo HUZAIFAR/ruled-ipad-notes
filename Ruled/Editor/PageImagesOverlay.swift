@@ -692,6 +692,7 @@ private final class ImageHandleView: UIView {
         layer.addSublayer(border)
 
         let drag = UIPanGestureRecognizer(target: self, action: #selector(handleDrag(_:)))
+        drag.maximumNumberOfTouches = 1  // a pinch isn't a move
         addGestureRecognizer(drag)
 
         deleteButton.setImage(UIImage(systemName: "xmark.circle.fill",
