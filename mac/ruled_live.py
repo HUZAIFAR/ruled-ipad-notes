@@ -100,6 +100,7 @@ LOCKED_FOR_ALL = ("Too many wrong codes, so connecting is locked until tomorrowâ
 LOCKED_FOR_DEVICE = ("Too many wrong codes from this iPad. Wait for tomorrowâ€™s code, or run "
                      "ruled_live.py --new-code on the computer.")
 LOG_LIMIT = 5 * 1024 * 1024
+ADDRESS_CHECK_SECONDS = 20      # how often zeroconf's announcement follows the network
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 PAPER_STYLES = ("lined", "blank", "grid", "dotted", "cornell")
@@ -2005,6 +2006,8 @@ class Advertiser:
         self.txt = txt
         self.service_type = service_type
         self._library = None
+        self._zeroconf = None
+        self._stopping = None
         self._ref = None
         self._child = None
 
@@ -2021,28 +2024,69 @@ class Advertiser:
     def _register_zeroconf(self):
         """Cross-platform mDNS announcement (used on Windows when `zeroconf` is installed)."""
         try:
-            from zeroconf import ServiceInfo, Zeroconf
+            import zeroconf
         except ImportError:
             return False
+        self._announced = None
+        self._stopping = threading.Event()
         try:
-            zc = Zeroconf()
-            host_ip = self._local_ip()
-            name = "%s.%s.local." % (self.instance_name or computer_name(), self.service_type)
-            host_label = re.sub(r"[^a-zA-Z0-9-]+", "-", computer_name()).strip("-")[:63] or "ruled-live"
-            info = ServiceInfo(
-                self.service_type + ".local.",
-                name,
-                addresses=[socket.inet_aton(host_ip)],
-                port=self.port,
-                properties={k: str(v).encode("utf-8") for k, v in self.txt.items()},
-                server=(host_label + ".local."),
-            )
-            zc.register_service(info)
-            self._zeroconf = (zc, info)
-            return True
+            self._announce(zeroconf)
         except Exception as error:
             log("zeroconf registration failed: %s" % error)
+            self._withdraw()
             return False
+        threading.Thread(target=self._follow_network, args=(zeroconf,), daemon=True).start()
+        return True
+
+    def _announce(self, zeroconf):
+        """Announces the addresses this computer has now, if they changed. zeroconf
+        picks its network interfaces when it's made, so a change needs a new one."""
+        addresses = self._addresses()
+        if addresses == self._announced:
+            return
+        self._withdraw()
+        self._announced = addresses
+        if not addresses:
+            return  # not on a network yet
+        host_label = re.sub(r"[^a-zA-Z0-9-]+", "-", computer_name()).strip("-")[:63] or "ruled-live"
+        self._zeroconf = zeroconf.Zeroconf()
+        self._zeroconf.register_service(zeroconf.ServiceInfo(
+            self.service_type + ".local.",
+            "%s.%s.local." % (self.instance_name or computer_name(), self.service_type),
+            parsed_addresses=addresses,
+            port=self.port,
+            properties={k: str(v).encode("utf-8") for k, v in self.txt.items()},
+            server=host_label + ".local.",
+        ), allow_name_change=True)
+
+    def _follow_network(self, zeroconf):
+        """A laptop changes networks, and can sign in before it's on one."""
+        while not self._stopping.wait(ADDRESS_CHECK_SECONDS):
+            try:
+                self._announce(zeroconf)
+            except Exception as error:
+                self._announced = None  # try again next time
+                _noise.log("Couldn't announce this computer on the network: %s" % error)
+
+    def _withdraw(self):
+        """Takes the announcement back."""
+        old, self._zeroconf = self._zeroconf, None
+        if old is not None:
+            try:
+                old.unregister_all_services()
+                old.close()
+            except Exception:
+                pass
+
+    def _addresses(self):
+        """This computer's IPv4 addresses that an iPad could reach: not loopback, a VPN
+        or one it gave itself for lack of a network."""
+        networks = local_networks()
+        if networks is None:
+            found = [ipaddress.ip_address(self._local_ip())]
+        else:
+            found = [address for _, point_to_point, address in networks if not point_to_point]
+        return sorted({str(ip) for ip in found if ip.version == 4 and not ip.is_loopback and not ip.is_link_local})
 
     @staticmethod
     def _local_ip():
@@ -2108,14 +2152,9 @@ class Advertiser:
             return False
 
     def stop(self):
-        if getattr(self, "_zeroconf", None) is not None:
-            zc, info = self._zeroconf
-            try:
-                zc.unregister_service(info)
-                zc.close()
-            except Exception:
-                pass
-            self._zeroconf = None
+        if self._stopping is not None:
+            self._stopping.set()
+            self._withdraw()
         if self._ref is not None:
             deallocate = self._library.DNSServiceRefDeallocate
             deallocate.argtypes = [ctypes.c_void_p]
