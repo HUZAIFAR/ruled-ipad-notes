@@ -165,7 +165,7 @@ enum NoteExporter {
             if blank, let pdfURL, let pdfPageMap, isWholePDF(pdfURL, pdfPageMap) {
                 // Nothing on it and no page moved: the imported file itself,
                 // with its own page size, links and text.
-                try FileManager.default.copyItem(at: pdfURL, to: url)
+                try PDFExtras.copyUnmarked(pdfURL, to: url)
                 progress(1)
                 return url
             }

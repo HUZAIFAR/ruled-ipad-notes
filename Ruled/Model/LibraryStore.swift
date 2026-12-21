@@ -1042,6 +1042,7 @@ final class LibraryStore: ObservableObject {
                 logLine("Ruled: couldn't copy an imported PDF (\(error))")
                 return fail(Self.isOutOfSpace(error) ? .diskFull : .copyFailed(error.localizedDescription))
             }
+            PDFExtras.markPagesFill(destURL)
             let background = document.page(at: 1).map { Self.renderThumbnailBackground($0, of: destURL, paperColor: .white) }
             if let png = Self.renderThumbnail(for: PKDrawing(), style: .blank, paperColor: .white,
                                               background: background).pngData() {

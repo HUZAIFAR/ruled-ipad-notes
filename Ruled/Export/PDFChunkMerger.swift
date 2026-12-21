@@ -49,8 +49,10 @@ enum PDFChunkMerger {
     /// Writes the pages of `parts`, in order, to `destination` and deletes
     /// each part once it is copied. The first part's document info (title,
     /// creator) is kept. `checkCancelled` is called between objects; whatever
-    /// it throws stops the merge and removes the destination.
+    /// it throws stops the merge and removes the destination. `pagesFill` says
+    /// for each part whether its pages get `PDFExtras.pageMark` (none by default).
     static func merge(_ parts: [URL], into destination: URL, expectedPageCount: Int,
+                      pagesFill: [Bool] = [],
                       checkCancelled: () throws -> Void = {},
                       progress: (Double) -> Void = { _ in }) throws {
         // Read every part's structure first (small), so a file we don't
@@ -58,7 +60,8 @@ enum PDFChunkMerger {
         var files: [PartFile] = []
         for (index, url) in parts.enumerated() {
             try checkCancelled()
-            files.append(try PartFile(url: url, partIndex: index))
+            files.append(try PartFile(url: url, partIndex: index,
+                                      pagesFill: index < pagesFill.count && pagesFill[index]))
         }
         let pageCount = files.reduce(0) { $0 + $1.pages.count }
         guard pageCount == expectedPageCount else {
@@ -165,6 +168,7 @@ enum PDFChunkMerger {
     /// numbers its objects get in the joined file. Holds no file data.
     private struct PartFile {
         let partIndex: Int
+        let pagesFill: Bool
         let byteCount: Int
         /// "1.3", "1.4", … from the header or the catalog, whichever is higher.
         private(set) var version = "1.4"
@@ -186,8 +190,9 @@ enum PDFChunkMerger {
         /// Old object number -> new object number.
         private(set) var map: [Int: Int] = [:]
 
-        init(url: URL, partIndex: Int) throws {
+        init(url: URL, partIndex: Int, pagesFill: Bool = false) throws {
             self.partIndex = partIndex
+            self.pagesFill = pagesFill
             let data = try NSData(contentsOf: url, options: .alwaysMapped) // unmapped when init returns
             defer { withExtendedLifetime(data) {} } // `bytes` points into it
             byteCount = data.length
@@ -326,9 +331,9 @@ enum PDFChunkMerger {
             let parsed = try Self.object(number, offsets: offsets, bytes: bytes)
             var body = Array("\(newNumber) 0 obj\n".utf8)
             try rewrite(bytes, parsed.valueRange, into: &body)
-            if let extra = inherited[number], !extra.isEmpty {
+            if let extra = inherited[number], pagesFill || !extra.isEmpty {
                 guard let open = Self.dictionaryStart(in: body) else { throw Unsupported(reason: "page isn't a dictionary") }
-                var added: [UInt8] = []
+                var added: [UInt8] = pagesFill ? Array(" /\(PDFExtras.pageMark) true".utf8) : []
                 for item in extra {
                     added += Array(" /\(item.key) ".utf8)
                     try rewrite(bytes, item.range, into: &added)

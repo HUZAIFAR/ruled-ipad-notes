@@ -17,7 +17,8 @@ struct PDFOutlineEntry: Identifiable, Hashable {
 /// Rendering happens aspect-fit inside `PageLayout.pageSize` (744 × 1052),
 /// handling PDF crop boxes, transparent backgrounds, and page rotation angles
 /// (0°, 90°, 180°, 270°) so lecture slides, US Letter, and A4 PDFs all align
-/// crisply under PencilKit ink.
+/// crisply under PencilKit ink. (In notes from before `PDFExtras.fills`, pages
+/// smaller than that are drawn at their own size.)
 ///
 /// Bitmaps are rendered by `PageRenderQueue` on its lanes; this class only
 /// owns the documents. Each lane gets its own `CGPDFDocument` so two pages can
@@ -352,8 +353,9 @@ final class PDFBackdrop {
     }
 
     /// Draws a `CGPDFPage` aspect-fit and centered into `target`, assuming a flipped
-    /// UIKit coordinate system (`(0,0)` top-left, `+y` downward). Without
-    /// `extras` (made for the same file), the page's annotations are left out.
+    /// UIKit coordinate system (`(0,0)` top-left, `+y` downward). Pass the
+    /// `extras` made for the same file, or the page's annotations are missing
+    /// and a page that should fill `target` may not.
     static func draw(_ page: CGPDFPage, in ctx: CGContext, target: CGRect, extras: PDFExtras? = nil) {
         var boxType: CGPDFBox = .cropBox
         var box = page.getBoxRect(.cropBox)
@@ -385,7 +387,12 @@ final class PDFBackdrop {
         // Flip local destination rect to PDF bottom-left coordinates.
         ctx.translateBy(x: dest.minX, y: dest.maxY)
         ctx.scaleBy(x: 1, y: -1)
-        let localRect = CGRect(origin: .zero, size: dest.size)
+        var localRect = CGRect(origin: .zero, size: dest.size)
+        if fit > 1, extras?.fills(page) == true {
+            // `getDrawingTransform` never scales a page up, so that is done here.
+            ctx.scaleBy(x: fit, y: fit)
+            localRect.size = CGSize(width: dispW, height: dispH)
+        }
         let transform = page.getDrawingTransform(boxType, rect: localRect, rotate: 0, preserveAspectRatio: true)
         ctx.concatenate(transform)
         ctx.interpolationQuality = .high
