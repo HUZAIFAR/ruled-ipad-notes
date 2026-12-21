@@ -571,7 +571,7 @@ struct EditorToolbar: View {
                 }
                 .disabled(model.imageCount == 0)
                 Button(action: onShowAudio) {
-                    Label(audio.isRecording ? "Audio Notes (Recording…)" : "Audio Notes",
+                    Label(audio.isPaused ? "Audio Notes (Paused)" : audio.isRecording ? "Audio Notes (Recording…)" : "Audio Notes",
                           systemImage: audio.isRecording ? "waveform" : "mic")
                 }
             }
@@ -684,7 +684,7 @@ struct EditorToolbar: View {
                 .overlay(alignment: .topTrailing) {
                     if audio.isRecording {
                         Circle()
-                            .fill(Color.red)
+                            .fill(audio.isPaused ? Color.orange : Color.red)
                             .frame(width: 8, height: 8)
                             .offset(x: -4, y: 7)
                     }
