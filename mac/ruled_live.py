@@ -288,9 +288,26 @@ def clean_title(value):
 
 WINDOWS_RESERVED = frozenset(
     ["CON", "PRN", "AUX", "NUL"]
-    + ["COM%d" % i for i in range(1, 10)]
-    + ["LPT%d" % i for i in range(1, 10)]
+    + ["COM%s" % i for i in "123456789¹²³"]
+    + ["LPT%s" % i for i in "123456789¹²³"]
 )
+
+
+def _is_reserved(name):
+    """Windows keeps device names for itself, with anything after a dot too ("Con. Law")."""
+    return name.split(".", 1)[0].strip().upper() in WINDOWS_RESERVED
+
+
+def folder_title(title, limit, fallback):
+    """A title as the start of a folder name that safe_folder_name() takes back.
+    On Windows that leaves out "?" and device names, which it doesn't allow."""
+    name = clean_name(title, limit)
+    if IS_WINDOWS:
+        name = name.replace("?", " ").lstrip(". ")
+        if _is_reserved(name):
+            name = name.replace(".", " ")
+        name = " ".join(name.split())
+    return name.lstrip(". ") or fallback
 
 
 def safe_folder_name(value):
@@ -301,8 +318,7 @@ def safe_folder_name(value):
         return None
     if value in (".", "..") or value.startswith(".") or value.endswith((".", " ")):
         return None
-    stem = value.split(".", 1)[0].upper()
-    if stem in WINDOWS_RESERVED:
+    if IS_WINDOWS and _is_reserved(value):
         return None
     return value
 
@@ -921,7 +937,7 @@ class Library:
     # Note folders are "<title> [<first 8 of the note id>]", recorded in the note's state.
 
     def _note_folder(self, note_id, title, state):
-        base = clean_name(title, 60).lstrip(". ") or "Untitled"
+        base = folder_title(title, 60, "Untitled")
         wanted = "%s [%s]" % (base, note_id[:8])
         current = state.get("folder")
         if not (current and os.path.isdir(os.path.join(self.notes, current))):
@@ -944,10 +960,10 @@ class Library:
         return current
 
     def _find_note_folder(self, note_id):
-        """A folder from before folders were recorded: named with the short id and holding this note."""
-        suffix = " [%s]" % note_id[:8]
+        """A folder that isn't recorded: named with the note's short id and holding this note."""
+        suffixes = (" [%s]" % note_id[:8], " [%s]" % note_id[:13])
         for name in sorted(os.listdir(self.notes)):
-            if not name.endswith(suffix):
+            if not name.endswith(suffixes):
                 continue
             try:
                 with open(os.path.join(self.notes, name, "note.json"), "rb") as handle:
@@ -1064,7 +1080,7 @@ class Library:
 
     def _session_link(self, session_id, title):
         """sessions/<session title> [<first 8 of its id>], renamed when the title changes."""
-        base = clean_name(title, 50).lstrip(". ") or "Session"
+        base = folder_title(title, 50, "Session")
         wanted = "%s [%s]" % (base, session_id[:8])
         current = self._find_session_link(session_id)
         if current is None:
