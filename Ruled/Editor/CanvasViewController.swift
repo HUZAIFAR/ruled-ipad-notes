@@ -537,7 +537,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         preservingCircleSelection = false
     }
 
-    // MARK: Apple Pencil double-tap
+    // MARK: Apple Pencil double-tap and squeeze
 
     func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
         handlePencilTap()
@@ -551,8 +551,26 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private func handlePencilTap() {
         guard Date().timeIntervalSince(lastPencilTap) > 0.25 else { return }
         lastPencilTap = Date()
+        perform(UIPencilInteraction.preferredTapAction)
+    }
+
+    @available(iOS 17.5, *)
+    func pencilInteraction(_ interaction: UIPencilInteraction,
+                           didReceiveSqueeze squeeze: UIPencilInteraction.Squeeze) {
+        guard squeeze.phase == .ended else { return }
+        perform(UIPencilInteraction.preferredSqueezeAction)
+    }
+
+    /// Does what the user chose for the Pencil in Settings. Its palette
+    /// choices need nothing: the tool's colours and widths are always in the
+    /// toolbar. Off does nothing, and the system runs a shortcut itself.
+    private func perform(_ action: UIPencilPreferredAction) {
         model.pencilWasUsed()
-        model.toggleEraser()
+        switch action {
+        case .switchEraser: model.toggleEraser()
+        case .switchPrevious: model.switchToPreviousTool()
+        default: break
+        }
     }
 
     /// The Pencil left the page. Told to the model a moment later and only

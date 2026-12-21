@@ -102,6 +102,7 @@ final class NoteEditorModel: ObservableObject {
     @Published var tool: EditorTool = .pen {
         didSet {
             if tool == .pen || tool == .highlighter { lastInkTool = tool }
+            if tool != oldValue { previousTool = oldValue }
             // Arranging images and the other tools are separate modes.
             if tool != oldValue && arrangingImages && !isEnteringArrange { arrangingImages = false }
             // The ruler is for drawing: other tools put it away (the eraser keeps it).
@@ -192,6 +193,8 @@ final class NoteEditorModel: ObservableObject {
     /// The pen or the highlighter, whichever was picked last: the tool an
     /// Apple Pencil double-tap goes back to from the eraser.
     private var lastInkTool = EditorTool.pen
+    /// The tool in use before this one.
+    private var previousTool = EditorTool.eraser
 
     private let defaults = UserDefaults.standard
     private var storeWatch = Set<AnyCancellable>()
@@ -415,6 +418,11 @@ final class NoteEditorModel: ObservableObject {
     /// highlighter, whichever was in use last.
     func toggleEraser() {
         tool = tool == .eraser ? lastInkTool : .eraser
+    }
+
+    /// The tool in use before this one, for a Pencil set to switch to it.
+    func switchToPreviousTool() {
+        tool = previousTool
     }
 
     /// Back to the pen or highlighter, after a tool that is used once.

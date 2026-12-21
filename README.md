@@ -30,7 +30,7 @@ A lined-paper handwriting notes app for iPad mini, inspired by Colla-style note 
 - **Pen**: 5 colours (black, blue, red, green, orange) × 4 thicknesses (fine, medium, bold, heavy).
 - **Highlighter**: 5 see-through colours (yellow, green, pink, blue, orange) × 4 thicknesses, remembered separately from the pen's.
 - **Eraser**: Pixel (erases only where you rub, the default) or Object (removes whole strokes), in 4 sizes. The options appear in the toolbar when the eraser is selected.
-- **Apple Pencil double-tap** flips between the eraser and the pen or highlighter, whichever you used last.
+- **Apple Pencil double-tap and squeeze** do what you chose in Settings › Apple Pencil: flip between the eraser and the pen or highlighter you used last, or go back to the previous tool. (The palette choices do nothing: colours and widths are always in the toolbar.)
 - **Lasso & Box select**: circle ink freehand (Lasso) or drag a box around it, drag inside to move, drag the corner knob to resize, or use Duplicate / Color / Delete. Everything is undoable.
 - **Select All**: the button next to Box select selects everything in the note, to move, duplicate or delete.
 - **Insert space**: touch the page where you need room and drag down. Writing that no longer fits goes to a new page after it, so later pages stay as they were. (PencilKit's own finger-hold menu with these two is turned off.)
