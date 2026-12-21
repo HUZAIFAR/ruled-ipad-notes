@@ -958,24 +958,25 @@ final class LibraryStore: ObservableObject {
         afterPendingWrites { readList(StickyNote.self, .stickies, at: stickiesURL(for: id), of: id) }
     }
 
-    func saveStickies(_ stickies: [StickyNote], for id: UUID) {
-        saveList(stickies, .stickies, to: stickiesURL(for: id), of: id)
+    /// `completion`, for this and the other list saves, works as in `saveDrawing`.
+    func saveStickies(_ stickies: [StickyNote], for id: UUID, completion: ((Bool) -> Void)? = nil) {
+        saveList(stickies, .stickies, to: stickiesURL(for: id), of: id, completion: completion)
     }
 
     func loadTextBoxes(for id: UUID) -> [PageTextBox] {
         afterPendingWrites { readList(PageTextBox.self, .textBoxes, at: textBoxesURL(for: id), of: id) }
     }
 
-    func saveTextBoxes(_ items: [PageTextBox], for id: UUID) {
-        saveList(items, .textBoxes, to: textBoxesURL(for: id), of: id)
+    func saveTextBoxes(_ items: [PageTextBox], for id: UUID, completion: ((Bool) -> Void)? = nil) {
+        saveList(items, .textBoxes, to: textBoxesURL(for: id), of: id, completion: completion)
     }
 
     func loadPageImages(for id: UUID) -> [PageImage] {
         afterPendingWrites { readList(PageImage.self, .images, at: imagesIndexURL(for: id), of: id) }
     }
 
-    func savePageImages(_ items: [PageImage], for id: UUID) {
-        saveList(items, .images, to: imagesIndexURL(for: id), of: id)
+    func savePageImages(_ items: [PageImage], for id: UUID, completion: ((Bool) -> Void)? = nil) {
+        saveList(items, .images, to: imagesIndexURL(for: id), of: id, completion: completion)
     }
 
     private func safeChildURL(in folder: URL, fileName: String) -> URL? {
@@ -1009,37 +1010,57 @@ final class LibraryStore: ObservableObject {
         return rendered.pngData()
     }
 
-    func writePageImageData(_ image: UIImage, fileName: String, for id: UUID) {
-        guard noteExists(id) else { return }
+    /// `completion` works as in `saveDrawing`; an image that can't be
+    /// encoded at all counts as nothing to retry.
+    func writePageImageData(_ image: UIImage, fileName: String, for id: UUID,
+                            completion: ((Bool) -> Void)? = nil) {
         let folder = imagesFolderURL(for: id)
-        guard let fileURL = safeChildURL(in: folder, fileName: fileName) else { return }
+        guard noteExists(id), let fileURL = safeChildURL(in: folder, fileName: fileName) else {
+            completion?(true)
+            return
+        }
         enqueue { [self] in
-            guard let png = Self.normalizedPNGData(from: image) else {
+            var saved = true
+            if let png = Self.normalizedPNGData(from: image) {
+                do {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    try png.write(to: fileURL, options: .atomic)
+                } catch {
+                    saved = false
+                    reportSaveFailure(of: NoteLayer.images.label, for: id, error)
+                }
+            } else {
                 NSLog("Ruled: couldn't encode an inserted image")
-                return
             }
-            do {
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                try png.write(to: fileURL, options: .atomic)
-            } catch {
-                reportSaveFailure(of: NoteLayer.images.label, for: id, error)
+            if let completion {
+                DispatchQueue.main.async { completion(saved) }
             }
         }
     }
 
-    func copyPageImage(from sourceName: String, to destName: String, for id: UUID) {
-        guard noteExists(id) else { return }
+    /// `completion` works as in `saveDrawing`.
+    func copyPageImage(from sourceName: String, to destName: String, for id: UUID,
+                       completion: ((Bool) -> Void)? = nil) {
         let folder = imagesFolderURL(for: id)
-        guard let src = safeChildURL(in: folder, fileName: sourceName),
-              let dst = safeChildURL(in: folder, fileName: destName) else { return }
+        guard noteExists(id),
+              let src = safeChildURL(in: folder, fileName: sourceName),
+              let dst = safeChildURL(in: folder, fileName: destName) else {
+            completion?(true)
+            return
+        }
         enqueue { [self] in
             let fm = FileManager.default
             try? fm.removeItem(at: dst)
+            var saved = true
             do {
                 try fm.createDirectory(at: folder, withIntermediateDirectories: true)
                 try fm.copyItem(at: src, to: dst)
             } catch {
+                saved = false
                 reportSaveFailure(of: NoteLayer.images.label, for: id, error)
+            }
+            if let completion {
+                DispatchQueue.main.async { completion(saved) }
             }
         }
     }
@@ -1057,8 +1078,8 @@ final class LibraryStore: ObservableObject {
         afterPendingWrites { readList(TapeStrip.self, .tapes, at: tapesURL(for: id), of: id) }
     }
 
-    func saveTapes(_ items: [TapeStrip], for id: UUID) {
-        saveList(items, .tapes, to: tapesURL(for: id), of: id)
+    func saveTapes(_ items: [TapeStrip], for id: UUID, completion: ((Bool) -> Void)? = nil) {
+        saveList(items, .tapes, to: tapesURL(for: id), of: id, completion: completion)
     }
 
     /// Whether the note has recordings, for the library card's badge. Checks
@@ -1619,14 +1640,27 @@ final class LibraryStore: ObservableObject {
 
     /// Queues a write of one of a note's list files (an empty list removes
     /// the file), unless the note is gone or the layer was unreadable.
-    private func saveList<T: Encodable & FiniteForSaving>(_ items: [T], _ layer: NoteLayer, to url: URL, of id: UUID) {
-        guard mayWrite(layer, of: id) else { return }
+    /// `completion`, if given, is called on the main thread once the write has
+    /// finished: `false` when it failed (also published as `lastSaveError`).
+    /// A deleted note or an unreadable layer counts as nothing to retry.
+    private func saveList<T: Encodable & FiniteForSaving>(_ items: [T], _ layer: NoteLayer, to url: URL, of id: UUID,
+                                                          completion: ((Bool) -> Void)? = nil) {
+        guard mayWrite(layer, of: id) else {
+            completion?(true)
+            return
+        }
         enqueue { [self] in
-            guard !isUnreadable(layer, of: id) else { return }
-            do {
-                try writeList(items, to: url)
-            } catch {
-                reportSaveFailure(of: layer.label, for: id, error)
+            var saved = true
+            if !isUnreadable(layer, of: id) {
+                do {
+                    try writeList(items, to: url)
+                } catch {
+                    saved = false
+                    reportSaveFailure(of: layer.label, for: id, error)
+                }
+            }
+            if let completion {
+                DispatchQueue.main.async { completion(saved) }
             }
         }
     }

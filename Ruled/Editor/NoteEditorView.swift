@@ -175,7 +175,8 @@ struct NoteEditorView: View {
             set: { if !$0 { model.saveFailure = nil } })) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text((model.saveFailure?.description ?? "") + " Ruled will keep trying; your changes are still here.")
+            Text((model.saveFailure?.description ?? "")
+                 + " Your changes are still here, and Ruled keeps trying to save them while this note is open.")
         }
         .alert("Rename Note", isPresented: $renaming) {
             TextField("Title", text: $renameText)

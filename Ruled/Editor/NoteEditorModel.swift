@@ -195,6 +195,10 @@ final class NoteEditorModel: ObservableObject {
     var exportCancellation: ExportCancellation?
     /// A save of this note that didn't reach disk, for the editor to show.
     @Published var saveFailure: LibraryStore.SaveFailure?
+    /// True once a failed save has been shown. The editor writes failed
+    /// layers again until they reach disk and then clears this, so a run of
+    /// failed retries raises one alert.
+    var saveFailureAlerted = false
 
     /// Lets the given unreadable parts be written again. Returns the parts
     /// that stay protected because no backup copy of them could be kept.
@@ -276,8 +280,10 @@ final class NoteEditorModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] failure in
                 guard let self, let failure, failure.noteID == self.noteID else { return }
-                self.saveFailure = failure
                 self.store.lastSaveError = nil
+                guard !self.saveFailureAlerted else { return }
+                self.saveFailureAlerted = true
+                self.saveFailure = failure
             }
     }
 
