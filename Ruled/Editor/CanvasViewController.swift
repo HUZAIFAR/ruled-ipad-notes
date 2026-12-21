@@ -754,12 +754,79 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     }
 
     /// Registers an edit that is already on screen (an overlay changed it).
+    ///
+    /// Every step registered in one pass of the run loop lands in that pass's
+    /// undo group, and one Undo takes the whole group back. A step that comes
+    /// while a group is open (typing in a text box or sticky, then the action
+    /// that ended it: a collapse, Add Page, a lasso edit…) waits for the group
+    /// to close, so each is an Undo of its own; waiting steps keep their
+    /// order. (Ending the group early isn't possible: Foundation then throws
+    /// at the end of the pass.)
     private func registerUndo(_ edit: NoteEdit, undo: NoteEdit, actionName: String) {
+        let manager = noteUndoManager
+        if !registeringBeforeUndo, !manager.isUndoing, !manager.isRedoing,
+           !waitingSteps.isEmpty || manager.groupingLevel > 0 {
+            waitingSteps.append(WaitingStep(edit: edit, undo: undo, actionName: actionName))
+            registerWaitingStepSoon()
+            return
+        }
+        registerNow(edit, undo: undo, actionName: actionName)
+    }
+
+    private func registerNow(_ edit: NoteEdit, undo: NoteEdit, actionName: String) {
         noteUndoManager.registerUndo(withTarget: self) { target in
             target.commit(undo, undo: edit, actionName: actionName)
         }
         noteUndoManager.setActionName(actionName)
         updateUndoState()
+    }
+
+    private struct WaitingStep {
+        let edit: NoteEdit
+        let undo: NoteEdit
+        let actionName: String
+    }
+
+    /// Steps waiting for the open undo group to close, oldest first.
+    private var waitingSteps: [WaitingStep] = []
+    private var waitingStepScheduled = false
+    private var waitingStepTries = 0
+    /// True while Undo or Redo puts open work on the stack: it must be there
+    /// before the undo runs, so nothing waits.
+    private var registeringBeforeUndo = false
+
+    private func registerWaitingStepSoon() {
+        guard !waitingStepScheduled else { return }
+        waitingStepScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self] in
+            guard let self else { return }
+            self.waitingStepScheduled = false
+            self.registerWaitingStep()
+        }
+    }
+
+    /// Registers the oldest waiting step once no undo group is open, or after
+    /// about a second regardless: a step is never dropped.
+    private func registerWaitingStep() {
+        guard !waitingSteps.isEmpty else { return }
+        if noteUndoManager.groupingLevel > 0, waitingStepTries < 50 {
+            waitingStepTries += 1
+            registerWaitingStepSoon()
+            return
+        }
+        waitingStepTries = 0
+        let step = waitingSteps.removeFirst()
+        registerNow(step.edit, undo: step.undo, actionName: step.actionName)
+        if !waitingSteps.isEmpty { registerWaitingStepSoon() }
+    }
+
+    /// Registers every waiting step right away (before Undo or Redo).
+    private func registerWaitingStepsNow() {
+        waitingStepTries = 0
+        while !waitingSteps.isEmpty {
+            let step = waitingSteps.removeFirst()
+            registerNow(step.edit, undo: step.undo, actionName: step.actionName)
+        }
     }
 
     private func apply(_ edit: NoteEdit) {
@@ -1029,9 +1096,12 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private func prepareForUndoOrRedo() -> Bool {
         selection.clear()
         guard hiddenDrawing == nil else { return false }
-        // Typing so far is the step Undo takes back; new typing ends what
-        // can be redone.
+        // Steps still waiting go on the stack first, then typing so far: the
+        // step Undo takes back (new typing ends what can be redone).
+        registeringBeforeUndo = true
+        registerWaitingStepsNow()
         commitOpenOverlaySteps()
+        registeringBeforeUndo = false
         gesturesPausedUntil = CACurrentMediaTime() + 0.5
         return true
     }
