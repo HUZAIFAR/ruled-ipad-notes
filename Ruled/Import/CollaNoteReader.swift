@@ -45,6 +45,8 @@ enum CollaNoteReader {
         /// Pages with something on them that couldn't be read. They are in the
         /// note, with the ink that could be.
         var unreadPageCount: Int
+        /// Pages left out because a note can't have that many.
+        var droppedPageCount: Int
     }
 
     struct ReadError: LocalizedError {
@@ -139,7 +141,7 @@ enum CollaNoteReader {
         var inkLeft = maxInk
         var pdfPages = 0
         var unreadPages = 0
-        for (index, (_, name)) in pages.enumerated() {
+        for (index, (_, name)) in pages.prefix(PageLayout.maxPages).enumerated() {
             try autoreleasepool {
                 // One bad page or piece of ink costs only itself. Going over
                 // a limit ends the import of the note.
@@ -170,7 +172,7 @@ enum CollaNoteReader {
                 if !isWhole { unreadPages += 1 }
             }
         }
-        if strokes.isEmpty, unreadPages == pages.count {
+        if strokes.isEmpty, unreadPages == min(pages.count, PageLayout.maxPages) {
             throw ReadError(message: "No page could be read")
         }
 
@@ -188,7 +190,8 @@ enum CollaNoteReader {
             drawing: PKDrawing(strokes: strokes),
             pageCount: min(PageLayout.maxPages, pages.count),
             pdfPageCount: pdfPages,
-            unreadPageCount: unreadPages)
+            unreadPageCount: unreadPages,
+            droppedPageCount: max(0, pages.count - PageLayout.maxPages))
     }
 
     /// Going over one of the limits above, unlike a part that can't be read.

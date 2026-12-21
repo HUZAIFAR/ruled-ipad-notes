@@ -20,6 +20,8 @@ final class CollaNoteImporter: ObservableObject {
         /// many pages that is.
         var partial: [String] = []
         var partialPages = 0
+        /// Imported notes that had more pages than a note can have.
+        var shortened: [String] = []
 
         /// What to tell the user about notes that came across incomplete.
         var incompleteLines: [String] {
@@ -27,6 +29,9 @@ final class CollaNoteImporter: ObservableObject {
             var lines: [String] = []
             if !partial.isEmpty {
                 lines.append("\(partialPages == 1 ? "1 page" : "\(partialPages) pages") couldn’t be read in full, in: \(names(partial))")
+            }
+            if !shortened.isEmpty {
+                lines.append("Only the first \(PageLayout.maxPages) pages came across of: \(names(shortened))")
             }
             return lines
         }
@@ -77,6 +82,7 @@ final class CollaNoteImporter: ObservableObject {
                             summary.partial.append(note.name)
                             summary.partialPages += note.unreadPageCount
                         }
+                        if note.droppedPageCount > 0 { summary.shortened.append(note.name) }
                     } catch {
                         summary.failed.append(item.url.deletingPathExtension().lastPathComponent)
                     }
