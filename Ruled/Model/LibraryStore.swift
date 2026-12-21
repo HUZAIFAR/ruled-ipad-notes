@@ -1155,10 +1155,30 @@ final class LibraryStore: ObservableObject {
         return items
     }
 
-    func saveAudioRecordings(_ items: [AudioRecording], for id: UUID) {
-        guard mayWrite(.audio, of: id) else { return }
+    /// `completion` works as in `saveDrawing`. `reportsFailure` is false when
+    /// trying a failed save again, so one full disk raises one alert.
+    func saveAudioRecordings(_ items: [AudioRecording], for id: UUID, reportsFailure: Bool = true,
+                             completion: ((Bool) -> Void)? = nil) {
+        guard mayWrite(.audio, of: id) else {
+            completion?(true)
+            return
+        }
         audioPresence.withLock { $0[id] = !items.isEmpty }
-        saveList(items, .audio, to: audioIndexURL(for: id), of: id)
+        let url = audioIndexURL(for: id)
+        enqueue { [self] in
+            var saved = true
+            if !isUnreadable(.audio, of: id) {
+                do {
+                    try writeList(items, to: url)
+                } catch {
+                    saved = false
+                    if reportsFailure { reportSaveFailure(of: NoteLayer.audio.label, for: id, error) }
+                }
+            }
+            if let completion {
+                DispatchQueue.main.async { completion(saved) }
+            }
+        }
     }
 
     func deleteAudioFile(_ fileName: String, for id: UUID) {

@@ -112,6 +112,14 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     private var player: AVAudioPlayer?
     private var timer: Timer?
     private var isRequestingPermission = false
+    /// Counts saves of the list, so only the latest one's outcome matters.
+    private var indexSaves = 0
+    /// Saves of the list that have failed in a row.
+    private var failedIndexSaves = 0
+    /// Each note's latest controller. An earlier one that is still finishing
+    /// up holds an older list and must not save it over the newer one's.
+    private static var current: [UUID: ObjectIdentifier] = [:]
+    private var isCurrent: Bool { Self.current[noteID] == ObjectIdentifier(self) }
     private var isKeepingScreenAwake = false
     /// The controller that last activated the app's audio session. Only it
     /// may deactivate it: a note that closes late must not cut off the
@@ -123,6 +131,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         self.noteID = noteID
         self.store = store
         super.init()
+        Self.current[noteID] = ObjectIdentifier(self)
         recordings = store.loadAudioRecordings(for: noteID)
         recoverUnfinishedRecordings()
         let nc = NotificationCenter.default
@@ -331,10 +340,13 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         if isRecording, let recorder, let i = recordings.firstIndex(where: { $0.id == activeRecordingID }) {
             recordings[i].duration = max(recorder.currentTime, recordingElapsed - (lecture?.closedDuration ?? 0))
             recorder.stop()
-            store.saveAudioRecordings(recordings, for: noteID)
+            failedIndexSaves = 1 // so that it's saved below
         } else {
             recorder?.stop()
         }
+        // Not through `saveIndex`: nothing may refer to self from here on.
+        if failedIndexSaves > 0, isCurrent { store.saveAudioRecordings(recordings, for: noteID) }
+        if isCurrent { Self.current[noteID] = nil }
         watch?.stop()
         if isKeepingScreenAwake {
             DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = false }
@@ -378,7 +390,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
             // the files show in memory only, and are adopted again (never
             // duplicated on disk) the next time the note opens.
             if !store.unreadableLayers(for: noteID).contains(.audio) {
-                store.saveAudioRecordings(recordings, for: noteID)
+                saveIndex()
             }
         }
         for rec in recordings where !(rec.duration.isFinite && rec.duration > 0) {
@@ -429,7 +441,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
                     self.unplayableIDs.remove(id)
                     if let i = self.recordings.firstIndex(where: { $0.id == id }) {
                         self.recordings[i].duration = seconds
-                        self.store.saveAudioRecordings(self.recordings, for: self.noteID)
+                        self.saveIndex()
                     }
                 } else {
                     self.unplayableIDs.insert(id)
@@ -448,7 +460,28 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
                                              created: Date(), duration: duration), at: 0)
         }
         activeRecordingID = nil
-        store.saveAudioRecordings(recordings, for: noteID)
+        saveIndex()
+    }
+
+    /// Saves the list, and tries again until it reaches disk. Only the first
+    /// failure is reported: the alert says Ruled keeps trying.
+    private func saveIndex() {
+        guard isCurrent else { return }
+        indexSaves += 1
+        let save = indexSaves
+        store.saveAudioRecordings(recordings, for: noteID, reportsFailure: failedIndexSaves == 0) { [weak self] saved in
+            guard let self, save == self.indexSaves else { return }
+            guard !saved else {
+                self.failedIndexSaves = 0
+                return
+            }
+            self.failedIndexSaves += 1
+            let wait = min(30, pow(2, Double(self.failedIndexSaves)))
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+                guard let self, save == self.indexSaves else { return }
+                self.saveIndex()
+            }
+        }
     }
 
     private func nextRecordingTitle(extra: Int = 0) -> String {
@@ -567,7 +600,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
             self.lecture?.cutShort = nil
             recordings.insert(entry, at: 0)
             activeRecordingID = entry.id
-            store.saveAudioRecordings(recordings, for: noteID)
+            saveIndex()
             isRecording = true
             recordingElapsed = lecture.closedDuration
             recordingIsRunning(rec)
@@ -635,7 +668,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
             recordings.removeAll { $0.fileName == fileName }
             activeRecordingID = nil
             lecture?.parts -= 1
-            store.saveAudioRecordings(recordings, for: noteID)
+            saveIndex()
             return
         }
         lecture?.closedDuration += duration
@@ -734,7 +767,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     /// The user chose to start the unreadable list over: save what's shown.
     func saveListStartedFresh() {
         guard !isListReadOnly, !recordings.isEmpty else { return }
-        store.saveAudioRecordings(recordings, for: noteID)
+        saveIndex()
         objectWillChange.send() // `isListReadOnly` has changed
     }
 
@@ -748,7 +781,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         unplayableIDs.remove(recording.id)
         recordings.removeAll { $0.id == recording.id }
         store.deleteAudioFile(recording.fileName, for: noteID)
-        store.saveAudioRecordings(recordings, for: noteID)
+        saveIndex()
     }
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
