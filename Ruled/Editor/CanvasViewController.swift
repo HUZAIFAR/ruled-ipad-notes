@@ -23,7 +23,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private lazy var tapeOverlay = TapeOverlay(host: self)
     private lazy var laser = LaserPointer(host: self)
     private let holdObserver = ShapeHoldObserver()
-    let noteUndoManager = UndoManager()
+    let noteUndoManager = NoteUndoManager()
     private let lightHaptic = UIImpactFeedbackGenerator(style: .light)
 
     private var cancellables = Set<AnyCancellable>()
@@ -77,8 +77,9 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     }
 
     /// None while the ink is hidden: the canvas then shows a blank stand-in
-    /// drawing, and PencilKit's steps would act on that (this also stops
-    /// shake and keyboard undo, which don't go through `undo()`).
+    /// drawing, and PencilKit's steps would act on that. Shake, three-finger
+    /// swipe and ⌘Z call this manager's `undo()` and `redo()` directly; it
+    /// runs `prepareForUndoOrRedo()` first for them as for the toolbar.
     override var undoManager: UndoManager? { hiddenDrawing == nil ? noteUndoManager : nil }
 
     var zoomScale: CGFloat { canvasView.zoomScale }
@@ -204,6 +205,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         tapeOverlay.install(on: canvasView)
         laser.install(on: canvasView)
         holdObserver.install(on: canvasView)
+        noteUndoManager.willUndoOrRedo = { [weak self] in self?.prepareForUndoOrRedo() ?? false }
+        noteUndoManager.didUndoOrRedo = { [weak self] in self?.updateUndoState() }
         bindModel()
         observeUndo()
 
@@ -391,13 +394,16 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         guard hideInk != wasAnnotationsHidden else { return }
         wasAnnotationsHidden = hideInk
 
+        if hideInk {
+            // Typing ends while its undo step can still be registered.
+            stickyOverlay.dismissKeyboard()
+            textOverlay.dismissEditing()
+        }
         isApplyingInternalChange = true
         noteUndoManager.disableUndoRegistration()
         if hideInk {
             selection.cancelActiveDrag()
             selection.clear()
-            stickyOverlay.dismissKeyboard()
-            textOverlay.dismissEditing()
             hiddenDrawing = canvasView.drawing
             canvasView.drawing = PKDrawing()
         } else {
@@ -628,7 +634,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         isApplyingInternalChange = true
         defer { isApplyingInternalChange = wasInternal }
         // Undo registration stays on, so the step can be redone if it was the wrong one.
-        noteUndoManager.undo()
+        noteUndoManager.undoStep()
         let after = canvasView.drawing
         let strokes = after.strokes
         if strokes.count == strokeCount - 1, !strokes.contains(where: { Self.isSameStroke($0, candidate) }) {
@@ -643,7 +649,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         guard noteUndoManager.canRedo else { return }
         let wasInternal = isApplyingInternalChange
         isApplyingInternalChange = true
-        noteUndoManager.redo()
+        noteUndoManager.redoStep()
         isApplyingInternalChange = wasInternal
         refreshKnownStrokeCount(force: true)
     }
@@ -740,7 +746,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
     /// Puts what was typed so far in a text box or sticky on the undo stack
     /// as its own step (editing continues), so steps never overlap: before
-    /// Undo/Redo, and before any step the canvas registers itself.
+    /// Undo/Redo (see `prepareForUndoOrRedo`), and before any step the canvas
+    /// registers itself.
     private func commitOpenOverlaySteps() {
         textOverlay.commitPendingUndoStep()
         stickyOverlay.commitPendingUndoStep()
@@ -1010,23 +1017,23 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     // MARK: Commands from the toolbar
 
     func undo() {
-        selection.clear()
-        guard hiddenDrawing == nil else { return }
-        commitOpenOverlaySteps() // typing so far is the step Undo takes back
-        guard noteUndoManager.canUndo else { return }
-        gesturesPausedUntil = CACurrentMediaTime() + 0.5
         noteUndoManager.undo()
-        updateUndoState()
     }
 
     func redo() {
-        selection.clear()
-        guard hiddenDrawing == nil else { return }
-        commitOpenOverlaySteps() // new typing ends what can be redone
-        guard noteUndoManager.canRedo else { return }
-        gesturesPausedUntil = CACurrentMediaTime() + 0.5
         noteUndoManager.redo()
-        updateUndoState()
+    }
+
+    /// Runs before every Undo and Redo, from the toolbar or the system;
+    /// returns false to refuse it.
+    private func prepareForUndoOrRedo() -> Bool {
+        selection.clear()
+        guard hiddenDrawing == nil else { return false }
+        // Typing so far is the step Undo takes back; new typing ends what
+        // can be redone.
+        commitOpenOverlaySteps()
+        gesturesPausedUntil = CACurrentMediaTime() + 0.5
+        return true
     }
 
     func selectAll() {
@@ -1814,6 +1821,43 @@ private final class PassiveTouchObserver: UIGestureRecognizer {
         trackedTouch = nil
         lastMovePoint = nil
         stillSince = 0
+    }
+}
+
+// MARK: - Undo manager
+
+/// The note's undo manager. Every Undo and Redo, from the toolbar or the
+/// system (shake, three-finger swipe, ⌘Z, which call `undo()` and `redo()`
+/// directly), runs `willUndoOrRedo` first: it may refuse, and otherwise puts
+/// work still open (typing in a text box or sticky) on the stack, so that
+/// work is what Undo takes back rather than being lost.
+final class NoteUndoManager: UndoManager {
+    /// Runs before every undo or redo; returning false skips it.
+    var willUndoOrRedo: (() -> Bool)?
+    /// Runs after every undo or redo.
+    var didUndoOrRedo: (() -> Void)?
+
+    override func undo() {
+        guard willUndoOrRedo?() ?? true, canUndo else { return }
+        super.undo()
+        didUndoOrRedo?()
+    }
+
+    override func redo() {
+        guard willUndoOrRedo?() ?? true, canRedo else { return }
+        super.redo()
+        didUndoOrRedo?()
+    }
+
+    /// Undoes the top step without `willUndoOrRedo`, for the editor's own
+    /// bookkeeping (taking the step of a stroke just drawn off the stack).
+    func undoStep() {
+        super.undo()
+    }
+
+    /// Redoes the step `undoStep()` just undid, without `willUndoOrRedo`.
+    func redoStep() {
+        super.redo()
     }
 }
 

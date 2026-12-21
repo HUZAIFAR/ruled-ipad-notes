@@ -37,10 +37,10 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
     /// Called once per finished user action with the boxes before and after it
     /// and an Undo menu name, so the host can register undo. Everything done to
     /// a box while it is open for editing (typing, style, move, resize) is one
-    /// step, reported when editing ends ("Add Text Box" for a new box,
-    /// "Delete Text Box" if it is deleted, else "Edit Text Box"). `onChange`
-    /// still reports every change for saving; this is never called while
-    /// `setBoxes` applies host state.
+    /// step, reported when editing ends or the keyboard goes away ("Add Text
+    /// Box" for a new box, "Delete Text Box" if it is deleted, else "Edit Text
+    /// Box"). `onChange` still reports every change for saving; this is never
+    /// called while `setBoxes` applies host state.
     var onUndoableChange: ((_ before: [PageTextBox], _ after: [PageTextBox], _ actionName: String) -> Void)?
 
     /// Boxes when the current editing session began, and its Undo name.
@@ -70,6 +70,27 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         flushPendingChanges()
         guard current.before != boxes else { return }
         onUndoableChange?(current.before, boxes, override ?? current.actionName)
+    }
+
+    /// True while the overlay itself ends editing (dismissing or deleting a
+    /// box), which reports the session its own way.
+    private var isEndingEditing = false
+
+    /// The keyboard went away while the box stays open (its own hide key, or
+    /// another field took over): what was typed becomes an undo step now, so
+    /// it is on the stack whatever happens next. A box with nothing in it is
+    /// left to `dismissEditing`, which removes it without a step.
+    private func textEditingEnded() {
+        guard let id = activeID, let box = boxes.first(where: { $0.id == id }), !Self.isBlank(box) else {
+            flushPendingChanges()
+            return
+        }
+        commitPendingUndoStep()
+    }
+
+    /// A box with no text and no background: invisible, so it isn't kept.
+    private static func isBlank(_ box: PageTextBox) -> Bool {
+        box.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && box.background == .clear
     }
 
     /// Name of the canvas tap that activates/dismisses boxes, so other canvas
@@ -320,12 +341,14 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
     }
 
     func dismissEditing() {
+        isEndingEditing = true
         endEditing(true)
+        isEndingEditing = false
         flushPendingChanges()
         activeID = nil
         // Prune completely empty transparent boxes so accidental taps don't leave invisible ghosts.
         let before = boxes.count
-        boxes.removeAll { $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.background == .clear }
+        boxes.removeAll(where: Self.isBlank)
         if boxes.count != before {
             syncViews()
             onChange?(boxes, true)
@@ -391,7 +414,11 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
                 v.onTextChange = { [weak self] id, text in self?.updateText(id, text: text) }
                 v.onEndEditing = { [weak self] _ in
                     guard let self, !self.isApplyingExternalState else { return }
-                    self.flushPendingChanges()
+                    if self.isEndingEditing {
+                        self.flushPendingChanges()
+                    } else {
+                        self.textEditingEnded()
+                    }
                 }
                 v.onMove = { [weak self] id, delta, ended in self?.move(id, deltaScreen: delta, ended: ended) }
                 v.onResize = { [weak self] id, delta, ended in self?.resize(id, deltaScreen: delta, ended: ended) }
@@ -461,7 +488,9 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
 
     private func delete(_ id: UUID) {
         let before = boxes
+        isEndingEditing = true
         endEditing(true)
+        isEndingEditing = false
         boxes.removeAll { $0.id == id }
         views.removeValue(forKey: id)?.removeFromSuperview()
         if activeID == id { activeID = nil }
