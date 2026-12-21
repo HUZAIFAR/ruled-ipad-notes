@@ -681,15 +681,17 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         // Pen gestures look at the one stroke just drawn. The stroke list is
         // read once, and only while a gesture is on: on a long note it is
         // tens of thousands of strokes.
-        var newStrokeBounds: CGRect?
+        var newInk: CGRect?
         if gesturesEnabled {
             var strokes = canvasView.drawing.strokes
-            let addedOne = knownStrokeCount.map { strokes.count == $0 + 1 } ?? false
+            let added = strokes.count - (knownStrokeCount ?? 0)
+            let addedOne = knownStrokeCount != nil && added == 1
             knownStrokeCount = strokes.count
+            // Null when nothing was added, as after an undo.
+            newInk = Self.bounds(of: strokes.suffix(max(0, added)))
             // Taken off in place: `strokes` is then the strokes before it,
             // without copying the array.
             if addedOne, let candidate = strokes.popLast() {
-                newStrokeBounds = candidate.renderBounds
                 // Never act on ink that undo or redo put back.
                 let canAct = !noteUndoManager.isUndoing && !noteUndoManager.isRedoing
                     && CACurrentMediaTime() >= gesturesPausedUntil
@@ -702,7 +704,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             knownStrokeCount = nil
         }
 
-        growPagesIfNeeded(newInk: newStrokeBounds)
+        // Erasing never needs another page.
+        if model.tool != .eraser { growPagesIfNeeded(newInk: newInk) }
         markUnsaved(.ink)
         lastEdit = Date()
         LiveShareService.shared.noteDidChange()
@@ -911,12 +914,18 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         }, completion: { _ in puff.removeFromSuperview() })
     }
 
+    /// The strokes' own bounds are at hand, while `PKDrawing.bounds` measures
+    /// all the ink again after every rebuild (about 90 ms on a long note).
+    private static func bounds<Strokes: Sequence>(of strokes: Strokes) -> CGRect where Strokes.Element == PKStroke {
+        strokes.reduce(CGRect.null) { $0.union($1.renderBounds) }
+    }
+
     /// Adds pages so every stroke has one, plus a blank page after the last
-    /// ink. `newInk` is the bounds of a stroke just added to ink that already
+    /// ink. `newInk` is the bounds of strokes just added to ink that already
     /// fits; without it the whole drawing is measured.
     private func growPagesIfNeeded(newInk: CGRect? = nil) {
         if newInk == nil { isMeasuringOpeningInk = false }
-        let needed = PageLayout.pagesNeeded(for: newInk ?? activeDrawing.bounds)
+        let needed = PageLayout.pagesNeeded(for: newInk ?? Self.bounds(of: activeDrawing.strokes))
         guard needed > model.pageCount else { return }
         model.pageCount = needed
         if var map = model.pdfPageMap {
