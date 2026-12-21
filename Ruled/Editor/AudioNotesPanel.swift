@@ -24,6 +24,8 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     /// Recordings whose file can't be played (e.g. an .m4a an earlier version
     /// was killed while writing). Kept in memory only; files are never deleted.
     @Published private(set) var unplayableIDs: Set<UUID> = []
+    /// Recordings whose file is gone (a delete was cut short, say).
+    @Published private(set) var missingIDs: Set<UUID> = []
     /// The index entry of the recording in progress (written when recording starts).
     @Published private(set) var activeRecordingID: UUID?
     /// Playback paused by the user, an interruption or unplugged headphones.
@@ -396,7 +398,10 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
                 saveIndex()
             }
         }
-        for rec in recordings where !(rec.duration.isFinite && rec.duration > 0) {
+        missingIDs = Set(recordings.filter {
+            SafeFileName.url(in: folder, $0.fileName).map { !FileManager.default.fileExists(atPath: $0.path) } ?? false
+        }.map(\.id))
+        for rec in recordings where !(rec.duration.isFinite && rec.duration > 0) && !missingIDs.contains(rec.id) {
             let isAdopted = !indexed.contains(rec.fileName)
             measure(rec) { [weak self] playable in
                 self?.tellAboutCutShort(rec.id, playable: playable, isAdopted: isAdopted)
@@ -1010,7 +1015,8 @@ struct AudioNotesPanel: View {
                         ForEach(audio.recordings) { rec in
                             let playing = audio.playingID == rec.id
                             let inProgress = audio.activeRecordingID == rec.id
-                            let unplayable = audio.unplayableIDs.contains(rec.id)
+                            let missing = audio.missingIDs.contains(rec.id)
+                            let unplayable = missing || audio.unplayableIDs.contains(rec.id)
                             VStack(spacing: 6) {
                                 HStack(spacing: 10) {
                                     let showPause = playing && !audio.isPlaybackPaused
@@ -1032,6 +1038,8 @@ struct AudioNotesPanel: View {
                                         Group {
                                             if inProgress {
                                                 Text(audio.isPaused ? "Paused" : "Recording now…")
+                                            } else if missing {
+                                                Text("This recording’s file is missing")
                                             } else if unplayable {
                                                 Text("This recording was interrupted and can’t be played")
                                             } else {
