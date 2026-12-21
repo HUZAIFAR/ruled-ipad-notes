@@ -891,6 +891,7 @@ final class LibraryStore: ObservableObject {
             return fresh
         }
 
+        let recordedNotes = sources.filter { !$0.recordings.isEmpty }.count
         var offset = 0
         for source in sources {
             let id = source.meta.id
@@ -918,6 +919,8 @@ final class LibraryStore: ObservableObject {
                 var copy = item
                 copy.id = UUID()
                 copy.fileName = fresh
+                // Most notes have a "Recording 1": say whose this was.
+                if recordedNotes > 1 { copy.title = "\(source.meta.title): \(item.title)" }
                 if let lecture = item.lectureID {
                     copy.lectureID = lectures[lecture] ?? UUID()
                     lectures[lecture] = copy.lectureID
@@ -948,6 +951,7 @@ final class LibraryStore: ObservableObject {
             offset += span
         }
 
+        recordings.sort { $0.created > $1.created } // newest first, as in any note
         // Every file is on disk before the note is listed, so it can never
         // be opened (and saved over) while still incomplete.
         do {
