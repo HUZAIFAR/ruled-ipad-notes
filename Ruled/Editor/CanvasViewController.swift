@@ -1575,6 +1575,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         let rects = strokes.map(\.renderBounds) + overlayRects()
         guard let plan = InsertSpace.plan(dy, at: y, page: page, boxes: rects, style: model.paperStyle,
                                           canAddPage: model.pageCount < PageLayout.maxPages) else { return false }
+        guard plan.moves.contains(where: { $0 != .stays }) else { return true } // nothing to undo either
+        let inkMoves = plan.moves.prefix(strokes.count).contains { $0 != .stays }
 
         var moves = plan.moves[...]
         func take(_ count: Int) -> [InsertSpace.Move] {
@@ -1634,8 +1636,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         }
 
         // Only the layers that changed go into the step.
-        var edit = NoteEdit(drawing: PKDrawing(strokes: newStrokes))
-        var undo = NoteEdit(drawing: before)
+        var edit = NoteEdit(), undo = NoteEdit()
+        if inkMoves { edit.drawing = PKDrawing(strokes: newStrokes); undo.drawing = before }
         if newStickies != stickies { edit.stickies = newStickies; undo.stickies = stickies }
         if newBoxes != boxes { edit.textBoxes = newBoxes; undo.textBoxes = boxes }
         if newImages != images { edit.images = newImages; undo.images = images }
