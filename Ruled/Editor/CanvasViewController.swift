@@ -59,6 +59,24 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     /// Image files written in this session; their writes may still be queued.
     private var sessionImageFiles: Set<String> = []
 
+    /// The first page's overlays, which the library thumbnail shows.
+    private struct PageZeroOverlays: Equatable {
+        var stickies: [StickyNote]
+        var boxes: [PageTextBox]
+        var images: [PageImage]
+        var tapes: [TapeStrip]
+
+        init(_ stickies: [StickyNote], _ boxes: [PageTextBox], _ images: [PageImage], _ tapes: [TapeStrip]) {
+            self.stickies = stickies.filter { $0.pageIndex == 0 }
+            self.boxes = boxes.filter { $0.pageIndex == 0 }
+            self.images = images.filter { $0.pageIndex == 0 }
+            self.tapes = tapes.filter { $0.pageIndex == 0 }
+        }
+    }
+    /// The first page's overlays as last saved (nil when unknown, as after a
+    /// failed write): the thumbnail is only redrawn when they change.
+    private var thumbnailOverlays: PageZeroOverlays?
+
     init(model: NoteEditorModel) {
         self.model = model
         self.pdfBackdrop = model.pdfURL.flatMap { PDFBackdrop(url: $0) }
@@ -66,6 +84,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         lastBoxes = model.initialTextBoxes
         lastImages = model.initialImages
         lastTapes = model.initialTapes
+        thumbnailOverlays = PageZeroOverlays(model.initialStickies, model.initialTextBoxes,
+                                             model.initialImages, model.initialTapes)
         super.init(nibName: nil, bundle: nil)
         noteUndoManager.levelsOfUndo = 50
     }
@@ -473,16 +493,18 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         // tens of thousands of strokes.
         var newStrokeBounds: CGRect?
         if gesturesEnabled {
-            let strokes = canvasView.drawing.strokes
+            var strokes = canvasView.drawing.strokes
             let addedOne = knownStrokeCount.map { strokes.count == $0 + 1 } ?? false
             knownStrokeCount = strokes.count
-            if addedOne, let candidate = strokes.last {
+            // Taken off in place: `strokes` is then the strokes before it,
+            // without copying the array.
+            if addedOne, let candidate = strokes.popLast() {
                 newStrokeBounds = candidate.renderBounds
                 // Never act on ink that undo or redo put back.
                 let canAct = !noteUndoManager.isUndoing && !noteUndoManager.isRedoing
                     && CACurrentMediaTime() >= gesturesPausedUntil
                     && Self.wasJustDrawn(candidate, heldFor: holdDuration)
-                if canAct, handleNaturalGesture(candidate, strokes: strokes, holdDuration: holdDuration) {
+                if canAct, handleNaturalGesture(candidate, existing: strokes, holdDuration: holdDuration) {
                     return
                 }
             }
@@ -519,10 +541,10 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     }
 
     /// Returns true if the stroke just drawn was consumed by Shape Snap,
-    /// Scribble to Erase, or Circle to Lasso. `strokes` is the drawing with
-    /// `candidate` as its last stroke.
-    private func handleNaturalGesture(_ candidate: PKStroke, strokes: [PKStroke], holdDuration: CFTimeInterval) -> Bool {
-        let existing = strokes.dropLast()
+    /// Scribble to Erase, or Circle to Lasso. `existing` is the drawing's
+    /// strokes before `candidate`, its last stroke.
+    private func handleNaturalGesture(_ candidate: PKStroke, existing: [PKStroke], holdDuration: CFTimeInterval) -> Bool {
+        let strokeCount = existing.count + 1
 
         // 1. Hold-to-Snap Shape (highest priority when the user deliberately held still).
         // The hand-drawn stroke stays for a moment (and is saved as usual)
@@ -530,7 +552,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         if model.shapeSnapping && holdDuration >= ShapeHoldObserver.snapThreshold {
             if let snapped = PenGestures.recognizeShape(from: candidate, zoomScale: zoomScale) {
                 lightHaptic.impactOccurred()
-                snap(candidate, to: snapped, strokeCount: strokes.count)
+                snap(candidate, to: snapped, strokeCount: strokeCount)
             }
             return false
         }
@@ -540,8 +562,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         // 2. Scribble to Erase (pen only — highlighting back and forth must never erase ink!)
         if model.tool == .pen,
            model.scribbleToErase,
-           let hits = PenGestures.detectScribble(stroke: candidate, in: Array(existing), zoomScale: zoomScale) {
-            guard let base = popUndoStep(of: candidate, strokeCount: strokes.count) else { return false }
+           let hits = PenGestures.detectScribble(stroke: candidate, in: existing, zoomScale: zoomScale) {
+            guard let base = popUndoStep(of: candidate, strokeCount: strokeCount) else { return false }
             let baseStrokes = base.strokes
             // The indices were found in `existing`; erase only if they still
             // name the same strokes.
@@ -562,8 +584,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         // 3. Circle to Lasso (pen only)
         if model.tool == .pen,
            model.circleToLasso,
-           let match = PenGestures.detectLassoLoop(stroke: candidate, in: Array(existing), zoomScale: zoomScale) {
-            guard popUndoStep(of: candidate, strokeCount: strokes.count) != nil else { return false }
+           let match = PenGestures.detectLassoLoop(stroke: candidate, in: existing, zoomScale: zoomScale) {
+            guard popUndoStep(of: candidate, strokeCount: strokeCount) != nil else { return false }
             clearRedoStack() // or Redo would put the ring back as ink
             refreshKnownStrokeCount(force: true)
             lightHaptic.impactOccurred()
@@ -1576,6 +1598,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         if !unwrittenImageFiles.isEmpty { failingLayers.insert(.images) }
         if !failed.isEmpty {
             unsaved.formUnion(failed)
+            thumbnailOverlays = nil // the thumbnail may show what's on disk
             scheduleSaveRetry()
             return
         }
@@ -1688,12 +1711,18 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             store.saveTapes(tapeOverlay.strips, for: noteID, completion: round.write(.tapes))
         }
         round.seal()
+        let pageZero = PageZeroOverlays(stickyOverlay.notes, textOverlay.boxes, imagesDisplay.items, tapeOverlay.strips)
         if !layers.contains(.ink) {
             // Overlays changed without the ink: the library card and date
-            // still have to follow (a saveDrawing does both itself).
-            store.overlaysDidChange(for: noteID, drawing: activeDrawing,
-                                    touch: !layers.isDisjoint(with: [.stickies, .textBoxes, .images]))
+            // still have to follow (a saveDrawing does both itself). The card
+            // shows the first page, and tape alone keeps the date.
+            let touch = !layers.isDisjoint(with: [.stickies, .textBoxes, .images])
+            let redraw = pageZero != thumbnailOverlays
+            if touch || redraw {
+                store.overlaysDidChange(for: noteID, drawing: activeDrawing, touch: touch, redrawThumbnail: redraw)
+            }
         }
+        thumbnailOverlays = pageZero
         DispatchQueue.global(qos: .utility).async {
             store.waitForPendingWrites()
             DispatchQueue.main.async { background.end() }

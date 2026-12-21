@@ -1191,11 +1191,14 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    /// A note's overlays changed without its ink: redraw its thumbnail from
+    /// A note's overlays changed without its ink: when `redrawThumbnail` is
+    /// true (something on the first page changed), redraw its thumbnail from
     /// `drawing` (the overlays are read once their queued saves land) and, when
     /// `touch` is true, bump its modified date. Tape alone doesn't touch the
     /// date, so peeling tape while studying doesn't reorder Recents.
-    func overlaysDidChange(for id: UUID, drawing: PKDrawing, touch: Bool) {
+    /// `drawing` must be the ink last given to `saveDrawing`: its first-page
+    /// fingerprint from then is reused.
+    func overlaysDidChange(for id: UUID, drawing: PKDrawing, touch: Bool, redrawThumbnail: Bool = true) {
         guard let i = index.notes.firstIndex(where: { $0.id == id }) else { return }
         let meta = index.notes[i]
         if touch {
@@ -1203,12 +1206,12 @@ final class LibraryStore: ObservableObject {
             touchFolder(meta.folderID)
             persist()
         }
-        guard !isUnreadable(.drawing, of: id) else { return }
+        guard redrawThumbnail, !isUnreadable(.drawing, of: id) else { return }
         let map = meta.pdfPageMap
         let firstPDFPage: Int? = (meta.hasPDF && !(map?.isEmpty ?? true)) ? (map?[0] ?? nil) : nil
         let job = ThumbnailJob(id: id, drawing: drawing, style: meta.paperStyle, paperColor: meta.paperColor,
                                pdfURL: meta.hasPDF ? pdfURL(for: id) : nil, pdfPageIndex: firstPDFPage,
-                               stickies: nil, url: thumbnailURL(for: id))
+                               stickies: nil, url: thumbnailURL(for: id), inkUnchanged: true)
         beginWork()
         thumbnailQueue.async { [self] in
             refreshThumbnail(job)
@@ -1222,6 +1225,10 @@ final class LibraryStore: ObservableObject {
     private let thumbnailQueue = DispatchQueue(label: "ruled.library.thumbnails", qos: .utility)
     /// What each note's thumbnail last showed this session (thumbnail queue only).
     private var thumbnailInputs: [UUID: ThumbnailInputs] = [:]
+    /// Each note's first-page ink fingerprint from its latest `saveDrawing`,
+    /// with the ink's bounds as a check, so overlay-only changes don't walk
+    /// every stroke again (thumbnail queue only).
+    private var inkSignatures: [UUID: (bounds: CGRect, signature: Int)] = [:]
     /// Rendered first pages of notes' PDFs, so autosaves don't reopen the PDF.
     private let pdfBackgrounds: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
@@ -1245,6 +1252,8 @@ final class LibraryStore: ObservableObject {
         /// Page 0's stickies when the save carried them; otherwise read from disk.
         let stickies: [StickyNote]?
         let url: URL
+        /// The ink is the one of the note's latest `saveDrawing`.
+        var inkUnchanged = false
     }
 
     /// Everything that decides how a thumbnail looks.
@@ -1270,7 +1279,15 @@ final class LibraryStore: ObservableObject {
              images: Self.quietList(PageImage.self, at: imagesIndexURL(for: id)),
              tapes: Self.quietList(TapeStrip.self, at: tapesURL(for: id)))
         }
-        let inputs = ThumbnailInputs(ink: Self.pageZeroInkSignature(job.drawing),
+        let ink: Int
+        let bounds = job.drawing.bounds
+        if job.inkUnchanged, let cached = inkSignatures[id], cached.bounds == bounds {
+            ink = cached.signature
+        } else {
+            ink = Self.pageZeroInkSignature(job.drawing)
+            inkSignatures[id] = (bounds, ink)
+        }
+        let inputs = ThumbnailInputs(ink: ink,
                                      style: job.style, paperColor: job.paperColor,
                                      pdfPageIndex: job.pdfURL == nil ? nil : job.pdfPageIndex,
                                      stickies: overlays.stickies.filter { $0.pageIndex == 0 },
@@ -1824,7 +1841,10 @@ final class LibraryStore: ObservableObject {
             for id in ids { state.unreadable[id] = nil }
         }
         thumbnailQueue.async { [self] in
-            for id in ids { thumbnailInputs[id] = nil }
+            for id in ids {
+                thumbnailInputs[id] = nil
+                inkSignatures[id] = nil
+            }
         }
         audioPresence.withLock { presence in
             for id in ids { presence[id] = nil }
