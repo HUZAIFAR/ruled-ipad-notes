@@ -103,16 +103,25 @@ struct EditorToolbar: View {
             .padding(.horizontal, 8)
             .padding(.leading, cornerPadding(rowTop: 0))
             .frame(height: 46)
-            HStack(spacing: 4) {
-                history()
-                Spacer(minLength: 0)
-                actions(history: false, pages: .none)
+            ViewThatFits(in: .horizontal) {
+                narrowestActions()
+                narrowestActions(tight: true)
+                ScrollView(.horizontal, showsIndicators: false) { narrowestActions(tight: true) }
             }
-            .padding(.horizontal, 8)
             .padding(.leading, cornerPadding(rowTop: 46))
+            .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity)
             .frame(height: 44)
             scrollingTools
         }
+    }
+
+    private func narrowestActions(tight: Bool = false) -> some View {
+        HStack(spacing: tight ? 1 : 4) {
+            history(tight: tight)
+            Spacer(minLength: 0)
+            actions(history: false, pages: .none, tight: tight)
+        }
+        .padding(.horizontal, 8)
     }
 
     private var scrollingTools: some View {
