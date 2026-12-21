@@ -455,10 +455,6 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    func itemCount(in folderID: UUID) -> Int {
-        index.folders.filter { $0.parentID == folderID }.count + index.notes.filter { $0.folderID == folderID }.count
-    }
-
     /// Ancestors from the root down to (and including) the folder (cycle-safe).
     func path(to folderID: UUID?) -> [Folder] {
         var result: [Folder] = []
@@ -1892,7 +1888,6 @@ final class LibraryStore: ObservableObject {
         }
         thumbnailInputs[id] = inputs
         DispatchQueue.main.async { [weak self] in
-            ThumbnailCache.shared.invalidate(id)
             self?.thumbnailVersions[id, default: 0] += 1
         }
     }
@@ -2519,7 +2514,7 @@ final class LibraryStore: ObservableObject {
             for path in writtenPaths { written[path] = nil }
         }
         for id in ids {
-            ThumbnailCache.shared.invalidate(id)
+            CardThumbnails.forget(id)
             thumbnailVersions.removeValue(forKey: id)
         }
         let urls = ids.flatMap { [drawingURL(for: $0), pdfURL(for: $0), stickiesURL(for: $0),
@@ -2936,93 +2931,5 @@ extension LibraryStore {
         return NoteMeta(id: id, title: "Recovered Note", folderID: folderID, created: min(created, modified),
                         modified: modified, pageCount: pages, paperStyle: pdf == nil ? .lined : .blank,
                         hasPDF: pdf != nil, pdfPageMap: pdf == nil ? nil : (0..<pages).map { Optional($0) })
-    }
-}
-
-/// Bounded in-memory cache for library thumbnails. Use `load(for:url:)`
-/// from the library grid: it decodes PNGs off the main thread.
-final class ThumbnailCache {
-    static let shared = ThumbnailCache()
-    private let cache = NSCache<NSString, UIImage>()
-    private let decodeQueue = DispatchQueue(label: "ruled.thumbnails.decode", qos: .userInitiated,
-                                            attributes: .concurrent)
-    /// Bumped by `invalidate`, so a decode that started before a thumbnail
-    /// was rewritten never puts the old picture back in the cache.
-    private let generations = OSAllocatedUnfairLock(initialState: [UUID: Int]())
-    private var memoryWarning: NSObjectProtocol?
-
-    init() {
-        cache.countLimit = 150
-        cache.totalCostLimit = 48 * 1024 * 1024 // ~100 decoded 560×792 thumbnails
-        memoryWarning = NotificationCenter.default.addObserver(
-            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil
-        ) { [weak self] _ in
-            self?.cache.removeAllObjects()
-        }
-    }
-
-    /// The cached thumbnail, if any, without touching the disk.
-    func cachedImage(for id: UUID) -> UIImage? {
-        cache.object(forKey: id.uuidString as NSString)
-    }
-
-    /// The cached thumbnail, or reads it from disk on the calling thread.
-    /// Prefer `load(for:url:)` on the main thread.
-    func image(for id: UUID, url: URL) -> UIImage? {
-        if let hit = cachedImage(for: id) { return hit }
-        let generation = currentGeneration(of: id)
-        guard let image = Self.decode(url) else { return nil }
-        store(image, for: id, generation: generation)
-        return image
-    }
-
-    /// The cached thumbnail at once, or decodes the PNG off the main thread
-    /// (fully, so drawing it doesn't decode on main either).
-    func load(for id: UUID, url: URL) async -> UIImage? {
-        if let hit = cachedImage(for: id) { return hit }
-        return await withCheckedContinuation { continuation in
-            load(for: id, url: url, queue: nil) { continuation.resume(returning: $0) }
-        }
-    }
-
-    /// Callback form of `load(for:url:)`; `completion` runs on `queue`
-    /// (main by default; nil means the decoding queue).
-    func load(for id: UUID, url: URL, queue: DispatchQueue? = .main,
-              completion: @escaping (UIImage?) -> Void) {
-        if let hit = cachedImage(for: id) {
-            if let queue { queue.async { completion(hit) } } else { completion(hit) }
-            return
-        }
-        let generation = currentGeneration(of: id)
-        decodeQueue.async { [self] in
-            let image = Self.decode(url)
-            if let image { store(image, for: id, generation: generation) }
-            if let queue { queue.async { completion(image) } } else { completion(image) }
-        }
-    }
-
-    func invalidate(_ id: UUID) {
-        generations.withLock { generations in
-            generations[id, default: 0] += 1
-            cache.removeObject(forKey: id.uuidString as NSString)
-        }
-    }
-
-    private func currentGeneration(of id: UUID) -> Int {
-        generations.withLock { $0[id] ?? 0 }
-    }
-
-    private func store(_ image: UIImage, for id: UUID, generation: Int) {
-        let pixels = image.size.width * image.scale * image.size.height * image.scale
-        let cost = Int(pixels.isFinite ? pixels * 4 : 0)
-        generations.withLock { generations in
-            guard (generations[id] ?? 0) == generation else { return } // rewritten meanwhile
-            cache.setObject(image, forKey: id.uuidString as NSString, cost: cost)
-        }
-    }
-
-    private static func decode(_ url: URL) -> UIImage? {
-        guard let image = UIImage(contentsOfFile: url.path) else { return nil }
-        return image.preparingForDisplay() ?? image
     }
 }
