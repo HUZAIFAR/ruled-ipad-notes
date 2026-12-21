@@ -1785,7 +1785,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         selection.clear()
         stickyOverlay.dismissKeyboard()
         textOverlay.dismissEditing()
-        laser.isEnabled = false
+        laser.clear() // it stays on: its tool is still selected
         flushSave()
         let drawing = format == .pdfClean ? PKDrawing() : activeDrawing
         let stickies = format == .pdfClean ? [] : stickyOverlay.notes
