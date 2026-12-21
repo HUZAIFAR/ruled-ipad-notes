@@ -701,24 +701,30 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         }
         do {
             try activateSession(.playback)
-            let p = try AVAudioPlayer(contentsOf: url)
-            p.delegate = self
-            guard p.play() else {
-                deactivateSession()
-                errorMessage = "Couldn’t play this recording."
-                return
-            }
-            player = p
-            playingID = recording.id
-            isPlaybackPaused = false
-            // The player only estimates a stream's length, by a few per cent.
-            playbackDuration = RecordingFile.isStream(url) && recording.duration > 0
-                ? recording.duration : max(p.duration, recording.duration)
-            playbackTime = 0
-            startTimer()
         } catch {
-            errorMessage = "Couldn’t play this recording."
+            deactivateSession()
+            errorMessage = "Couldn’t play now: a call or another app is using the audio."
+            return
         }
+        guard let p = try? AVAudioPlayer(contentsOf: url) else {
+            deactivateSession()
+            errorMessage = "Couldn’t play this recording."
+            return
+        }
+        p.delegate = self
+        guard p.play() else {
+            deactivateSession()
+            errorMessage = "Couldn’t play this recording."
+            return
+        }
+        player = p
+        playingID = recording.id
+        isPlaybackPaused = false
+        // The player only estimates a stream's length, by a few per cent.
+        playbackDuration = RecordingFile.isStream(url) && recording.duration > 0
+            ? recording.duration : max(p.duration, recording.duration)
+        playbackTime = 0
+        startTimer()
     }
 
     func seek(to time: TimeInterval) {
