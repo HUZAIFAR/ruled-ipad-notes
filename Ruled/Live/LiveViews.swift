@@ -1,5 +1,14 @@
 import SwiftUI
 
+private extension Color {
+    /// Small text on the panel. The system's secondary colour is too faint for it.
+    static let liveDetail = Color(uiColor: .label).opacity(0.68)
+    /// Orange dark enough to read as small text on white.
+    static let liveWarning = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark ? .systemOrange : UIColor(red: 0.70, green: 0.33, blue: 0, alpha: 1)
+    })
+}
+
 /// Pick which agent (Claude Code, Gemini Antigravity, or Codex) and session
 /// sees this note, connect a Mac, and see whether pages are getting there.
 struct LivePanel: View {
@@ -27,7 +36,7 @@ struct LivePanel: View {
                         .font(.headline)
                     Text("Share this note with Claude Code, Antigravity, or Codex on your Mac or Windows PC as you write.")
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.liveDetail)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Divider()
@@ -39,6 +48,8 @@ struct LivePanel: View {
         }
         .padding(width < 360 ? 16 : 20)
         .frame(idealWidth: width, maxWidth: width)
+        // Solid, so the note behind a see-through popover can't wash the text out.
+        .background(Color(uiColor: .systemBackground).ignoresSafeArea())
         .onAppear {
             if let current = live.currentSession {
                 selectedProvider = current.provider
@@ -62,10 +73,10 @@ struct LivePanel: View {
             VStack(alignment: .leading, spacing: 8) {
                 Label("Allow Local Network", systemImage: "wifi.exclamationmark")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(Color.liveWarning)
                 Text("Ruled needs Local Network access to find your Mac. Turn it on in Settings › Ruled.")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.liveDetail)
                     .fixedSize(horizontal: false, vertical: true)
                 Button("Open Settings") {
                     if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
@@ -106,7 +117,7 @@ struct LivePanel: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(turnOffReason(session))
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.liveDetail)
                     .fixedSize(horizontal: false, vertical: true)
                 Button("Turn Off for This Note") { live.share(with: nil) }
                     .font(.footnote.weight(.semibold))
@@ -188,13 +199,13 @@ struct LivePanel: View {
         VStack(alignment: .leading, spacing: 6) {
             Text("\(selectedProvider.label) sessions")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.liveDetail)
                 .textCase(.uppercase)
             VStack(spacing: 0) {
                 if let current = live.currentSession, current.provider != selectedProvider {
                     Text("Currently sharing with “\(current.title)” on \(current.provider.label).")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.liveDetail)
                         .padding(.horizontal, 14)
                         .padding(.top, 8)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -237,7 +248,7 @@ struct LivePanel: View {
                 ProgressView()
                 Text("Loading sessions from your computer…")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.liveDetail)
             }
             .padding(.horizontal, 14)
             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
@@ -246,7 +257,7 @@ struct LivePanel: View {
             HStack(spacing: 10) {
                 Text(message)
                     .font(.footnote)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(Color.liveWarning)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
                 Button("Try Again") { live.refreshSessions() }
@@ -260,7 +271,7 @@ struct LivePanel: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Update Ruled Live on your computer (re-run mac/install.sh or windows\\install.ps1) to list \(selectedProvider.label) sessions.")
                         .font(.footnote)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(Color.liveWarning)
                         .fixedSize(horizontal: false, vertical: true)
                     Button("Refresh") { live.refreshSessions() }
                         .font(.footnote.weight(.semibold))
@@ -272,7 +283,7 @@ struct LivePanel: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("No recent \(selectedProvider.label) sessions from the last 30 days on this computer. Start one, then tap Refresh.")
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.liveDetail)
                         .fixedSize(horizontal: false, vertical: true)
                     Button("Refresh") { live.refreshSessions() }
                         .font(.footnote.weight(.semibold))
@@ -323,7 +334,7 @@ struct LivePanel: View {
                     if let detail, !detail.isEmpty {
                         Text(detail)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.liveDetail)
                             .lineLimit(1)
                     }
                 }
@@ -349,28 +360,28 @@ struct LivePanel: View {
                 Group {
                     if let error = live.lastError, live.sessionList != .failed(error) {
                         Label(error, systemImage: "exclamationmark.circle")
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(Color.liveWarning)
                     } else if live.isSending {
                         Label(live.pagesLeft > 1 ? "Sending \(live.pagesLeft) pages…" : "Sending…",
                               systemImage: "arrow.up.circle")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.liveDetail)
                     } else if let sent = live.lastSent {
                         Label {
                             Text("Up to date · ") + Text(sent, style: .relative) + Text(" ago")
                         } icon: {
                             Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                         }
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.liveDetail)
                     } else {
                         Label("Connecting…", systemImage: "circle.dotted")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.liveDetail)
                     }
                 }
                 .font(.footnote)
                 .fixedSize(horizontal: false, vertical: true)
                 Text("In “\(session.title)” in \(session.provider.label), ask “check my work”.")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.liveDetail)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -379,10 +390,10 @@ struct LivePanel: View {
     private func macFooter(_ paired: LiveShareService.PairedMac) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "laptopcomputer")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.liveDetail)
             Text(paired.name)
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.liveDetail)
                 .lineLimit(1)
             Spacer(minLength: 8)
             Menu {
@@ -426,7 +437,7 @@ struct LivePanel: View {
                         .font(.subheadline.weight(.semibold))
                     Text("\(mac.name) is showing a 6-digit code. It changes every day; this iPad only needs it once.")
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.liveDetail)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 TextField("000000", text: $code)
@@ -450,12 +461,12 @@ struct LivePanel: View {
                 if checking {
                     HStack(spacing: 8) {
                         ProgressView()
-                        Text("Checking…").font(.footnote).foregroundStyle(.secondary)
+                        Text("Checking…").font(.footnote).foregroundStyle(Color.liveDetail)
                     }
                 } else if let message {
                     Text(message)
                         .font(.footnote)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(Color.liveWarning)
                         .fixedSize(horizontal: false, vertical: true)
                         .onAppear { code = "" }
                         .onChange(of: message) { _, _ in code = "" }
@@ -476,12 +487,12 @@ struct LivePanel: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("\(name) isn’t on this network. Connect another Mac:")
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.liveDetail)
                 .fixedSize(horizontal: false, vertical: true)
             ForEach(live.otherMacs) { mac in
                 HStack(spacing: 12) {
                     Image(systemName: "laptopcomputer")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.liveDetail)
                         .frame(width: 34)
                     Text(mac.name)
                         .lineLimit(1)
@@ -505,21 +516,23 @@ struct LivePanel: View {
                     ProgressView()
                     Text("Looking for computers running Ruled Live…")
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.liveDetail)
                 }
                 Text("Install and start the Ruled Live companion on your Mac or Windows PC on the same Wi‑Fi. Until then, notes stay on this iPad.")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.liveDetail)
                     .fixedSize(horizontal: false, vertical: true)
                 Link(destination: LiveShareService.companionRepoURL) {
                     Label("Get Ruled Live for Mac & Windows", systemImage: "arrow.down.circle")
                         .font(.footnote.weight(.semibold))
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                 }
             } else {
                 ForEach(live.macs) { mac in
                     HStack(spacing: 12) {
                         Image(systemName: "laptopcomputer")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.liveDetail)
                             .frame(width: 34)
                         Text(mac.name)
                             .lineLimit(1)
@@ -533,7 +546,7 @@ struct LivePanel: View {
             if let error = live.pairingError {
                 Text(error)
                     .font(.footnote)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(Color.liveWarning)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
