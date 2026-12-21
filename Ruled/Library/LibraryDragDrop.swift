@@ -40,24 +40,65 @@ struct LibraryDragPayload: Codable, Transferable {
     }
 }
 
-/// The library drag under way, if any: what it carries, for the drop
-/// targets to check while it hovers over them. Nothing observes it, so a
-/// drag doesn't redraw the grid.
-final class LibraryDragSession {
+/// The library drag under way, if any. Only the drop bar observes it; the
+/// grid never does, so a drag doesn't redraw it.
+///
+/// SwiftUI says when a drag starts (it asks for the payload) but not when
+/// one is cancelled. A drop target hears from a drag over it many times a
+/// second, though, even while it is held still, so the drop bar shows
+/// while those updates keep coming (the whole grid is a target) and hides
+/// once they stop: the drag has left the library, been dropped or been
+/// cancelled.
+final class LibraryDragSession: ObservableObject {
     static let shared = LibraryDragSession()
 
+    /// A drag is moving over the library. Not set by just lifting a card: a
+    /// long press that opens the context menu lifts it too.
+    @Published private(set) var isActive = false
     /// What the latest drag carries. Read only while a drag is over a drop
     /// target, which always comes after that drag's `begin`.
     private(set) var items: [LibraryDragItem] = []
+    private var lastSeen: TimeInterval = 0
+    /// Tells the current watch apart from one a quick hide-and-show left behind.
+    private var watch = 0
+
+    /// How long a drag can go unheard before the bar hides.
+    private static let quiet: TimeInterval = 0.4
 
     /// A drag is starting with these items. It replaces any earlier one.
     func begin(_ items: [LibraryDragItem]) {
         self.items = items
+        hide()
+    }
+
+    /// A drop target heard from the drag.
+    func seen() {
+        lastSeen = ProcessInfo.processInfo.systemUptime
+        guard !isActive, !items.isEmpty else { return }
+        withAnimation(.easeOut(duration: 0.2)) { isActive = true }
+        watch &+= 1
+        check(watch)
     }
 
     /// The items were dropped.
     func end() {
         items = []
+        hide()
+    }
+
+    private func check(_ watch: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self, self.isActive, self.watch == watch else { return }
+            if ProcessInfo.processInfo.systemUptime - self.lastSeen > Self.quiet {
+                self.hide()
+            } else {
+                self.check(watch)
+            }
+        }
+    }
+
+    private func hide() {
+        if isActive { withAnimation(.easeOut(duration: 0.2)) { isActive = false } }
     }
 }
 
@@ -95,6 +136,8 @@ struct LibraryDropZone<Content: View>: View {
     let accepts: Bool
     let store: LibraryStore
     let perform: (_ items: [LibraryDragItem], _ destination: UUID?) -> Void
+    /// Badge how many items would move, when it's more than one.
+    var showsCount = true
     @ViewBuilder let content: (_ targeted: Bool) -> Content
 
     @State private var hover: DropOperation?
@@ -103,7 +146,7 @@ struct LibraryDropZone<Content: View>: View {
         content(hover == .move)
             .overlay(alignment: .topTrailing) {
                 let count = LibraryDragSession.shared.items.count
-                if hover == .move, count > 1 {
+                if showsCount, hover == .move, count > 1 {
                     Text("\(count)")
                         .font(.system(size: 14, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
@@ -134,11 +177,13 @@ private struct LibraryDropDelegate: DropDelegate {
     }
 
     func dropEntered(info: DropInfo) {
+        LibraryDragSession.shared.seen()
         hover = operation()
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
-        DropProposal(operation: hover ?? operation())
+        LibraryDragSession.shared.seen()
+        return DropProposal(operation: hover ?? operation())
     }
 
     func dropExited(info: DropInfo) {
@@ -157,6 +202,94 @@ private struct LibraryDropDelegate: DropDelegate {
 
     private func operation() -> DropOperation {
         LibraryDropRules.operation(LibraryDragSession.shared.items, into: destination, store: store)
+    }
+}
+
+/// Notices a library drag moving over the grid, so the drop bar can show.
+/// It takes no drops itself.
+struct LibraryDragPresence: DropDelegate {
+    func validateDrop(info: DropInfo) -> Bool {
+        info.hasItemsConforming(to: [.ruledLibraryItem])
+    }
+
+    func dropEntered(info: DropInfo) {
+        LibraryDragSession.shared.seen()
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        LibraryDragSession.shared.seen()
+        return DropProposal(operation: .cancel)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        false
+    }
+}
+
+/// Shown at the top of a folder while a drag is under way: the folders
+/// above this one, from the top level down, to drop on to move things out.
+struct MoveOutBar: View {
+    let folderID: UUID
+    let accepts: Bool
+    let store: LibraryStore
+    let perform: (_ items: [LibraryDragItem], _ destination: UUID?) -> Void
+    @ObservedObject private var session = LibraryDragSession.shared
+
+    var body: some View {
+        if session.isActive {
+            let above = Array(store.path(to: folderID).dropLast())
+            // A deep folder shows the top level and the two folders just above it.
+            let shown = above.count > 3 ? Array(above.suffix(2)) : above
+            let count = session.items.count
+            HStack(spacing: 8) {
+                Text(count > 1 ? "Move \(count) items to" : "Move to")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+                target(nil, name: "Notes", symbol: "tray.full")
+                if shown.count < above.count {
+                    separator
+                    Text("…").foregroundStyle(.secondary)
+                }
+                ForEach(shown) { folder in
+                    separator
+                    target(folder.id, name: folder.name, symbol: "folder.fill")
+                }
+            }
+            .padding(.leading, 16)
+            .padding(.trailing, 6)
+            .padding(.vertical, 6)
+            .background(.regularMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.black.opacity(0.06), lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
+            .padding(.horizontal, 28)
+            .padding(.top, 10)
+            .transition(.move(edge: .top).combined(with: .opacity))
+        }
+    }
+
+    private var separator: some View {
+        Image(systemName: "chevron.right")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.tertiary)
+            .accessibilityHidden(true)
+    }
+
+    private func target(_ id: UUID?, name: String, symbol: String) -> some View {
+        LibraryDropZone(destination: id, accepts: accepts, store: store, perform: perform,
+                        showsCount: false) { targeted in
+            Label(name, systemImage: symbol)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+                .foregroundStyle(targeted ? Color.white : Color.accentColor)
+                .padding(.horizontal, 16)
+                .frame(minHeight: 44)
+                .background(Capsule().fill(targeted ? Color.accentColor : Color.accentColor.opacity(0.12)))
+                .scaleEffect(targeted ? 1.06 : 1)
+                .animation(.snappy(duration: 0.2), value: targeted)
+                .contentShape(Capsule())
+                .accessibilityLabel(id == nil ? "Notes, top level" : name)
+        }
     }
 }
 

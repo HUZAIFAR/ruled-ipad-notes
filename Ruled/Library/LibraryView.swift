@@ -374,6 +374,15 @@ struct FolderView: View {
                     .padding(.top, 8)
             }
         }
+        // While a card is dragged inside a folder, the folders above it
+        // appear at the top to drop on. Floats over the grid so nothing
+        // shifts under the finger.
+        .overlay(alignment: .top) {
+            if let folderID, !searching {
+                MoveOutBar(folderID: folderID, accepts: canDragAndDrop, store: store, perform: moveDropped)
+            }
+        }
+        .onDrop(of: [.ruledLibraryItem], delegate: LibraryDragPresence())
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search folders and notes")
         // While a merge or PDF import runs, nothing under the progress card
         // (cards, search, back, VoiceOver) can start another change.
