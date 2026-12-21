@@ -1402,12 +1402,12 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     // MARK: Commands from the toolbar
 
     func undo() {
-        showInkForUndo()
+        if model.canUndo { showInkForUndo() }
         noteUndoManager.undo()
     }
 
     func redo() {
-        showInkForUndo()
+        if model.canRedo { showInkForUndo() }
         noteUndoManager.redo()
     }
 
