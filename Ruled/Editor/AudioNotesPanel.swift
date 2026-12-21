@@ -54,7 +54,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     /// continues it: a promise that it continues by itself might not be kept.
     /// `finishedOK` is the recorder's own verdict when it has one. The notice
     /// starts out from that and is corrected once the file has been checked.
-    private func stopRecordingUnexpectedly(_ reason: String, finishedOK: Bool = true) {
+    private func stopRecordingUnexpectedly(_ reason: String, finishedOK: Bool = true, releasesSession: Bool = true) {
         guard isRecording else { return }
         let active = recordings.first(where: { $0.id == activeRecordingID })
         let title = active?.title
@@ -62,7 +62,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
             [reason, title.map(outcome), "Tap Record to continue."].compactMap { $0 }.joined(separator: " ")
         }
         var shown = text { finishedOK ? "“\($0)” is saved." : "“\($0)” may be incomplete." }
-        endRecording { [weak self] playable in
+        endRecording(releasesSession: releasesSession) { [weak self] playable in
             guard let self, let title else { return }
             if playable {
                 if self.notice == shown { self.notice = text { "“\($0)” is saved." } }
@@ -112,8 +112,12 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     private var player: AVAudioPlayer?
     private var timer: Timer?
     private var isRequestingPermission = false
-    /// The app's idle-timer setting before recording kept the screen awake.
-    private var idleTimerWasDisabled: Bool?
+    private var isKeepingScreenAwake = false
+    /// The controller that last activated the app's audio session. Only it
+    /// may deactivate it: a note that closes late must not cut off the
+    /// recording of the note opened after it, and one that used no audio has
+    /// nothing to deactivate.
+    private static var sessionOwner: ObjectIdentifier?
 
     init(noteID: UUID, store: LibraryStore) {
         self.noteID = noteID
@@ -169,7 +173,10 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         case .routeDisconnected:
             stopRecordingUnexpectedly("Recording stopped: the microphone was disconnected.")
         default:
-            stopRecordingUnexpectedly("Recording was interrupted by a call or another app.")
+            // The system has deactivated the session itself. Doing it again
+            // could keep the end of the interruption from being reported.
+            stopRecordingUnexpectedly("Recording was interrupted by a call or another app.",
+                                      releasesSession: reason != .default)
         }
         // Only a call, Siri, an alarm or another app's audio is something the
         // recording can pick up after by itself.
@@ -215,8 +222,10 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
 
     /// The microphone won't start by itself any more.
     private func cancelAutomaticResume() {
+        guard interruptedAt != nil else { return }
         interruptedAt = nil
         endResumeTask()
+        if !isRecording, playingID == nil { deactivateSession() }
     }
 
     private func endResumeTask() {
@@ -262,7 +271,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
             if self.playingID != nil { self.stopPlayback() }
             if self.isPaused {
                 self.finishPart()
-                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                self.deactivateSession()
             }
             self.stopTimer()  // nothing on screen to update; resumed in the foreground
         }
@@ -292,13 +301,23 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     }
 
     private func keepScreenAwake(_ awake: Bool) {
-        if awake {
-            if idleTimerWasDisabled == nil { idleTimerWasDisabled = UIApplication.shared.isIdleTimerDisabled }
-            UIApplication.shared.isIdleTimerDisabled = true
-        } else if let previous = idleTimerWasDisabled {
-            UIApplication.shared.isIdleTimerDisabled = previous
-            idleTimerWasDisabled = nil
-        }
+        guard awake != isKeepingScreenAwake else { return }
+        isKeepingScreenAwake = awake
+        UIApplication.shared.isIdleTimerDisabled = awake // nothing else in the app sets it
+    }
+
+    private func activateSession(_ category: AVAudioSession.Category,
+                                 options: AVAudioSession.CategoryOptions = []) throws {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(category, mode: .default, options: options)
+        Self.sessionOwner = ObjectIdentifier(self)
+        try session.setActive(true)
+    }
+
+    private func deactivateSession() {
+        guard Self.sessionOwner == ObjectIdentifier(self) else { return }
+        Self.sessionOwner = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     /// Normally the editor stops recording/playback when the note closes; this
@@ -307,22 +326,22 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     deinit {
         NotificationCenter.default.removeObserver(self)
         stopTimer()
-        if isRecording, let recorder, let fileName = activeFileName {
-            let duration = max(recorder.currentTime, recordingElapsed - (lecture?.closedDuration ?? 0))
-            recorder.delegate = nil
+        endResumeTask()
+        recorder?.delegate = nil
+        if isRecording, let recorder, let i = recordings.firstIndex(where: { $0.id == activeRecordingID }) {
+            recordings[i].duration = max(recorder.currentTime, recordingElapsed - (lecture?.closedDuration ?? 0))
             recorder.stop()
-            watch?.stop()
-            finishIndexEntry(fileName: fileName, duration: duration)
-            if let previous = idleTimerWasDisabled {
-                DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = previous }
-            }
+            store.saveAudioRecordings(recordings, for: noteID)
         } else {
-            recorder?.delegate = nil
             recorder?.stop()
+        }
+        watch?.stop()
+        if isKeepingScreenAwake {
+            DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = false }
         }
         player?.delegate = nil
         player?.stop()
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        deactivateSession()
     }
 
     // MARK: Index entries
@@ -466,7 +485,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     private func resumePausedRecording() {
         errorMessage = nil
         if let recorder {
-            try? AVAudioSession.sharedInstance().setActive(true)
+            try? activateSession(.playAndRecord, options: [.defaultToSpeaker])
             if recorder.record() {
                 recordingIsRunning(recorder)
                 return
@@ -509,11 +528,10 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     @discardableResult
     private func startPart() -> Bool {
         guard recorder == nil, let lecture else { return false }
-        let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
-            try session.setActive(true)
+            try activateSession(.playAndRecord, options: [.defaultToSpeaker])
         } catch {
+            deactivateSession()
             errorMessage = error.localizedDescription
             return false
         }
@@ -535,7 +553,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
             rec.delegate = self
             guard rec.record() else {
                 RecordingFile.removeIfEmpty(url)
-                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                deactivateSession()
                 errorMessage = "Couldn’t start recording."
                 return false
             }
@@ -555,7 +573,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
             recordingIsRunning(rec)
             return true
         } catch {
-            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            deactivateSession()
             errorMessage = error.localizedDescription
             return false
         }
@@ -586,7 +604,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     }
 
     /// `onMeasured` is as for `finishPart`.
-    private func endRecording(onMeasured: ((Bool) -> Void)? = nil) {
+    private func endRecording(releasesSession: Bool = true, onMeasured: ((Bool) -> Void)? = nil) {
         isRequestingPermission = false
         cancelAutomaticResume()  // an interruption's own stop allows it again afterwards
         guard isRecording else { return }
@@ -595,7 +613,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         stopTimer()
         keepScreenAwake(false)
         finishPart(onMeasured: onMeasured)
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if releasesSession { deactivateSession() }
         recordingElapsed = 0
     }
 
@@ -646,12 +664,11 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
             return
         }
         do {
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
-            try AVAudioSession.sharedInstance().setActive(true)
+            try activateSession(.playback)
             let p = try AVAudioPlayer(contentsOf: url)
             p.delegate = self
             guard p.play() else {
-                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                deactivateSession()
                 errorMessage = "Couldn’t play this recording."
                 return
             }
@@ -687,8 +704,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
     func resumePlayback() {
         guard let player, playingID != nil, isPlaybackPaused, !isRecording else { return }
         cancelAutomaticResume()
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
-        try? AVAudioSession.sharedInstance().setActive(true)
+        try? activateSession(.playback)
         guard player.play() else {
             errorMessage = "Couldn’t play this recording."
             return
@@ -706,7 +722,7 @@ final class AudioNotesController: NSObject, ObservableObject, AVAudioPlayerDeleg
         playbackDuration = 0
         if !isRecording {
             stopTimer()
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            deactivateSession()
         }
     }
 
