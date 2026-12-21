@@ -261,8 +261,11 @@ final class LiveShareService: ObservableObject {
     /// computer never sends it a note that was shared with the last one.
     private var links: [String: LiveLink]
     private var sessionsTask: Task<Void, Never>?
+    /// Live panels on screen. After a rotation a new one can appear before the old
+    /// one has gone, so they're counted.
+    private var panels = 0
     /// The Live panel is open, so keep the session list fresh.
-    private var panelOpen = false
+    private var panelOpen: Bool { panels > 0 }
     private var inBackground = false
     private var browser: NWBrowser?
     /// Starts browsing again a little after the browser failed.
@@ -577,13 +580,13 @@ final class LiveShareService: ObservableObject {
     // MARK: The Mac's Claude sessions
 
     func panelDidAppear() {
-        panelOpen = true
+        panels += 1
         updateBrowsing()
         refreshSessions()
     }
 
     func panelDidDisappear() {
-        panelOpen = false
+        panels = max(0, panels - 1)
         updateBrowsing()
     }
 
