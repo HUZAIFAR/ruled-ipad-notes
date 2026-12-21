@@ -655,6 +655,7 @@ enum ScribbleCore {
     static let minWidth: CGFloat = 6
     static let dotSize: CGFloat = 6
     static let inkPadding: CGFloat = 1.5
+    static let maxInkPadding: CGFloat = 3
 
     /// A stroke measured along the direction it mostly travels in (either
     /// way): the principal axis of its steps.
@@ -840,8 +841,10 @@ enum ScribbleCore {
             let pts = stroke.points
             // The ink as seen: its centre line plus half its width.
             let line = boundingBox(of: pts)
+            // (A pen line zoomed in on is wide next to small writing, so it
+            // counts only up to `maxInkPadding`.)
             let halfWidth = max(0, (stroke.bounds.width - line.width + stroke.bounds.height - line.height) / 4)
-            let grow = max(inkPadding / shape.zoomScale, halfWidth)
+            let grow = min(max(inkPadding / shape.zoomScale, halfWidth), maxInkPadding / shape.zoomScale)
             for i in 0..<pts.count {
                 let a = pts[i], b = pts[i > 0 ? i - 1 : i]
                 alongSpans.append((min(shape.along(a), shape.along(b)) - grow, max(shape.along(a), shape.along(b)) + grow))

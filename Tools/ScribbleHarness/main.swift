@@ -1112,7 +1112,8 @@ func run(_ scene: Scene, zoom z: CGFloat, seed: UInt64) -> Set<Int>? {
     return ScribbleCore.strokesToErase(under: shape, among: nearby).map(Set.init)
 }
 
-let zooms: [CGFloat] = [0.6, 0.95, 1.0, 1.5, 2.0]
+/// The app's range on an iPad mini: half to five times the zoom that fits a page.
+let zooms: [CGFloat] = [0.47, 0.6, 0.95, 1.0, 1.5, 2.0, 4.75]
 // SEEDS=n runs n seeds instead of 3 (more hand-drawn variants).
 let seeds: [UInt64] = Array(1...UInt64(ProcessInfo.processInfo.environment["SEEDS"].flatMap { Int($0) } ?? 3))
 let sceneSets = seeds.map { scenes(seed: $0) }
