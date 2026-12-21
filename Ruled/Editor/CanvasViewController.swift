@@ -113,6 +113,57 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     /// runs `prepareForUndoOrRedo()` first for them as for the toolbar.
     override var undoManager: UndoManager? { hiddenDrawing == nil ? noteUndoManager : nil }
 
+    // MARK: Keyboard undo
+    //
+    // ⌘Z, shake and the three-finger swipe act on the first responder's undo
+    // manager, so this controller is the first responder whenever no text is
+    // being edited. (Not the canvas: PencilKit would then answer Select All
+    // and Paste too.)
+
+    override var canBecomeFirstResponder: Bool { true }
+
+    override var keyCommands: [UIKeyCommand]? {
+        // While text is edited, ⌘Z belongs to the text.
+        guard isFirstResponder else { return nil }
+        let commands = [UIKeyCommand(input: "z", modifierFlags: .command, action: #selector(undoFromKeyboard)),
+                        UIKeyCommand(input: "z", modifierFlags: [.command, .shift], action: #selector(redoFromKeyboard))]
+        for command in commands { command.wantsPriorityOverSystemBehavior = true }
+        return commands
+    }
+
+    @objc private func undoFromKeyboard() { undo() }
+    @objc private func redoFromKeyboard() { redo() }
+
+    /// Becomes the first responder, unless text is being edited or something
+    /// is shown over the editor.
+    func claimKeyboard() {
+        guard !isFirstResponder, let window = view.window, presentedViewController == nil,
+              Self.focusedText(in: window) == nil else { return }
+        becomeFirstResponder()
+    }
+
+    /// The text field or text view being edited inside `view`, if any.
+    private static func focusedText(in view: UIView) -> (UIView & UITextInput)? {
+        if view.isFirstResponder, let text = view as? (UIView & UITextInput) { return text }
+        for child in view.subviews {
+            if let text = focusedText(in: child) { return text }
+        }
+        return nil
+    }
+
+    /// Takes the keyboard back when text editing ends anywhere in the app: in
+    /// a text box or sticky, or in an alert, which is gone a moment later.
+    private func observeTextEditing() {
+        for name in [UITextView.textDidEndEditingNotification, UITextField.textDidEndEditingNotification] {
+            for delay in [0, 0.6] {
+                NotificationCenter.default.publisher(for: name)
+                    .delay(for: .seconds(delay), scheduler: DispatchQueue.main)
+                    .sink { [weak self] _ in self?.claimKeyboard() }
+                    .store(in: &cancellables)
+            }
+        }
+    }
+
     var zoomScale: CGFloat { canvasView.zoomScale }
 
     /// The note's whole ink, even while it is hidden or while selected
@@ -245,6 +296,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         noteUndoManager.didUndoOrRedo = { [weak self] in self?.updateUndoState() }
         bindModel()
         observeUndo()
+        observeTextEditing()
 
         NotificationCenter.default.addObserver(self, selector: #selector(flushSave),
                                                name: UIApplication.willResignActiveNotification, object: nil)
@@ -267,6 +319,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         super.viewDidAppear(animated)
         // Again: PencilKit may only have added its selection view by now.
         FingerSelection.turnOff(in: canvasView)
+        claimKeyboard()
         LiveShareService.shared.attach(self)
     }
 
@@ -498,6 +551,10 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     }
 
     // MARK: Drawing changes & natural pen gestures
+
+    func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
+        claimKeyboard()
+    }
 
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
         guard !isLoading, !isApplyingInternalChange else { return }
@@ -1147,6 +1204,10 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     /// Runs before every Undo and Redo, from the toolbar or the system;
     /// returns false to refuse it.
     private func prepareForUndoOrRedo() -> Bool {
+        // Ink lifted for a move goes back first: dropped after the undo, it
+        // would bring back what the undo took away.
+        if selection.isDragging { selection.cancelActiveDrag() }
+        if space.isEnabled { space.cancel() }
         selection.clear()
         guard hiddenDrawing == nil else { return false }
         // Steps still waiting go on the stack first, then typing so far: the

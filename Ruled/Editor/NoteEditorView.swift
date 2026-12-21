@@ -249,11 +249,11 @@ struct NoteEditorView: View {
         } message: {
             Text("The ink on this page is removed and the pages after it move up. You can undo this.")
         }
-        .sheet(isPresented: $showPages) {
+        .sheet(isPresented: $showPages, onDismiss: { model.canvas?.claimKeyboard() }) {
             PagesOverview(model: model)
                 .editorAlerts(self, active: showPages)
         }
-        .sheet(isPresented: $showAudio) {
+        .sheet(isPresented: $showAudio, onDismiss: { model.canvas?.claimKeyboard() }) {
             NavigationStack {
                 AudioNotesPanel(audio: audio)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
