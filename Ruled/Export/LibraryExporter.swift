@@ -28,6 +28,10 @@ final class LibraryExporter: ObservableObject {
     /// Stops the export under way; set while `job` is.
     private var cancellation: ExportCancellation?
 
+    init() {
+        NoteExporter.removeLeftovers()
+    }
+
     /// Stops the export under way (the Cancel button on the progress card).
     /// Nothing is shared and no files are left behind.
     func cancel() {
@@ -66,11 +70,14 @@ final class LibraryExporter: ObservableObject {
                             self?.job?.detail = title
                         }
                     })
-                if cancellation.isCancelled {
-                    try? FileManager.default.removeItem(at: export.url.deletingLastPathComponent())
-                    throw CancellationError()
+                let url: URL
+                do {
+                    try cancellation.check()
+                    url = format == .zip ? try NoteExporter.zip(export.url) : export.url
+                } catch {
+                    NoteExporter.discard([export.url]) // cancelled, or no room for the ZIP
+                    throw error
                 }
-                let url = format == .zip ? try NoteExporter.zip(export.url) : export.url
                 let notice = Self.notice(skipped: export.skipped, withoutBackground: export.withoutBackground,
                                          incomplete: export.incomplete)
                 self?.finish([url], started: started, notice: notice)
@@ -150,7 +157,7 @@ final class LibraryExporter: ObservableObject {
             self.cancellation = nil
             // Cancelled just as it finished: nothing to share after all.
             guard !wasCancelled else {
-                for url in urls { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+                NoteExporter.discard(urls)
                 return
             }
             if let notice {
@@ -173,11 +180,9 @@ final class LibraryExporter: ObservableObject {
         pendingShare = []
         notice = nil
         if share, !urls.isEmpty {
-            // Let the alert finish closing before presenting.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { SharePresenter.present(urls) }
+            SharePresenter.present(urls) // waits for the alert to finish closing
         } else {
-            // Not shared: don't leave the export lying in tmp until the next prune.
-            for url in urls { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+            NoteExporter.discard(urls)
         }
     }
 
@@ -218,25 +223,70 @@ final class LibraryExporter: ObservableObject {
     }
 }
 
-/// Presents the system share sheet (AirDrop, Files, Mail, …) from SwiftUI screens.
+/// Presents the system share sheet (AirDrop, Files, Mail, …) for a finished
+/// export, over whatever is on screen, and deletes the export afterwards.
 enum SharePresenter {
-    static func present(_ urls: [URL], attempt: Int = 0) {
-        guard let window = keyWindow(), var top = window.rootViewController else { return }
-        while let next = top.presentedViewController, !next.isBeingDismissed { top = next }
-        // Something is still animating away: try again shortly.
-        if top.isBeingDismissed || top.presentedViewController != nil {
-            guard attempt < 15 else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { present(urls, attempt: attempt + 1) }
+    /// `anchor` is what the sheet points at on an iPad, in window coordinates;
+    /// without one it is centred. With a `notice` (something is missing from
+    /// the export) the user is told first and can choose not to share.
+    static func present(_ urls: [URL], notice: String? = nil, anchor: CGRect = .zero) {
+        guard let notice else {
+            presentSheet(urls, anchor: anchor)
             return
         }
-        let sheet = UIActivityViewController(activityItems: urls, applicationActivities: nil)
-        if let popover = sheet.popoverPresentationController {
-            // iPad shows the sheet as a popover; centre it on screen.
-            popover.sourceView = window
-            popover.sourceRect = CGRect(x: window.bounds.midX, y: window.bounds.midY, width: 1, height: 1)
-            popover.permittedArrowDirections = []
+        let alert = UIAlertController(title: "Not everything was exported", message: notice, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Don’t Share", style: .cancel) { _ in NoteExporter.discard(urls) })
+        alert.addAction(UIAlertAction(title: "Share Anyway", style: .default) { _ in presentSheet(urls, anchor: anchor) })
+        show { _ in alert }
+    }
+
+    static func showError(_ title: String, _ error: Error) {
+        let alert = UIAlertController(title: title, message: error.localizedDescription, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        show { _ in alert }
+    }
+
+    private static func presentSheet(_ urls: [URL], anchor: CGRect) {
+        show { window in
+            let sheet = UIActivityViewController(activityItems: urls, applicationActivities: nil)
+            sheet.completionWithItemsHandler = { activity, completed, _, _ in
+                if completed {
+                    // The app it went to may still be reading the files.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 600) { NoteExporter.discard(urls) }
+                } else if activity == nil {
+                    NoteExporter.discard(urls) // closed without sharing
+                }
+                // Otherwise the user backed out of one activity and is still
+                // choosing: the sheet needs the files.
+            }
+            if let popover = sheet.popoverPresentationController {
+                popover.sourceView = window
+                if anchor.isEmpty || !window.bounds.intersects(anchor) {
+                    popover.sourceRect = CGRect(x: window.bounds.midX, y: window.bounds.midY, width: 1, height: 1)
+                    popover.permittedArrowDirections = []
+                } else {
+                    popover.sourceRect = anchor
+                    popover.permittedArrowDirections = [.up, .down]
+                }
+            }
+            return sheet
         }
-        top.present(sheet, animated: true)
+    }
+
+    /// Presents what `make` returns from the frontmost view controller. Waits
+    /// while the app is in the background, something is animating on or off
+    /// screen, or an alert is up: presenting then is refused, or the sheet
+    /// would close with the alert.
+    private static func show(_ make: @escaping (UIWindow) -> UIViewController) {
+        func later() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { show(make) }
+        }
+        guard UIApplication.shared.applicationState != .background,
+              let window = keyWindow(), var top = window.rootViewController else { return later() }
+        while let next = top.presentedViewController, !next.isBeingDismissed { top = next }
+        guard top.presentedViewController == nil, !top.isBeingPresented, !top.isBeingDismissed,
+              !(top is UIAlertController) else { return later() }
+        top.present(make(window), animated: true)
     }
 
     private static func keyWindow() -> UIWindow? {

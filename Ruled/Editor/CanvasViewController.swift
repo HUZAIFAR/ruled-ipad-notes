@@ -1666,7 +1666,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         let cancellation = ExportCancellation()
         model.exportCancellation = cancellation
         let model = self.model
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        DispatchQueue.global(qos: .userInitiated).async {
             let progress: (Double) -> Void = { value in
                 DispatchQueue.main.async { if model.exportProgress != nil { model.exportProgress = value } }
             }
@@ -1715,7 +1715,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                 DispatchQueue.main.async {
                     model.exportProgress = nil
                     model.exportCancellation = nil
-                    self?.showError("Couldn't export the note", error)
+                    SharePresenter.showError("Couldn't export the note", error)
                 }
                 return
             }
@@ -1725,35 +1725,12 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                 // Cancelled just as it finished: nothing to share after all,
                 // so don't leave the finished export lying in tmp.
                 guard !cancellation.isCancelled else {
-                    if let folder = urls.first?.deletingLastPathComponent() {
-                        try? FileManager.default.removeItem(at: folder)
-                    }
+                    NoteExporter.discard(urls)
                     return
                 }
-                self?.presentShareSheet(urls)
+                SharePresenter.present(urls, anchor: model.shareButtonFrame)
             }
         }
-    }
-
-    private func presentShareSheet(_ urls: [URL]) {
-        let sheet = UIActivityViewController(activityItems: urls, applicationActivities: nil)
-        if let popover = sheet.popoverPresentationController {
-            popover.sourceView = view
-            let anchor = model.shareButtonFrame
-            if anchor.isEmpty {
-                popover.sourceRect = CGRect(x: view.bounds.maxX - 44, y: 0, width: 1, height: 1)
-            } else {
-                popover.sourceRect = view.convert(anchor, from: nil)
-            }
-            popover.permittedArrowDirections = [.up, .down]
-        }
-        present(sheet, animated: true)
-    }
-
-    private func showError(_ title: String, _ error: Error) {
-        let alert = UIAlertController(title: title, message: error.localizedDescription, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "OK", style: .default))
-        present(alert, animated: true)
     }
 }
 

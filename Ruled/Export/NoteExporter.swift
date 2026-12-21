@@ -693,6 +693,35 @@ enum NoteExporter {
 
     // MARK: Files
 
+    /// Deletes an export that won't be shared (or has been): the folder made
+    /// for it, with everything in it.
+    static func discard(_ urls: [URL]) {
+        for folder in Set(urls.map { $0.deletingLastPathComponent() })
+        where folder.deletingLastPathComponent().lastPathComponent == "Exports" {
+            try? FileManager.default.removeItem(at: folder)
+        }
+    }
+
+    /// Deletes what earlier runs of the app left behind: exports that were
+    /// shared, and pieces of ones that never finished. Does nothing after the
+    /// first call, so it can't touch an export of this run.
+    static func removeLeftovers() { _ = leftoversRemoved }
+
+    private static let leftoversRemoved: Void = {
+        let launch = Date()
+        DispatchQueue.global(qos: .utility).async {
+            let fm = FileManager.default
+            for name in ["Exports", "ExportParts"] {
+                let root = fm.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
+                let entries = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.creationDateKey])) ?? []
+                for entry in entries {
+                    let created = (try? entry.resourceValues(forKeys: [.creationDateKey]))?.creationDate
+                    if let created, created < launch { try? fm.removeItem(at: entry) }
+                }
+            }
+        }
+    }()
+
     /// A fresh unique temp folder per export without wiping concurrent active share-sheet transfers.
     private static func freshExportFolder() throws -> URL {
         let fm = FileManager.default
