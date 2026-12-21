@@ -447,6 +447,7 @@ struct FolderView: View {
         }
         .onDrop(of: [.ruledLibraryItem], delegate: LibraryDragPresence())
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search folders and notes")
+        .modifier(KeepToolbarWhileSearching())
         // While a merge or PDF import runs, nothing under the progress card
         // (cards, search, back, VoiceOver) can start another change.
         .disabled(busy)
@@ -932,6 +933,19 @@ struct FolderView: View {
             return "This note will be deleted. This can't be undone."
         case nil:
             return ""
+        }
+    }
+}
+
+/// Keeps the top bar (Select, and Select All / Done in select mode) on
+/// screen while the search field is active, so search results can be
+/// selected too. iPadOS 17.0 hides it, as before.
+private struct KeepToolbarWhileSearching: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 17.1, *) {
+            content.searchPresentationToolbarBehavior(.avoidHidingContent)
+        } else {
+            content
         }
     }
 }
