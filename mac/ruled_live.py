@@ -370,11 +370,94 @@ def _sockaddr_address(pointer, family, length):
     return data + b"\0" * (size - len(data))
 
 
+class _WinSocketAddress(ctypes.Structure):
+    _fields_ = [("lpSockaddr", ctypes.c_void_p), ("iSockaddrLength", ctypes.c_int)]
+
+
+class _WinUnicast(ctypes.Structure):  # IP_ADAPTER_UNICAST_ADDRESS_LH
+    pass
+
+
+_WinUnicast._fields_ = [
+    ("Length", ctypes.c_uint32), ("Flags", ctypes.c_uint32), ("Next", ctypes.POINTER(_WinUnicast)),
+    ("Address", _WinSocketAddress), ("PrefixOrigin", ctypes.c_int), ("SuffixOrigin", ctypes.c_int),
+    ("DadState", ctypes.c_int), ("ValidLifetime", ctypes.c_uint32), ("PreferredLifetime", ctypes.c_uint32),
+    ("LeaseLifetime", ctypes.c_uint32), ("OnLinkPrefixLength", ctypes.c_uint8),
+]
+
+
+class _WinAdapter(ctypes.Structure):  # the start of IP_ADAPTER_ADDRESSES_LH
+    pass
+
+
+_WinAdapter._fields_ = [
+    ("Length", ctypes.c_uint32), ("IfIndex", ctypes.c_uint32), ("Next", ctypes.POINTER(_WinAdapter)),
+    ("AdapterName", ctypes.c_void_p), ("FirstUnicastAddress", ctypes.POINTER(_WinUnicast)),
+    ("FirstAnycastAddress", ctypes.c_void_p), ("FirstMulticastAddress", ctypes.c_void_p),
+    ("FirstDnsServerAddress", ctypes.c_void_p), ("DnsSuffix", ctypes.c_void_p),
+    ("Description", ctypes.c_void_p), ("FriendlyName", ctypes.c_void_p),
+    ("PhysicalAddress", ctypes.c_uint8 * 8), ("PhysicalAddressLength", ctypes.c_uint32),
+    ("Flags", ctypes.c_uint32), ("Mtu", ctypes.c_uint32), ("IfType", ctypes.c_uint32),
+    ("OperStatus", ctypes.c_int),
+]
+
+WINDOWS_TUNNELS = (23, 53, 131)  # IfType: PPP, virtual (WireGuard and other VPNs), tunnel
+
+
+def _windows_adapters():
+    """GetAdaptersAddresses' answer as (first adapter, the memory it's in), or None."""
+    get = ctypes.windll.iphlpapi.GetAdaptersAddresses
+    get.argtypes = [ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_ulong)]
+    get.restype = ctypes.c_ulong
+    size = ctypes.c_ulong(16 * 1024)
+    for _ in range(4):
+        memory = ctypes.create_string_buffer(size.value)
+        error = get(0, 0x2 | 0x4 | 0x8, None, memory, ctypes.byref(size))  # no anycast, multicast or DNS
+        if error == 0:
+            return ctypes.cast(memory, ctypes.POINTER(_WinAdapter)), memory
+        if error != 111:  # ERROR_BUFFER_OVERFLOW: `size` now says how much it needs
+            return None
+    return None
+
+
+def _windows_networks(adapter):
+    """local_networks() from the first of a list of adapters."""
+    networks = []
+    while adapter:
+        entry = adapter.contents
+        adapter = entry.Next
+        if entry.OperStatus != 1:  # IfOperStatusUp
+            continue
+        unicast = entry.FirstUnicastAddress
+        while unicast:
+            item = unicast.contents
+            unicast = item.Next
+            pointer = item.Address.lpSockaddr
+            if not pointer:
+                continue
+            family = struct.unpack("=H", ctypes.string_at(pointer, 2))[0]
+            if family not in (socket.AF_INET, 23):  # 23: AF_INET6 on Windows
+                continue
+            kind = socket.AF_INET if family == socket.AF_INET else socket.AF_INET6
+            address = ipaddress.ip_address(_sockaddr_address(pointer, kind, item.Address.iSockaddrLength))
+            try:
+                network = ipaddress.ip_network((address, item.OnLinkPrefixLength), strict=False)
+            except ValueError:
+                continue
+            networks.append((network, entry.IfType in WINDOWS_TUNNELS, address))
+    return networks
+
+
 def local_networks():
-    """[(network, point to point)] for every address of this computer's interfaces
+    """[(network, point to point, this computer's address on it)] for its interfaces
     that are up, read fresh each time (Wi-Fi changes). None where they can't be read."""
     if IS_WINDOWS:
-        return None
+        try:
+            found = _windows_adapters()
+            return _windows_networks(found[0]) or None if found else None
+        except (OSError, AttributeError, ValueError):
+            return None
     try:
         library = ctypes.CDLL(None)
         getifaddrs, freeifaddrs = library.getifaddrs, library.freeifaddrs
@@ -405,7 +488,7 @@ def local_networks():
                 network = ipaddress.ip_network((ipaddress.ip_address(address), prefix), strict=False)
             except ValueError:
                 continue
-            networks.append((network, bool(entry.ifa_flags & IFF_POINTOPOINT)))
+            networks.append((network, bool(entry.ifa_flags & IFF_POINTOPOINT), ipaddress.ip_address(address)))
     except (OSError, ValueError):
         return None
     finally:
@@ -413,16 +496,17 @@ def local_networks():
     return networks
 
 
-def same_computer(peer, local):
-    """Whether a connection comes from this computer: from loopback, or from the
-    very address it was made to."""
+def same_computer(peer, local, networks):
+    """Whether a connection comes from this computer: from loopback, from the very
+    address it was made to, or from another of its own."""
     try:
         ip = ipaddress.ip_address(peer.split("%")[0])
     except ValueError:
         return False
     if ip.version == 6 and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
-    return ip.is_loopback or str(ip) == display_address(local.split("%")[0])
+    return (ip.is_loopback or str(ip) == display_address(local.split("%")[0])
+            or any(ip == address for _, _, address in networks or ()))
 
 
 def on_local_network(peer, networks, peer_scope=0, local_scope=0):
@@ -430,7 +514,7 @@ def on_local_network(peer, networks, peer_scope=0, local_scope=0):
     interfaces (`networks`, from local_networks()). Tunnels never count: Teredo,
     6to4 and point-to-point links (VPNs), nor shared address space (100.64.0.0/10)
     unless it's a real subnet here. Link-local peers must have come in on the same
-    link. Where interfaces can't be read (Windows), private addresses count."""
+    link. Where interfaces can't be read, private addresses count."""
     try:
         ip = ipaddress.ip_address(peer.split("%")[0])
     except ValueError:
@@ -447,7 +531,7 @@ def on_local_network(peer, networks, peer_scope=0, local_scope=0):
         return False
     if networks is None:
         return ip not in SHARED_SPACE and any(ip in net for net in PRIVATE_RANGES if net.version == ip.version)
-    for network, point_to_point in networks:
+    for network, point_to_point, _ in networks:
         if point_to_point or network.version != ip.version or ip not in network:
             continue
         # A prefix this short is a tunnel or a route, not one Wi-Fi or Ethernet link.
@@ -1800,8 +1884,9 @@ class Handler(socketserver.BaseRequestHandler):
                 return
             peer_scope = self.client_address[3] if len(self.client_address) > 3 else 0
             local_scope = local[3] if len(local) > 3 else 0
-            conn.local = on_local_network(conn.address, local_networks(), peer_scope, local_scope)
-            if not server.receiver.test_mode and same_computer(conn.address, local[0]):
+            networks = local_networks()
+            conn.local = on_local_network(conn.address, networks, peer_scope, local_scope)
+            if not server.receiver.test_mode and same_computer(conn.address, local[0], networks):
                 conn.local = False  # another account on this computer, never an iPad
             # Wrapping takes the plain socket over, so it's the wrapped one that waits
             # (and can be closed to make room) from before the handshake.
