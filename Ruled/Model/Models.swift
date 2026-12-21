@@ -246,7 +246,7 @@ struct LenientPageMap: Decodable {
             }
             decoder.noteDamage()
             entries.append(nil)
-            if c.currentIndex == before { _ = try? c.decode(JSONValue.self) }
+            if c.currentIndex == before { _ = try? c.decode(SkippedJSON.self) }
             if c.currentIndex == before { break } // can't move on; stop rather than spin
         }
     }
@@ -267,7 +267,7 @@ struct LenientPageSet: Decodable {
             }
             decoder.noteDamage()
             if c.currentIndex == before {
-                if (try? c.decodeNil()) != true { _ = try? c.decode(JSONValue.self) }
+                if (try? c.decodeNil()) != true { _ = try? c.decode(SkippedJSON.self) }
             }
             if c.currentIndex == before { break }
         }
@@ -327,6 +327,10 @@ struct LossyArray<Element: Decodable>: Decodable {
                     // nothing worth keeping
                 } else if let raw = try? c.decode(JSONValue.self) {
                     unreadable.append(raw)
+                } else {
+                    // Not even that (a number too big to hold, say): only
+                    // this one is lost, not every one after it.
+                    _ = try? c.decode(SkippedJSON.self)
                 }
             }
             if c.currentIndex == before { // can't move on; stop rather than spin
@@ -335,6 +339,11 @@ struct LossyArray<Element: Decodable>: Decodable {
             }
         }
     }
+}
+
+/// Steps over any JSON value without looking at it.
+private struct SkippedJSON: Decodable {
+    init(from decoder: Decoder) throws {}
 }
 
 /// Any JSON value, so entries this version can't read can be kept verbatim.
