@@ -766,8 +766,8 @@ final class LiveShareService: ObservableObject {
             guard isPaired(with: pin), !Task.isCancelled else { return }
             let hello = try await connection.request([
                 "type": "hello", "protocol": Self.protocolVersion, "token": token,
-                "noteId": snapshot.noteID.uuidString, "title": snapshot.title,
-                "sessionId": job.session.id, "sessionTitle": job.session.title,
+                "noteId": snapshot.noteID.uuidString, "title": Self.sentTitle(snapshot.title),
+                "sessionId": job.session.id, "sessionTitle": Self.sentTitle(job.session.title),
                 "sessionProvider": job.session.provider.rawValue,
             ], timeout: 10)
             guard isPaired(with: pin), !Task.isCancelled else { return }
@@ -941,11 +941,15 @@ final class LiveShareService: ObservableObject {
         leavingPage = (key, page, Task { [weak self] in await self?.render(page, of: snapshot) })
     }
 
+    /// A title as it's sent. The Mac takes only a 4 KB greeting from a connection it
+    /// doesn't know yet, and both titles are in it. It keeps 200 characters at most.
+    private static func sentTitle(_ title: String) -> String { title.clipped(bytes: 600) }
+
     private func commit(_ job: Job, state: LiveState, over connection: LiveConnection) async throws {
         let snapshot = job.snapshot
         let reply = try await connection.request([
-            "type": "commit", "title": snapshot.title,
-            "sessionId": job.session.id, "sessionTitle": job.session.title,
+            "type": "commit", "title": Self.sentTitle(snapshot.title),
+            "sessionId": job.session.id, "sessionTitle": Self.sentTitle(job.session.title),
             "sessionProvider": job.session.provider.rawValue,
             "pageCount": snapshot.pageCount, "currentPage": snapshot.currentPage,
             "paperStyle": snapshot.style.rawValue, "state": state.rawValue,
