@@ -117,11 +117,84 @@ final class TypingSaver {
     }
 }
 
+/// What ⌘Z and the undo gestures act on while a box or sticky is edited: the
+/// text view's own typing first, then the note's steps.
+///
+/// Keystrokes stay off the note's undo manager, where they would outlive the
+/// editing session and later rewrite a text view the model no longer matches;
+/// the overlay reports the session as one step instead. Once that step is on
+/// the note's stack the overlay calls `forgetTyping()`, so the same typing is
+/// never undone twice and the next ⌘Z takes back the note's latest step.
+final class EditingUndoManager: UndoManager {
+    /// Where the text view registers its typing.
+    fileprivate weak var typing: UndoManager?
+    /// The note's undo manager.
+    var note: () -> UndoManager? = { nil }
+
+    fileprivate func forgetTyping() {
+        removeAllActions()
+        typing?.removeAllActions()
+    }
+
+    override var canUndo: Bool {
+        super.canUndo || typing?.canUndo == true || note()?.canUndo == true
+    }
+
+    override var canRedo: Bool {
+        super.canRedo || typing?.canRedo == true || note()?.canRedo == true
+    }
+
+    override func undo() {
+        if super.canUndo {
+            super.undo()
+        } else if let typing, typing.canUndo {
+            typing.undo()
+        } else {
+            note()?.undo()
+        }
+    }
+
+    override func redo() {
+        if super.canRedo {
+            super.redo()
+        } else if let typing, typing.canRedo {
+            typing.redo()
+        } else {
+            note()?.redo()
+        }
+    }
+}
+
+/// The title field of a sticky.
+final class OverlayTextField: UITextField {
+    let editingUndo = EditingUndoManager()
+    override var undoManager: UndoManager? {
+        editingUndo.typing = super.undoManager
+        return editingUndo
+    }
+
+    func forgetTyping() {
+        editingUndo.typing = super.undoManager  // nothing may have asked for it yet
+        editingUndo.forgetTyping()
+    }
+}
+
 /// The text view of a text box or sticky, which is made as tall as its text.
 /// While typing, UITextView scrolls to the caret before the box has grown;
 /// this scrolls it back, so the text sits where exports draw it. Only text
 /// longer than a page scrolls, while it is edited.
 final class OverlayTextView: UITextView {
+    let editingUndo = EditingUndoManager()
+    override var undoManager: UndoManager? {
+        editingUndo.typing = super.undoManager
+        return editingUndo
+    }
+
+    func forgetTyping() {
+        editingUndo.typing = super.undoManager  // nothing may have asked for it yet
+        editingUndo.forgetTyping()
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         if contentOffset.y != 0, contentSize.height <= bounds.height + 0.5 { contentOffset.y = 0 }

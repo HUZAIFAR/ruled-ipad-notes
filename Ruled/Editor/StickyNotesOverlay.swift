@@ -47,6 +47,7 @@ final class StickyNotesOverlay: UIView {
     /// so each step's "before" is the previous step's "after".
     func commitPendingUndoStep() {
         flushPendingChanges()
+        views.values.first { $0.isEditingText }?.forgetTypingUndo()
         guard let before = textSessionBefore else { return }
         textSessionBefore = views.values.contains { $0.isEditingText } ? notes : nil
         guard before != notes else { return }
@@ -284,6 +285,7 @@ final class StickyNotesOverlay: UIView {
                 existing.configure(with: note)
             } else {
                 let v = StickyNoteView(note: note)
+                v.setNoteUndoManager { [weak self] in self?.host.undoManager }
                 v.onToggleCollapse = { [weak self] id in self?.toggleCollapse(id) }
                 v.onTextChange = { [weak self] id, title, text in self?.updateText(id, title: title, text: text) }
                 v.onColorChange = { [weak self] id, color in self?.updateColor(id, color: color) }
@@ -469,7 +471,7 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
     var onEndEditing: ((UUID) -> Void)?
 
     private let headerView = UIView()
-    private let titleField = UITextField()
+    private let titleField = OverlayTextField()
     private let moreButton = UIButton(type: .system)
     private let collapseButton = UIButton(type: .system)
     private let bodyView = OverlayTextView()
@@ -724,11 +726,19 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
 
     var isEditingText: Bool { bodyView.isFirstResponder || titleField.isFirstResponder }
 
-    /// Typing undo stays inside this note while it's edited (see TextBoxView):
-    /// keystrokes don't land on the note's undo manager, where they'd outlive
-    /// the editing session; the overlay reports the session as one step.
+    /// Keeps typing off the note's undo manager (see TextBoxView).
     private let typingUndoManager = UndoManager()
     override var undoManager: UndoManager? { typingUndoManager }
+
+    func setNoteUndoManager(_ note: @escaping () -> UndoManager?) {
+        titleField.editingUndo.note = note
+        bodyView.editingUndo.note = note
+    }
+
+    func forgetTypingUndo() {
+        titleField.forgetTyping()
+        bodyView.forgetTyping()
+    }
 
     func scribbleInteraction(_ interaction: UIScribbleInteraction, shouldBeginAt location: CGPoint) -> Bool {
         isEditingText
@@ -790,13 +800,13 @@ private final class StickyNoteView: UIView, UITextViewDelegate, UITextFieldDeleg
     }
 
     func textViewDidEndEditing(_ textView: UITextView) {
-        if !titleField.isFirstResponder { typingUndoManager.removeAllActions() }
+        if !titleField.isFirstResponder { forgetTypingUndo() }
         textView.contentOffset = .zero  // text longer than a page rests at its top, as exported
         onEndEditing?(note.id)
     }
 
     func textFieldDidEndEditing(_ textField: UITextField) {
-        if !bodyView.isFirstResponder { typingUndoManager.removeAllActions() }
+        if !bodyView.isFirstResponder { forgetTypingUndo() }
         onEndEditing?(note.id)
     }
 

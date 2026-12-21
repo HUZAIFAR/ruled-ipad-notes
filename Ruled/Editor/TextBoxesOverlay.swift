@@ -61,6 +61,7 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
     /// step's "after"; otherwise an undo during editing discards the session.
     func commitPendingUndoStep() {
         flushPendingChanges()
+        if let id = activeID { views[id]?.forgetTypingUndo() }
         guard let current = session else { return }
         session = activeID == nil ? nil : (boxes, "Edit Text Box")
         guard current.before != boxes else { return }
@@ -410,6 +411,7 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
             } else {
                 let v = TextBoxView(box: box)
                 v.onActivate = { [weak self] id in self?.activate(id) }
+                v.noteUndoManager = { [weak self] in self?.host.undoManager }
                 v.onStyle = { [weak self] id, change in self?.style(id, change) }
                 v.onTextChange = { [weak self] id, text in self?.updateText(id, text: text) }
                 v.onEndEditing = { [weak self] _ in
@@ -752,13 +754,20 @@ private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteracti
     var isEditingText: Bool { textView.isFirstResponder }
     var currentText: String { textView.text ?? "" }
 
-    /// Typing undo stays inside this box (shortcut bar, three-finger swipe,
-    /// ⌘Z while editing). Without this the text view registers keystrokes on
-    /// the note's undo manager, where they would outlive the editing session
-    /// and later rewrite a text view the model no longer matches; the overlay
-    /// reports the whole session as one undoable step instead.
+    /// Keeps typing off the note's undo manager on systems where the text view
+    /// takes its undo manager from the views around it (EditingUndoManager).
     private let typingUndoManager = UndoManager()
     override var undoManager: UndoManager? { typingUndoManager }
+
+    /// The note's undo manager, for ⌘Z once there is no typing to undo.
+    var noteUndoManager: () -> UndoManager? {
+        get { textView.editingUndo.note }
+        set { textView.editingUndo.note = newValue }
+    }
+
+    func forgetTypingUndo() {
+        textView.forgetTyping()
+    }
 
     /// The caret's line in `container` coordinates (the whole box if unknown).
     func caretRect(in container: UIView) -> CGRect {
@@ -886,7 +895,7 @@ private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteracti
     }
 
     func textViewDidEndEditing(_ textView: UITextView) {
-        typingUndoManager.removeAllActions()
+        forgetTypingUndo()
         applyStyleIfNeeded()
         textView.contentOffset = .zero  // text longer than a page rests at its top, as exported
         onEndEditing?(box.id)
