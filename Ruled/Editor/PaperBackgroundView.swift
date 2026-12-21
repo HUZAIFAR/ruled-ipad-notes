@@ -432,15 +432,16 @@ final class PaperBackgroundView: UIView {
     }
 
     /// Scale of the paper bitmap: exactly the pixels per point the screen
-    /// needs, up to what it needs at the fitted zoom and `maxBaseScale`
-    /// (detail bitmaps take over above that). Paper takes milliseconds to
+    /// needs, up to what it needs at the fitted zoom or `baseScale`, whichever
+    /// is more, and `maxBaseScale` (detail bitmaps take over a little above
+    /// `baseScale`). Paper takes milliseconds to
     /// draw, and a bitmap from `baseLadder` was stretched up to 10%, which
     /// blurred the rules at the fitted zoom (2× for the 2.13 an 11-inch
     /// iPad Pro needs in portrait). A new one is only rendered once the
     /// view is still (see `planRenders`), not for every frame of a pinch.
     private func paperScale() -> CGFloat {
         let fit = bounds.width / PageLayout.canvasWidth
-        return min(zoomScale * screenScale, fit * screenScale, Self.maxBaseScale)
+        return min(zoomScale * screenScale, max(fit * screenScale, baseScale()), Self.maxBaseScale)
     }
 
     /// Scale for detail bitmaps, or nil while the page bitmaps are sharp enough.
