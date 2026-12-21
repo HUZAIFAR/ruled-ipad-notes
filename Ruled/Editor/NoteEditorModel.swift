@@ -463,6 +463,7 @@ final class NoteEditorModel: ObservableObject {
         toastToken &+= 1
         let token = toastToken
         statusToast = message
+        UIAccessibility.post(notification: .announcement, argument: message)
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
             if self?.toastToken == token { self?.statusToast = nil }
         }

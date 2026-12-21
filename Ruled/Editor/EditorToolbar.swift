@@ -1,5 +1,10 @@
 import SwiftUI
 
+extension Color {
+    /// Marks hidden layers: an orange dark enough for white text on it.
+    static let hiddenLayers = Color(red: 0.72, green: 0.34, blue: 0)
+}
+
 struct EditorToolbar: View {
     @ObservedObject var model: NoteEditorModel
     @ObservedObject var audio: AudioNotesController
@@ -454,7 +459,7 @@ struct EditorToolbar: View {
                     .frame(width: 34, height: 32)
                     .background(
                         RoundedRectangle(cornerRadius: 8)
-                            .fill(anyHidden ? Color.orange : Color.clear)
+                            .fill(anyHidden ? Color.hiddenLayers : Color.clear)
                     )
                     .frame(width: tight ? 36 : 44, height: 44)
                     .contentShape(Rectangle())
@@ -747,6 +752,15 @@ struct EditorToolbar: View {
                 }
         }
         .accessibilityLabel("More tools and options")
+        .accessibilityValue(menuBadges)
+    }
+
+    /// What the badges on the ••• button show, for VoiceOver.
+    private var menuBadges: String {
+        var badges: [String] = []
+        if audio.isRecording { badges.append(audio.isPaused ? "Recording paused" : "Recording") }
+        if model.rulerActive && model.tool != .pen && model.tool != .highlighter { badges.append("Ruler on") }
+        return badges.joined(separator: ", ")
     }
 
     // MARK: Pieces

@@ -4,6 +4,7 @@ struct NoteEditorView: View {
     @StateObject private var model: NoteEditorModel
     @StateObject private var audio: AudioNotesController
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var renaming = false
     @State private var renameText = ""
     @State private var confirmDeletePage = false
@@ -135,22 +136,24 @@ struct NoteEditorView: View {
                 VStack(spacing: 10) {
                     if let toast = model.statusToast {
                         Text(toast)
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.footnote.weight(.semibold))
+                            .multilineTextAlignment(.center)
                             .foregroundStyle(.white)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 7)
-                            .background(Capsule().fill(Color.black.opacity(0.75)))
-                            .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                            .background(RoundedRectangle(cornerRadius: 16).fill(Color.black.opacity(0.75)))
+                            .frame(maxWidth: 440)
+                            .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.94)))
                             .allowsHitTesting(false)
                     }
 
                     if audio.showsStatusPill {
                         AudioStatusPill(audio: audio) { showAudio = true }
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                            .transition(pillTransition)
                     }
 
                     if model.isAnyLayerHidden {
-                        pill("\(model.hiddenLayersTitle) · Show", symbol: "eye.slash.fill", color: .orange) {
+                        pill("\(model.hiddenLayersTitle) · Show", symbol: "eye.slash.fill", color: .hiddenLayers) {
                             model.showAllLayers()
                         }
                     }
@@ -159,7 +162,7 @@ struct NoteEditorView: View {
                         pill(mode.title, symbol: "checkmark.circle.fill", color: .accentColor, action: mode.leave)
                     } else if showPageBadge && !model.isAnyLayerHidden {
                         Text("\(model.currentPage) / \(model.pageCount)")
-                            .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                            .font(.footnote.weight(.semibold).monospacedDigit())
                             .foregroundStyle(.white)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
@@ -168,7 +171,9 @@ struct NoteEditorView: View {
                             .allowsHitTesting(false)
                     }
                 }
+                .padding(.horizontal, 16)
                 .padding(.bottom, 18)
+                .dynamicTypeSize(...DynamicTypeSize.accessibility2)
                 .animation(.easeInOut(duration: 0.18), value: model.statusToast)
                 .animation(.easeInOut(duration: 0.18), value: model.isAnyLayerHidden)
                 .animation(.easeInOut(duration: 0.18), value: model.tool)
@@ -242,7 +247,7 @@ struct NoteEditorView: View {
             withAnimation(.easeInOut(duration: 0.16)) { action() }
         } label: {
             Label(title, systemImage: symbol)
-                .font(.system(size: 13.5, weight: .semibold))
+                .font(.footnote.weight(.semibold))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
@@ -250,7 +255,11 @@ struct NoteEditorView: View {
                 .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
         }
         .buttonStyle(.plain)
-        .transition(.move(edge: .bottom).combined(with: .opacity))
+        .transition(pillTransition)
+    }
+
+    private var pillTransition: AnyTransition {
+        reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity)
     }
 
     // MARK: Alerts the editor raises
