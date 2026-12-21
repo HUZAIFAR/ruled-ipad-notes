@@ -75,7 +75,7 @@ final class LibraryExporter: ObservableObject {
                                              incomplete: export.incomplete)
                     do {
                         try cancellation.check()
-                        return (format == .zip ? try NoteExporter.zip(export.url) : export.url, notice)
+                        return (format == .zip ? try NoteExporter.zip(export.url, cancellation: cancellation) : export.url, notice)
                     } catch {
                         NoteExporter.discard([export.url]) // cancelled, or no room for the ZIP
                         throw error

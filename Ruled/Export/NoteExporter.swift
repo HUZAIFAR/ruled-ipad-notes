@@ -649,8 +649,17 @@ enum NoteExporter {
         return result
     }
 
-    static func zip(_ folder: URL) throws -> URL {
+    static func zip(_ folder: URL, cancellation: ExportCancellation? = nil) throws -> URL {
         let destination = folder.deletingLastPathComponent().appendingPathComponent(folder.lastPathComponent + ".zip")
+        do {
+            try ZipWriter.write(folder, to: destination, checkCancelled: { try cancellation?.check() })
+            try? FileManager.default.removeItem(at: folder) // free duplicate disk space once zipped
+            return destination
+        } catch is ZipWriter.TooBig {
+            // The system's ZIP goes past 4 GB.
+        } catch {
+            throw isOutOfSpace(error) ? OutOfSpace() : error
+        }
         var coordinatorError: NSError?
         var copyError: Error?
         NSFileCoordinator().coordinate(readingItemAt: folder, options: [.forUploading], error: &coordinatorError) { zipped in
