@@ -211,6 +211,14 @@ final class PaperBackgroundView: UIView {
         return .paper
     }
 
+    /// Whether a page should show a PDF page that can't be had: the PDF file is
+    /// gone or damaged, or doesn't have that page.
+    private func isMissing(page: Int) -> Bool {
+        guard let map = pdfPageMap, page >= 0, page < map.count, let pdfPageIndex = map[page] else { return false }
+        guard let pdfBackdrop else { return true }
+        return pdfPageIndex < 0 || pdfPageIndex >= pdfBackdrop.pageCount || pdfBackdrop.isUnavailable(pdfPageIndex)
+    }
+
     /// Positions a layer set over each visible page and gives it the best
     /// bitmap there is. Cheap enough for every scroll frame: frames change,
     /// bitmaps only when a page comes on screen or a sharper one is ready.
@@ -265,6 +273,7 @@ final class PaperBackgroundView: UIView {
                 changed = slot.show(paper ?? nil, key: nil, background: paperColor.uiColor.cgColor)
             }
             if changed { contentChanges += 1 }
+            slot.showMissing(isMissing(page: page), zoomScale: z, screenScale: screenScale)
         }
         planRenders(visible: visible)
 
@@ -331,6 +340,8 @@ final class PaperBackgroundView: UIView {
         private(set) var imageKey: String?
         private var background: CGColor?
         private(set) var detailSpec: DetailSpec?
+        /// Says that the page's PDF can't be shown (see `showMissing`).
+        private var missing: CATextLayer?
 
         private static let noActions: [String: CAAction] = [
             "position": NSNull(), "bounds": NSNull(), "frame": NSNull(), "contents": NSNull(),
@@ -379,6 +390,32 @@ final class PaperBackgroundView: UIView {
             return true
         }
 
+        /// Shows or hides a line of text saying the PDF page can't be opened,
+        /// so a blank page isn't taken for lost work. It scales with the page.
+        func showMissing(_ show: Bool, zoomScale z: CGFloat, screenScale: CGFloat) {
+            guard show else {
+                missing?.removeFromSuperlayer()
+                missing = nil
+                return
+            }
+            let text = missing ?? CATextLayer()
+            if missing == nil {
+                text.actions = PageSlot.noActions.merging(["transform": NSNull(), "contentsScale": NSNull()]) { a, _ in a }
+                text.string = "This page of the PDF can’t be opened.\nYour writing on it is safe."
+                text.font = UIFont.systemFont(ofSize: 24, weight: .medium)
+                text.fontSize = 24
+                text.foregroundColor = UIColor(white: 0.45, alpha: 1).cgColor
+                text.alignmentMode = .center
+                text.isWrapped = true
+                text.bounds = CGRect(x: 0, y: 0, width: PageLayout.pageSize.width - 80, height: 64)
+                page.addSublayer(text)
+                missing = text
+            }
+            text.contentsScale = min(4, max(1, (z * screenScale).rounded(.up)))
+            text.setAffineTransform(CGAffineTransform(scaleX: z, y: z))
+            text.position = CGPoint(x: page.bounds.midX, y: page.bounds.height * 0.12)
+        }
+
         func showDetail(_ image: CGImage, spec: DetailSpec) {
             detailSpec = spec
             detail.contents = image
@@ -406,6 +443,7 @@ final class PaperBackgroundView: UIView {
             imageKey = nil
             page.contents = nil
             clearDetail()
+            showMissing(false, zoomScale: 1, screenScale: 1)
         }
 
         private func setHidden(_ hidden: Bool) {
