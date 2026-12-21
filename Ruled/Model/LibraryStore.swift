@@ -1501,6 +1501,15 @@ final class LibraryStore: ObservableObject {
         layerState.withLock { Set(($0.unreadable[id] ?? [:]).keys) }
     }
 
+    /// The unreadable layers of a note of which no copy could be kept: saving
+    /// over them can't be allowed (see `allowSavingOverUnreadableLayer`), so
+    /// they stay read-only. Safe from any thread.
+    func unreadableLayersWithoutCopy(for id: UUID) -> Set<NoteLayer> {
+        layerState.withLock { state in
+            Set((state.unreadable[id] ?? [:]).filter { !$0.value }.keys)
+        }
+    }
+
     /// Lets an unreadable layer be saved again, for when the user chooses to
     /// start that part of the note over. Only allowed when a copy of the
     /// unreadable file was kept; returns whether saving is now allowed.

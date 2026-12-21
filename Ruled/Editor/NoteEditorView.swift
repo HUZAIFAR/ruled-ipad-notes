@@ -13,21 +13,82 @@ struct NoteEditorView: View {
     @State private var hideBadgeWork: DispatchWorkItem?
     @State private var unreadableAnswered = false
     @State private var holdingAlerts = false
+    /// Parts that Start Fresh couldn't open for saving, to say so.
+    @State private var stillReadOnly: Set<NoteLayer>?
 
     private var unreadableTitle: String {
         model.unreadableLayers.contains(.drawing) ? "This note’s handwriting couldn’t be read"
                                                   : "Part of this note couldn’t be read"
     }
 
+    private static func list(_ layers: Set<NoteLayer>) -> String {
+        ListFormatter.localizedString(byJoining: NoteLayer.allCases.filter(layers.contains).map(\.label))
+    }
+
+    /// Unreadable parts of which no copy could be kept: Start Fresh can't
+    /// open them for saving, so they stay read-only.
+    private var unreadableWithoutCopy: Set<NoteLayer> {
+        model.store.unreadableLayersWithoutCopy(for: model.noteID).intersection(model.unreadableLayers)
+    }
+
+    /// Unreadable parts of which some items could be read, and are shown.
+    /// (Only a file read in part without a copy kept stays unreadable.)
+    private var partlyReadLayers: Set<NoteLayer> {
+        var shown: Set<NoteLayer> = []
+        if !model.initialStickies.isEmpty { shown.insert(.stickies) }
+        if !model.initialTextBoxes.isEmpty { shown.insert(.textBoxes) }
+        if !model.initialImages.isEmpty { shown.insert(.images) }
+        if !model.initialTapes.isEmpty { shown.insert(.tapes) }
+        return shown.intersection(model.unreadableLayers)
+    }
+
+    /// Whether Start Fresh is offered: the handwriting, if unreadable, has a
+    /// copy (without one the note can only be closed); otherwise some
+    /// unreadable part has one.
+    private var canStartFresh: Bool {
+        let noCopy = unreadableWithoutCopy
+        if model.unreadableLayers.contains(.drawing) { return !noCopy.contains(.drawing) }
+        return !model.unreadableLayers.subtracting(noCopy).isEmpty
+    }
+
     private var unreadableMessage: String {
-        let parts = NoteLayer.allCases.filter(model.unreadableLayers.contains).map(\.label)
-        let list = ListFormatter.localizedString(byJoining: parts)
-        if model.unreadableLayers.contains(.drawing) {
-            return "Ruled couldn’t read this note’s \(list), so it isn’t shown, and a copy of the file was kept. "
-                + "Start Fresh lets you write in this note again (the copy stays beside it); anything written before is not shown."
+        let layers = model.unreadableLayers
+        let noCopy = unreadableWithoutCopy
+        if layers.contains(.drawing) {
+            let list = Self.list(layers)
+            guard noCopy.contains(.drawing) else {
+                return "Ruled couldn’t read this note’s \(list), so it isn’t shown, and a copy of the file was kept. "
+                    + "Start Fresh lets you write in this note again (the copy stays beside it); anything written before is not shown."
+            }
+            return "Ruled couldn’t read this note’s \(list), so it isn’t shown, and no copy of the file could be kept, "
+                + "so the file is left as it is and the note can’t be written in. Close it and try again later."
         }
-        return "Ruled couldn’t read this note’s \(list), so they aren’t shown, and a copy was kept. "
-            + "Leave As Is keeps the file untouched (new ones you add won’t be saved). Start Fresh lets you add and save new ones."
+        let partial = partlyReadLayers
+        let whole = layers.subtracting(partial)
+        let withCopy = layers.subtracting(noCopy)
+        var sentences: [String] = []
+        if !whole.isEmpty {
+            sentences.append("Ruled couldn’t read this note’s \(Self.list(whole)), so they aren’t shown.")
+        }
+        if !partial.isEmpty {
+            sentences.append("Some of this note’s \(Self.list(partial)) couldn’t be read; the rest are shown.")
+        }
+        if !withCopy.isEmpty {
+            sentences.append(withCopy.count == 1 ? "A copy of the \(Self.list(withCopy)) file was kept."
+                                                 : "Copies of the \(Self.list(withCopy)) files were kept.")
+        }
+        if !noCopy.isEmpty {
+            sentences.append((noCopy.count == 1
+                ? "No copy of the \(Self.list(noCopy)) file could be kept, so it is left as it is: "
+                : "No copies of the \(Self.list(noCopy)) files could be kept, so they are left as they are: ")
+                + "changes to them, and new ones you add, won’t be saved.")
+        }
+        if !withCopy.isEmpty {
+            sentences.append(noCopy.isEmpty
+                ? "Leave As Is keeps the file untouched (new ones you add won’t be saved). Start Fresh lets you add and save new ones."
+                : "Leave As Is keeps every file untouched. Start Fresh lets you add and save new \(Self.list(withCopy)).")
+        }
+        return sentences.joined(separator: " ")
     }
 
     init(note: NoteMeta, store: LibraryStore) {
@@ -193,11 +254,14 @@ struct NoteEditorView: View {
         /// saved over; for handwriting, writing would otherwise be silently
         /// lost, so the only choices are to leave or start fresh.
         case unreadable
+        /// Start Fresh left these parts read-only: no copy of them was kept.
+        case stillReadOnly(Set<NoteLayer>)
         case saveFailure(LibraryStore.SaveFailure)
     }
 
     fileprivate var editorAlert: EditorAlert? {
         if !model.unreadableLayers.isEmpty && !unreadableAnswered { return .unreadable }
+        if let layers = stillReadOnly { return .stillReadOnly(layers) }
         if let failure = model.saveFailure { return .saveFailure(failure) }
         return nil
     }
@@ -220,6 +284,7 @@ struct NoteEditorView: View {
     private func alertTitle(_ alert: EditorAlert) -> String {
         switch alert {
         case .unreadable: return unreadableTitle
+        case .stillReadOnly: return "Part of this note stays read-only"
         case .saveFailure: return "Couldn’t save"
         }
     }
@@ -228,6 +293,9 @@ struct NoteEditorView: View {
         switch alert {
         case .unreadable:
             return unreadableMessage
+        case .stillReadOnly(let layers):
+            return "No copy of this note’s \(Self.list(layers)) could be kept, so they can’t be started fresh: "
+                + "changes to them, and new ones you add, won’t be saved."
         case .saveFailure(let failure):
             return failure.description
                 + " Your changes are still here, and Ruled keeps trying to save them while this note is open."
@@ -244,14 +312,26 @@ struct NoteEditorView: View {
                     close()
                 }
             } else {
-                Button("Leave As Is", role: .cancel) {
+                Button(canStartFresh ? "Leave As Is" : "OK", role: .cancel) {
                     settleAlert { unreadableAnswered = true }
                 }
             }
-            Button("Start Fresh") {
-                settleAlert { unreadableAnswered = true }
-                let kept = model.startFresh(model.unreadableLayers)
-                if kept.contains(.drawing) { close() }
+            if canStartFresh {
+                Button("Start Fresh") {
+                    settleAlert {
+                        unreadableAnswered = true
+                        let kept = model.startFresh(model.unreadableLayers)
+                        if kept.contains(.drawing) {
+                            close()
+                        } else if !kept.isEmpty {
+                            stillReadOnly = kept
+                        }
+                    }
+                }
+            }
+        case .stillReadOnly:
+            Button("OK", role: .cancel) {
+                settleAlert { stillReadOnly = nil }
             }
         case .saveFailure:
             Button("OK", role: .cancel) {
