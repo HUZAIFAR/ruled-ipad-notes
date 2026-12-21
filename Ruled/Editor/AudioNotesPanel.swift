@@ -1065,7 +1065,7 @@ struct AudioNotesPanel: View {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(rec.title)
                                             .font(.subheadline.weight(.medium))
-                                            .lineLimit(1)
+                                            .lineLimit(2)
                                         Group {
                                             if inProgress {
                                                 Text(audio.isPaused ? "Paused" : "Recording now…")
