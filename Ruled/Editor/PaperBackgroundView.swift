@@ -485,7 +485,10 @@ final class PaperBackgroundView: UIView {
         if let last = lastPaper, last.style == style, last.color == paperColor {
             return last.image
         }
-        guard let image = Self.renderPaper(style: style, color: paperColor, scale: scale, lineWidth: paperLineWidth()) else {
+        // Tried once (until memory is freed), not on every scroll frame.
+        guard !renderQueue.hasFailed(key),
+              let image = Self.renderPaper(style: style, color: paperColor, scale: scale, lineWidth: paperLineWidth()) else {
+            renderQueue.markFailed(key)
             return nil
         }
         renderQueue.cache.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
@@ -561,7 +564,8 @@ final class PaperBackgroundView: UIView {
 
         let backdrop = pdfBackdrop
         func sharpJob(_ pdfPageIndex: Int, capped: Bool = true, lane: PageRenderQueue.Lane = .full) -> PageRenderQueue.Job? {
-            guard let backdrop, pdfPageIndex >= 0, pdfPageIndex < backdrop.pageCount else { return nil }
+            guard let backdrop, pdfPageIndex >= 0, pdfPageIndex < backdrop.pageCount,
+                  !backdrop.isUnavailable(pdfPageIndex) else { return nil }
             let affordable = capped ? backdrop.affordableScale(for: pdfPageIndex, desired: bucket) : bucket
             let scale = Self.scaleLadder.first { $0 <= affordable } ?? PDFBackdrop.previewScale
             guard !hasSharpImage(for: pdfPageIndex, scale: scale) else { return nil }
@@ -581,12 +585,13 @@ final class PaperBackgroundView: UIView {
                 var waitForPreview = false
                 if bestImage(for: pdfPageIndex, scale: bucket) == nil {
                     let scale = PDFBackdrop.previewScale
-                    previews.append(PageRenderQueue.Job(key: Self.key(pdfPageIndex, scale), lane: .preview) { [weak backdrop] in
+                    let key = Self.key(pdfPageIndex, scale)
+                    previews.append(PageRenderQueue.Job(key: key, lane: .preview) { [weak backdrop] in
                         backdrop?.renderBitmap(pdfPageIndex: pdfPageIndex, scale: scale, lane: .preview)
                     })
                     // The preview (milliseconds for ordinary pages) shows
                     // whether the page is heavy before its sharp render starts.
-                    waitForPreview = backdrop.renderCost(of: pdfPageIndex) == nil
+                    waitForPreview = backdrop.renderCost(of: pdfPageIndex) == nil && !renderQueue.hasFailed(key)
                 }
                 let shownAt = since[page] ?? now
                 if waitForPreview {

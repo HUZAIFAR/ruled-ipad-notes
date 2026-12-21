@@ -59,6 +59,15 @@ final class PDFBackdrop {
     private let handles = PageRenderQueue.Lane.allCases.map { _ in DocumentHandle() }
     /// Measured whole-page render cost per page, in milliseconds per megapixel.
     private var costs: [Int: Double] = [:]
+    /// Pages the PDF lists but doesn't have (its page tree counts more
+    /// pages than it holds), and whether the file couldn't be opened again
+    /// (moved, deleted or damaged since). Both are forgotten when the
+    /// documents are closed (memory warning, background), so the next
+    /// render tries again; until then nothing is rendered for them, and an
+    /// unreadable file isn't reopened for every job (a damaged file took 2 s
+    /// per attempt).
+    private var missingPages = Set<Int>()
+    private var openFailed = false
     private let costLock = NSLock()
 
     init?(url: URL) {
@@ -88,7 +97,7 @@ final class PDFBackdrop {
     func renderBitmap(pdfPageIndex: Int, scale: CGFloat,
                       region: CGRect = CGRect(origin: .zero, size: PageLayout.pageSize),
                       lane: PageRenderQueue.Lane) -> CGImage? {
-        guard pdfPageIndex >= 0, pdfPageIndex < pageCount else { return nil }
+        guard pdfPageIndex >= 0, pdfPageIndex < pageCount, !isUnavailable(pdfPageIndex) else { return nil }
         let handle = handles[lane.rawValue]
         handle.lock.lock()
         defer { handle.lock.unlock() }
@@ -99,10 +108,21 @@ final class PDFBackdrop {
         if handle.document == nil {
             handle.document = CGPDFDocument(url as CFURL)
             handle.rendersSinceOpen = 0
+            if handle.document == nil {
+                costLock.lock()
+                openFailed = true
+                costLock.unlock()
+                return nil
+            }
         }
         handle.rendersSinceOpen += 1
         handle.lastPage = pdfPageIndex
-        guard let page = handle.document?.page(at: pdfPageIndex + 1) else { return nil }
+        guard let page = handle.document?.page(at: pdfPageIndex + 1) else {
+            costLock.lock()
+            missingPages.insert(pdfPageIndex)
+            costLock.unlock()
+            return nil
+        }
         let start = CACurrentMediaTime()
         let image = PageBitmap.render(region: region, scale: scale) { ctx in
             Self.draw(page, in: ctx, target: CGRect(origin: .zero, size: PageLayout.pageSize))
@@ -128,6 +148,14 @@ final class PDFBackdrop {
         return costs[pdfPageIndex]
     }
 
+    /// Whether the page can't be rendered for now: the PDF doesn't have it,
+    /// or the file couldn't be opened again (see `missingPages`).
+    func isUnavailable(_ pdfPageIndex: Int) -> Bool {
+        costLock.lock()
+        defer { costLock.unlock() }
+        return openFailed || missingPages.contains(pdfPageIndex)
+    }
+
     func isHeavy(_ pdfPageIndex: Int) -> Bool {
         (renderCost(of: pdfPageIndex) ?? 0) > Self.heavyCostPerMegapixel
     }
@@ -142,17 +170,22 @@ final class PDFBackdrop {
     }
 
     /// Releases the documents (and with them every image they decoded); the
-    /// next render reopens them.
+    /// next render reopens them, and tries pages that failed again.
     @objc func closeDocuments() {
         // Off the main thread: a lane in the middle of a render keeps its
         // document until that render finishes.
         let handles = handles
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             for handle in handles {
                 handle.lock.lock()
                 handle.document = nil
                 handle.lock.unlock()
             }
+            guard let self else { return }
+            self.costLock.lock()
+            self.missingPages.removeAll()
+            self.openFailed = false
+            self.costLock.unlock()
         }
     }
 
