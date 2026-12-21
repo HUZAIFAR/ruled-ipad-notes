@@ -264,7 +264,7 @@ struct NoteEditorView: View {
     fileprivate var editorAlert: EditorAlert? {
         if !model.unreadableLayers.isEmpty && !unreadableAnswered { return .unreadable }
         if let layers = stillReadOnly { return .stillReadOnly(layers) }
-        if let failure = model.saveFailure { return .saveFailure(failure) }
+        if let failure = model.saveFailures.first { return .saveFailure(failure) }
         return nil
     }
 
@@ -300,7 +300,7 @@ struct NoteEditorView: View {
                 + "changes to them, and new ones you add, won’t be saved."
         case .saveFailure(let failure):
             return failure.description
-                + " Your changes are still here, and Ruled keeps trying to save them while this note is open."
+                + (failure.isRetried ? " Your changes are still here, and Ruled keeps trying to save them." : "")
         }
     }
 
@@ -337,7 +337,7 @@ struct NoteEditorView: View {
             }
         case .saveFailure:
             Button("OK", role: .cancel) {
-                settleAlert { model.saveFailure = nil }
+                settleAlert { model.saveFailures = Array(model.saveFailures.dropFirst()) }
             }
         }
     }

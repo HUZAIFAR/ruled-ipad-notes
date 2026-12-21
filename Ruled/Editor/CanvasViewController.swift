@@ -31,8 +31,12 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     private var positionRestored = false
     private var isLoading = true
     private var isApplyingInternalChange = false
-    /// What changed since the last save; only those layers are written.
-    private var unsaved: UnsavedLayers = []
+    /// What changed since the last save; only those parts are written.
+    private var unsaved: NoteParts = []
+    /// When the last change among them was made that counts as an edit.
+    private var lastUnsavedEdit: Date?
+    /// Image files that go with the next save, by file name.
+    private var newImageFiles: [String: NoteSave.ImageFile] = [:]
     private var saveWork: DispatchWorkItem?
     private var lastPencilTap = Date.distantPast
     private var lastEdit = Date()
@@ -73,9 +77,9 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             self.tapes = tapes.filter { $0.pageIndex == 0 }
         }
     }
-    /// The first page's overlays as last saved (nil when unknown, as after a
-    /// failed write): the thumbnail is only redrawn when they change.
-    private var thumbnailOverlays: PageZeroOverlays?
+    /// The first page's overlays as last handed to the store: the thumbnail
+    /// is only redrawn when they change.
+    private var thumbnailOverlays: PageZeroOverlays
 
     init(model: NoteEditorModel) {
         self.model = model
@@ -156,6 +160,9 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
         imagesDisplay.frame = view.bounds
         imagesDisplay.setItems(model.initialImages)
+        for item in model.initialImages {
+            if let picture = model.unwrittenPictures[item.fileName] { imagesDisplay.cacheImage(picture, for: item.id) }
+        }
         // Images Live couldn't draw yet were opened: their pages go again.
         imagesDisplay.onFullImagesOpened = { LiveShareService.shared.noteDidChange() }
         view.addSubview(imagesDisplay)
@@ -915,7 +922,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             if tapes != tapeOverlay.strips {
                 tapeOverlay.setStrips(tapes)
                 model.tapeCount = tapes.count
-                markUnsaved(.tapes)
+                markUnsaved(.tapes, edits: false)
             }
         }
         if let bookmarks = edit.bookmarks, bookmarks != model.bookmarkedPages {
@@ -989,9 +996,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         guard strips != lastTapes else { return }
         lastTapes = strips
         model.tapeCount = strips.count
-        // Saves the tape alone, peeling included: no ink write, and the note
-        // isn't marked as modified (it would jump to the top of Recents).
-        markUnsaved(.tapes)
+        // Saves the tape alone, peeling included, which isn't an edit.
+        markUnsaved(.tapes, edits: false)
         LiveShareService.shared.noteDidChange() // a peel re-sends the page
     }
 
@@ -1057,9 +1063,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         if model.imagesHidden { model.imagesHidden = false }
         let id = UUID()
         let fileName = "\(id.uuidString).png"
-        model.store.writePageImageData(image, fileName: fileName, for: model.noteID) { [weak self] saved in
-            if !saved { self?.imageFileFailed(fileName, .picture(image)) }
-        }
+        newImageFiles[fileName] = .picture(image) // written with the list that names it
 
         let z = max(zoomScale, 0.01)
         let centerCanvas = CGPoint(x: canvasView.bounds.midX / z, y: canvasView.bounds.midY / z)
@@ -1423,12 +1427,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                                        let dupID = UUID()
                                        let dupFile = "\(dupID.uuidString).png"
                                        sessionImageFiles.insert(dupFile)
-                                       // A byte copy on the store's queue (after any pending write of
-                                       // the original); the picture is shown until the copy lands.
-                                       let source = img.fileName
-                                       model.store.copyPageImage(from: source, to: dupFile, for: model.noteID) { [weak self] saved in
-                                           if !saved { self?.imageFileFailed(dupFile, .copy(of: source)) }
-                                       }
+                                       // A byte copy, made with the save; the picture is shown until then.
+                                       newImageFiles[dupFile] = .copy(of: img.fileName)
                                        if let picture = sourcePictures[img.id] {
                                            imagesDisplay.cacheImage(picture, for: dupID)
                                        }
@@ -1532,122 +1532,13 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
     // MARK: Saving
 
-    private struct UnsavedLayers: OptionSet {
-        let rawValue: Int
-        /// The ink, page count and PDF page map (and the thumbnail).
-        static let ink = UnsavedLayers(rawValue: 1 << 0)
-        static let stickies = UnsavedLayers(rawValue: 1 << 1)
-        static let textBoxes = UnsavedLayers(rawValue: 1 << 2)
-        static let images = UnsavedLayers(rawValue: 1 << 3)
-        static let tapes = UnsavedLayers(rawValue: 1 << 4)
-    }
-
-    private func markUnsaved(_ layers: UnsavedLayers) {
-        unsaved.formUnion(layers)
+    /// `edits` is false for a change that isn't work on the note itself: it
+    /// is saved, but the note keeps its date (or it would jump to the top of
+    /// Recents).
+    private func markUnsaved(_ parts: NoteParts, edits: Bool = true) {
+        unsaved.formUnion(parts)
+        if edits { lastUnsavedEdit = Date() }
         scheduleSave()
-    }
-
-    // MARK: Failed saves
-    //
-    // A layer whose write fails (disk full, say) is marked unsaved again and
-    // written again after 2, 5, 15 and 30 seconds, then every minute while
-    // the note is open; any other save, closing the note and going to the
-    // background write it too. The alert about it shows once per run of
-    // failures, and a toast says when saving works again.
-
-    /// Layers whose last write failed.
-    private var failingLayers: UnsavedLayers = []
-    /// Failed saves in a row, for the retry delay.
-    private var saveFailureStreak = 0
-    private var saveRetryWork: DispatchWorkItem?
-    private static let saveRetryDelays: [TimeInterval] = [2, 5, 15, 30, 60]
-
-    /// An image file (an inserted picture, or a duplicated page's copy of
-    /// one) whose write failed; it is written with the next save.
-    private enum ImageFile {
-        case picture(UIImage)
-        case copy(of: String)
-    }
-    private var unwrittenImageFiles: [String: ImageFile] = [:]
-
-    private func imageFileFailed(_ fileName: String, _ file: ImageFile) {
-        unwrittenImageFiles[fileName] = file
-        failingLayers.insert(.images)
-        unsaved.insert(.images)
-        scheduleSaveRetry()
-    }
-
-    private func scheduleSaveRetry() {
-        guard saveRetryWork == nil else { return }
-        let delays = Self.saveRetryDelays
-        let delay = delays[min(saveFailureStreak, delays.count - 1)]
-        saveFailureStreak += 1
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.saveRetryWork = nil
-            self.flushSave()
-        }
-        saveRetryWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-    }
-
-    /// Every write of one `flushSave` has finished.
-    private func saveRoundFinished(written: UnsavedLayers, failed: UnsavedLayers) {
-        let wasFailing = saveFailureStreak > 0
-        failingLayers.subtract(written)
-        failingLayers.formUnion(failed)
-        if !unwrittenImageFiles.isEmpty { failingLayers.insert(.images) }
-        if !failed.isEmpty {
-            unsaved.formUnion(failed)
-            thumbnailOverlays = nil // the thumbnail may show what's on disk
-            scheduleSaveRetry()
-            return
-        }
-        guard failingLayers.isEmpty else { return }
-        // Everything that failed has been written since.
-        saveFailureStreak = 0
-        model.saveFailureAlerted = false
-        if unsaved.isEmpty {
-            saveRetryWork?.cancel()
-            saveRetryWork = nil
-        }
-        if wasFailing { model.showToast("Changes saved") }
-    }
-
-    /// Collects the outcome of the writes of one `flushSave`.
-    private final class SaveRound {
-        private var pending = 0
-        private var started = false
-        private var written: UnsavedLayers = []
-        private var failed: UnsavedLayers = []
-        private let finished: (_ written: UnsavedLayers, _ failed: UnsavedLayers) -> Void
-
-        init(finished: @escaping (_ written: UnsavedLayers, _ failed: UnsavedLayers) -> Void) {
-            self.finished = finished
-        }
-
-        /// The completion for one write of `layers` (main thread).
-        func write(_ layers: UnsavedLayers) -> (Bool) -> Void {
-            pending += 1
-            written.formUnion(layers)
-            return { [self] saved in
-                if !saved { failed.formUnion(layers) }
-                pending -= 1
-                finishIfDone()
-            }
-        }
-
-        /// Every write has been started.
-        func seal() {
-            started = true
-            finishIfDone()
-        }
-
-        private func finishIfDone() {
-            guard started, pending == 0 else { return }
-            started = false // reports once
-            finished(written, failed)
-        }
     }
 
     private func scheduleSave() {
@@ -1657,77 +1548,37 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
     }
 
-    /// Writes the layers that changed. The writes run on the store's queue
-    /// with what is on screen now, under a background task so they finish
-    /// when the app is being suspended.
+    /// Hands the parts that changed, as they are on screen now, to the store,
+    /// which writes them off the main thread (under a background task, so
+    /// they finish when the app is being suspended) and keeps trying if it can't.
     @objc func flushSave() {
         savePosition()
         stickyOverlay.flushPendingChanges()
         textOverlay.flushPendingChanges()
         saveWork?.cancel()
         saveWork = nil
-        let layers = unsaved
-        guard !layers.isEmpty else { return }
+        let parts = unsaved
+        guard !parts.isEmpty else { return }
         unsaved = []
 
-        let store = model.store
-        let noteID = model.noteID
-        let background = BackgroundTask(name: "Save note")
-        // A layer whose write fails is marked unsaved again and retried.
-        let round = SaveRound { [weak self] written, failed in
-            self?.saveRoundFinished(written: written, failed: failed)
+        var save = NoteSave()
+        if parts.contains(.ink) { save.drawing = activeDrawing }
+        if !parts.isDisjoint(with: [.ink, .pages]) {
+            save.pages = NotePages(count: model.pageCount, pdfPageMap: model.pdfPageMap, bookmarks: model.bookmarkedPages)
         }
-        if layers.contains(.ink) {
-            // Stickies always go along: the thumbnail shows the first page's.
-            store.saveDrawing(activeDrawing,
-                              pageCount: model.pageCount,
-                              for: noteID,
-                              stickies: stickyOverlay.notes,
-                              pdfPageMap: model.pdfPageMap,
-                              completion: round.write([.ink, .stickies]))
-        } else if layers.contains(.stickies) {
-            store.saveStickies(stickyOverlay.notes, for: noteID, completion: round.write(.stickies))
-        }
-        if layers.contains(.textBoxes) {
-            store.saveTextBoxes(textOverlay.boxes, for: noteID, completion: round.write(.textBoxes))
-        }
-        if layers.contains(.images) {
-            // Image files that failed to write go first: images.json lists them.
-            for (fileName, file) in unwrittenImageFiles {
-                let done = round.write(.images)
-                let finished: (Bool) -> Void = { [weak self] saved in
-                    if saved { self?.unwrittenImageFiles[fileName] = nil }
-                    done(saved)
-                }
-                switch file {
-                case .picture(let image):
-                    store.writePageImageData(image, fileName: fileName, for: noteID, completion: finished)
-                case .copy(let source):
-                    store.copyPageImage(from: source, to: fileName, for: noteID, completion: finished)
-                }
-            }
-            store.savePageImages(imagesDisplay.items, for: noteID, completion: round.write(.images))
-        }
-        if layers.contains(.tapes) {
-            store.saveTapes(tapeOverlay.strips, for: noteID, completion: round.write(.tapes))
-        }
-        round.seal()
+        if parts.contains(.stickies) { save.stickies = stickyOverlay.notes }
+        if parts.contains(.textBoxes) { save.textBoxes = textOverlay.boxes }
+        if parts.contains(.images) { save.images = imagesDisplay.items }
+        if parts.contains(.tapes) { save.tapes = tapeOverlay.strips }
+        save.imageFiles = newImageFiles
+        newImageFiles = [:]
+        save.edited = lastUnsavedEdit
+        lastUnsavedEdit = nil
+        // The library card shows the first page.
         let pageZero = PageZeroOverlays(stickyOverlay.notes, textOverlay.boxes, imagesDisplay.items, tapeOverlay.strips)
-        if !layers.contains(.ink) {
-            // Overlays changed without the ink: the library card and date
-            // still have to follow (a saveDrawing does both itself). The card
-            // shows the first page, and tape alone keeps the date.
-            let touch = !layers.isDisjoint(with: [.stickies, .textBoxes, .images])
-            let redraw = pageZero != thumbnailOverlays
-            if touch || redraw {
-                store.overlaysDidChange(for: noteID, drawing: activeDrawing, touch: touch, redrawThumbnail: redraw)
-            }
-        }
+        if parts.contains(.ink) || pageZero != thumbnailOverlays { save.cardInk = activeDrawing }
         thumbnailOverlays = pageZero
-        DispatchQueue.global(qos: .utility).async {
-            store.waitForPendingWrites()
-            DispatchQueue.main.async { background.end() }
-        }
+        model.store.save(save, for: model.noteID)
     }
 
     // MARK: Scrolling & zooming
@@ -2089,24 +1940,6 @@ final class NoteUndoManager: UndoManager {
     /// Redoes the step `undoStep()` just undid, without `willUndoOrRedo`.
     func redoStep() {
         super.redo()
-    }
-}
-
-// MARK: - Background task
-
-/// Keeps the app running while queued saves finish. Ends once, whether the
-/// work completes or the system runs out of time. Main thread only.
-private final class BackgroundTask {
-    private var id = UIBackgroundTaskIdentifier.invalid
-
-    init(name: String) {
-        id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in self?.end() }
-    }
-
-    func end() {
-        guard id != .invalid else { return }
-        UIApplication.shared.endBackgroundTask(id)
-        id = .invalid
     }
 }
 

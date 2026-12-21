@@ -63,11 +63,19 @@ final class LibraryStore: ObservableObject {
         /// What wasn't saved, e.g. "handwriting" or "library".
         let what: String
         let message: String
+        /// The changes are still held by the store, which keeps trying to
+        /// write them (see `failingParts`).
+        var isRetried = false
 
         var description: String {
             "Ruled couldn’t save the \(what): \(message)"
         }
     }
+
+    /// Parts of notes whose last save failed. Their contents are kept in
+    /// memory, shown when the note is opened again, and written again until
+    /// that works. Main thread.
+    @Published private(set) var failingParts: [UUID: NoteParts] = [:]
 
     let rootURL: URL
     let notesURL: URL
@@ -79,13 +87,17 @@ final class LibraryStore: ObservableObject {
     let audioURL: URL
     let thumbnailsURL: URL
     private var indexURL: URL { rootURL.appendingPathComponent("library.json") }
-    /// Serial queue for every write to the library's files. Reads of note
-    /// files go through it too (see `afterPendingWrites`), so a read never
-    /// sees a file older than a save already made.
+    /// Serial queue for every write to the library's files. It only ever
+    /// writes bytes that are ready, as the main thread sometimes waits for it.
     private let ioQueue = DispatchQueue(label: "ruled.library.io", qos: .userInitiated)
     private static let ioQueueKey = DispatchSpecificKey<Bool>()
+    /// Serial queue for the saves of open notes. Each save is encoded here
+    /// (a long note's ink takes a while) and then written on the io queue
+    /// before the next one starts, so a save knows how the last one went.
+    private let saveQueue = DispatchQueue(label: "ruled.library.save", qos: .userInitiated,
+                                          autoreleaseFrequency: .workItem)
     /// Heavy one-off jobs (PDF import, merge, duplicate) run here, so the io
-    /// queue, which the editor waits on, only ever holds short writes.
+    /// queue only ever holds short writes.
     private let workQueue = DispatchQueue(label: "ruled.library.work", qos: .userInitiated)
 
     init(rootURL: URL? = nil) {
@@ -111,6 +123,14 @@ final class LibraryStore: ObservableObject {
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 10) { [weak self] in
                 self?.quarantineOrphanedFiles()
             }
+        }
+        // Saves that failed are tried once more before the app may be
+        // suspended, and when it is back (there may be room by then).
+        for name in [UIApplication.didEnterBackgroundNotification, UIApplication.willEnterForegroundNotification] {
+            observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.saveRetries = 0
+                self?.retryFailedSaves()
+            })
         }
         for name in [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification] {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -189,51 +209,59 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    /// Blocks until queued saves have reached disk. Safe from the main
-    /// thread: only short writes run on the io queue (imports, merges and
-    /// duplicates do their heavy work elsewhere). Don't call it on the io queue.
+    /// Blocks until every save made so far has been written (or has failed:
+    /// see `failingParts`). This can take as long as encoding a long note:
+    /// not for the main thread. Don't call it on the save or io queue.
     func waitForPendingWrites() {
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        dispatchPrecondition(condition: .notOnQueue(saveQueue))
         dispatchPrecondition(condition: .notOnQueue(ioQueue))
+        saveQueue.sync {}
         ioQueue.sync {}
     }
 
-    /// Note-level form of `waitForPendingWrites()`. The io queue is serial,
-    /// so this waits for every queued write, which includes the note's.
-    func waitForPendingWrites(for id: UUID) {
-        waitForPendingWrites()
-    }
-
-    /// Runs `read` once every save queued so far has reached disk, so a note
-    /// closed and quickly reopened never loads (and later saves back) files
-    /// older than its last save. Reads directly when already on the io queue.
+    /// Runs `read` once every write queued on the io queue so far is done.
+    /// Reads directly when already on the io queue.
     private func afterPendingWrites<T>(_ read: () -> T) -> T {
         if DispatchQueue.getSpecific(key: Self.ioQueueKey) == true { return read() }
         return ioQueue.sync(execute: read)
     }
 
-    /// Everything the editor shows for a note, read in one go after any
-    /// queued saves, plus the layers whose files couldn't be read (they come
-    /// back empty and are not saved over this session; see `unreadableLayers`).
+    /// Everything the editor shows for a note: its files, and over them any
+    /// changes that haven't reached them yet.
     struct NoteContents {
         var drawing: PKDrawing
         var stickies: [StickyNote]
         var textBoxes: [PageTextBox]
         var images: [PageImage]
         var tapes: [TapeStrip]
+        /// Pictures whose files aren't written yet, by file name.
+        var unwrittenPictures: [String: UIImage]
+        /// Layers whose files couldn't be read (they come back empty and are
+        /// not saved over this session; see `unreadableLayers`).
         var unreadable: Set<NoteLayer>
     }
 
-    /// Reads a note's ink and overlays together, after every queued save.
-    /// Safe from the main thread.
+    /// Reads a note's ink and overlays. Never waits for a save under way:
+    /// what it is still writing is taken from memory, so a note closed and
+    /// quickly reopened is never older than its last save.
     func loadNoteContents(for id: UUID) -> NoteContents {
-        afterPendingWrites {
-            NoteContents(drawing: readDrawing(at: drawingURL(for: id), of: id),
-                         stickies: readList(StickyNote.self, .stickies, at: stickiesURL(for: id), of: id),
-                         textBoxes: readList(PageTextBox.self, .textBoxes, at: textBoxesURL(for: id), of: id),
-                         images: readList(PageImage.self, .images, at: imagesIndexURL(for: id), of: id),
-                         tapes: readList(TapeStrip.self, .tapes, at: tapesURL(for: id), of: id),
-                         unreadable: unreadableLayers(for: id))
+        // Before the files: a save that lands in between is then in both.
+        let unsaved = unsavedChanges(of: id)
+        let drawing = unsaved?.drawing ?? readDrawing(at: drawingURL(for: id), of: id)
+        let stickies = unsaved?.stickies ?? readList(StickyNote.self, .stickies, at: stickiesURL(for: id), of: id)
+        let textBoxes = unsaved?.textBoxes ?? readList(PageTextBox.self, .textBoxes, at: textBoxesURL(for: id), of: id)
+        let images = unsaved?.images ?? readList(PageImage.self, .images, at: imagesIndexURL(for: id), of: id)
+        let tapes = unsaved?.tapes ?? readList(TapeStrip.self, .tapes, at: tapesURL(for: id), of: id)
+        let pictures = (unsaved?.imageFiles ?? [:]).compactMapValues { file -> UIImage? in
+            switch file {
+            case .picture(let image): return image
+            case .encoded(let data): return UIImage(data: data)
+            case .copy: return nil
+            }
         }
+        return NoteContents(drawing: drawing, stickies: stickies, textBoxes: textBoxes, images: images, tapes: tapes,
+                            unwrittenPictures: pictures, unreadable: unreadableLayers(for: id))
     }
 
     // MARK: Background protection
@@ -324,15 +352,38 @@ final class LibraryStore: ObservableObject {
             NSLog("Ruled: not saving library.json: it couldn't be read at launch")
             return
         }
-        let snapshot = index
-        enqueue { [self] in
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            do {
-                try encoder.encode(snapshot).write(to: indexURL, options: .atomic)
-            } catch {
-                reportSaveFailure(of: "library", for: nil, error)
-            }
+        libraryFile.withLock { file in
+            file.index = index
+            file.isBehind = true
+        }
+        enqueue { [self] in writeLibraryFile() }
+    }
+
+    /// What library.json should hold, and whether the file is behind it.
+    private struct LibraryFile {
+        var index = LibraryIndex()
+        var isBehind = false
+    }
+    private let libraryFile = OSAllocatedUnfairLock(initialState: LibraryFile())
+
+    /// Writes library.json as it should be by now, if the file is behind.
+    /// Io queue only.
+    private func writeLibraryFile() {
+        let pending = libraryFile.withLock { file -> LibraryIndex? in
+            guard file.isBehind else { return nil }
+            file.isBehind = false
+            return file.index
+        }
+        guard let pending else { return }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        do {
+            try encoder.encode(pending).write(to: indexURL, options: .atomic)
+            saveWorked(of: "library", for: nil)
+        } catch {
+            libraryFile.withLock { $0.isBehind = true }
+            reportSaveFailure(of: "library", for: nil, error)
+            DispatchQueue.main.async { [weak self] in self?.scheduleSaveRetry() }
         }
     }
 
@@ -550,6 +601,14 @@ final class LibraryStore: ObservableObject {
         workQueue.async { [self] in
             defer { endWork() }
             waitForPendingWrites()
+            guard unsavedChanges(of: id) == nil else {
+                // Its files are behind what the note shows.
+                endCreating(copy.id)
+                let failure = SaveFailure(noteID: id, what: "duplicate",
+                                          message: "The note’s last changes haven’t been saved yet.")
+                DispatchQueue.main.async { [weak self] in self?.show(failure) }
+                return
+            }
             let fm = FileManager.default
             var copied: [URL] = []
             for (from, to) in pairs where fm.fileExists(atPath: from.path) {
@@ -560,8 +619,10 @@ final class LibraryStore: ObservableObject {
                     // A partial copy is never listed: remove what was copied.
                     for url in copied { try? fm.removeItem(at: url) }
                     try? fm.removeItem(at: to)
-                    reportSaveFailure(of: "duplicate", for: id, error)
                     endCreating(copy.id)
+                    logLine("Ruled: couldn't duplicate a note (\(error))")
+                    let failure = SaveFailure(noteID: id, what: "duplicate", message: Self.reason(error))
+                    DispatchQueue.main.async { [weak self] in self?.show(failure) }
                     return
                 }
             }
@@ -1025,28 +1086,18 @@ final class LibraryStore: ObservableObject {
     }
 
     func loadStickies(for id: UUID) -> [StickyNote] {
-        afterPendingWrites { readList(StickyNote.self, .stickies, at: stickiesURL(for: id), of: id) }
-    }
-
-    /// `completion`, for this and the other list saves, works as in `saveDrawing`.
-    func saveStickies(_ stickies: [StickyNote], for id: UUID, completion: ((Bool) -> Void)? = nil) {
-        saveList(stickies, .stickies, to: stickiesURL(for: id), of: id, completion: completion)
+        unsavedChanges(of: id)?.stickies
+            ?? readList(StickyNote.self, .stickies, at: stickiesURL(for: id), of: id)
     }
 
     func loadTextBoxes(for id: UUID) -> [PageTextBox] {
-        afterPendingWrites { readList(PageTextBox.self, .textBoxes, at: textBoxesURL(for: id), of: id) }
-    }
-
-    func saveTextBoxes(_ items: [PageTextBox], for id: UUID, completion: ((Bool) -> Void)? = nil) {
-        saveList(items, .textBoxes, to: textBoxesURL(for: id), of: id, completion: completion)
+        unsavedChanges(of: id)?.textBoxes
+            ?? readList(PageTextBox.self, .textBoxes, at: textBoxesURL(for: id), of: id)
     }
 
     func loadPageImages(for id: UUID) -> [PageImage] {
-        afterPendingWrites { readList(PageImage.self, .images, at: imagesIndexURL(for: id), of: id) }
-    }
-
-    func savePageImages(_ items: [PageImage], for id: UUID, completion: ((Bool) -> Void)? = nil) {
-        saveList(items, .images, to: imagesIndexURL(for: id), of: id, completion: completion)
+        unsavedChanges(of: id)?.images
+            ?? readList(PageImage.self, .images, at: imagesIndexURL(for: id), of: id)
     }
 
     private func safeChildURL(in folder: URL, fileName: String) -> URL? {
@@ -1080,76 +1131,20 @@ final class LibraryStore: ObservableObject {
         return rendered.pngData()
     }
 
-    /// `completion` works as in `saveDrawing`; an image that can't be
-    /// encoded at all counts as nothing to retry.
-    func writePageImageData(_ image: UIImage, fileName: String, for id: UUID,
-                            completion: ((Bool) -> Void)? = nil) {
-        let folder = imagesFolderURL(for: id)
-        guard noteExists(id), let fileURL = safeChildURL(in: folder, fileName: fileName) else {
-            completion?(true)
-            return
-        }
-        enqueue { [self] in
-            var saved = true
-            if let png = Self.normalizedPNGData(from: image) {
-                do {
-                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                    try png.write(to: fileURL, options: .atomic)
-                } catch {
-                    saved = false
-                    reportSaveFailure(of: NoteLayer.images.label, for: id, error)
-                }
-            } else {
-                NSLog("Ruled: couldn't encode an inserted image")
-            }
-            if let completion {
-                DispatchQueue.main.async { completion(saved) }
-            }
-        }
-    }
-
-    /// `completion` works as in `saveDrawing`.
-    func copyPageImage(from sourceName: String, to destName: String, for id: UUID,
-                       completion: ((Bool) -> Void)? = nil) {
-        let folder = imagesFolderURL(for: id)
-        guard noteExists(id),
-              let src = safeChildURL(in: folder, fileName: sourceName),
-              let dst = safeChildURL(in: folder, fileName: destName) else {
-            completion?(true)
-            return
-        }
-        enqueue { [self] in
-            let fm = FileManager.default
-            try? fm.removeItem(at: dst)
-            var saved = true
-            do {
-                try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-                try fm.copyItem(at: src, to: dst)
-            } catch {
-                saved = false
-                reportSaveFailure(of: NoteLayer.images.label, for: id, error)
-            }
-            if let completion {
-                DispatchQueue.main.async { completion(saved) }
-            }
-        }
-    }
-
     func deletePageImageFile(_ fileName: String, for id: UUID) {
         // While images.json is unreadable, any image file may be one it lists.
         guard !isUnreadable(.images, of: id),
               let fileURL = safeChildURL(in: imagesFolderURL(for: id), fileName: fileName) else { return }
-        enqueue {
-            try? FileManager.default.removeItem(at: fileURL)
+        beginWork()
+        saveQueue.async { [self] in // after the note's saves, which may still copy it
+            ioQueue.sync { try? FileManager.default.removeItem(at: fileURL) }
+            endWork()
         }
     }
 
     func loadTapes(for id: UUID) -> [TapeStrip] {
-        afterPendingWrites { readList(TapeStrip.self, .tapes, at: tapesURL(for: id), of: id) }
-    }
-
-    func saveTapes(_ items: [TapeStrip], for id: UUID, completion: ((Bool) -> Void)? = nil) {
-        saveList(items, .tapes, to: tapesURL(for: id), of: id, completion: completion)
+        unsavedChanges(of: id)?.tapes
+            ?? readList(TapeStrip.self, .tapes, at: tapesURL(for: id), of: id)
     }
 
     /// Whether the note has recordings, for the library card's badge. Checks
@@ -1189,104 +1184,266 @@ final class LibraryStore: ObservableObject {
     }
 
     func loadDrawing(for id: UUID) -> PKDrawing {
-        afterPendingWrites { readDrawing(at: drawingURL(for: id), of: id) }
+        unsavedChanges(of: id)?.drawing
+            ?? readDrawing(at: drawingURL(for: id), of: id)
     }
 
-    /// Saves ink (and optionally updated stickies / PDF page map) off the main
-    /// thread, updates metadata, and refreshes the library thumbnail.
-    ///
-    /// `completion`, if given, is called on the main thread once the ink and
-    /// stickies writes have finished: `false` when one failed (also published
-    /// as `lastSaveError`), so the caller can keep its unsaved state and try
-    /// again. A deleted note or an unreadable layer counts as nothing to retry.
-    func saveDrawing(_ drawing: PKDrawing, pageCount: Int, for id: UUID,
-                     stickies: [StickyNote]? = nil, pdfPageMap: [Int?]? = nil,
-                     completion: ((Bool) -> Void)? = nil) {
-        // Never write orphaned files after a note has been deleted.
-        guard let i = index.notes.firstIndex(where: { $0.id == id }) else {
-            completion?(true)
+    // MARK: Saving open notes
+    //
+    // The editor hands over what changed; from then on the changes are the
+    // store's. They are served to whoever loads the note, written on the
+    // save queue, and when that fails (disk full, say) kept and written again
+    // with the note's next save, after a while, and when the app comes back
+    // to the front, whether or not the note is still open.
+
+    /// Changes to notes that aren't on disk yet.
+    private struct UnsavedNotes {
+        /// Not started, or failed.
+        var waiting: [UUID: NoteSave] = [:]
+        /// Being encoded or written now.
+        var writing: [UUID: NoteSave] = [:]
+    }
+    private let unsavedNotes = OSAllocatedUnfairLock(uncheckedState: UnsavedNotes())
+
+    /// A note's changes that aren't on disk yet, if any. Safe from any thread.
+    private func unsavedChanges(of id: UUID) -> NoteSave? {
+        unsavedNotes.withLockUnchecked { notes in
+            guard let writing = notes.writing[id] else { return notes.waiting[id] }
+            return notes.waiting[id]?.over(writing) ?? writing
+        }
+    }
+
+    /// Saves changes to a note, off the main thread. Call on the main thread.
+    func save(_ changes: NoteSave, for id: UUID) {
+        // Never write files for a note that has been deleted.
+        guard let i = index.notes.firstIndex(where: { $0.id == id }) else { return }
+        unsavedNotes.withLockUnchecked { notes in
+            notes.waiting[id] = notes.waiting[id].map(changes.over) ?? changes
+        }
+        // One assignment: each one makes every view of the library look again.
+        var updated = index
+        if let pages = changes.pages { updated.notes[i].pages = pages }
+        if let edited = changes.edited {
+            updated.notes[i].modified = edited
+            if let folder = updated.folders.firstIndex(where: { $0.id == updated.notes[i].folderID }) {
+                updated.folders[folder].modified = edited
+            }
+        }
+        let changed = updated.notes[i] != index.notes[i]
+        if changed { index = updated }
+        libraryFile.withLock { file in
+            file.index = index
+            if changed, !libraryLoadFailed { file.isBehind = true }
+        }
+        startSave(of: id)
+    }
+
+    /// Writes a note's waiting changes, and then library.json if it is behind.
+    private func startSave(of id: UUID) {
+        beginWork()
+        saveQueue.async { [self] in
+            runSave(of: id)
+            endWork()
+        }
+    }
+
+    private func runSave(of id: UUID) {
+        let taken = unsavedNotes.withLockUnchecked { notes -> NoteSave? in
+            let taken = notes.waiting.removeValue(forKey: id)
+            notes.writing[id] = taken
+            return taken
+        }
+        guard var changes = taken else {
+            // An earlier save took them along.
+            ioQueue.sync { writeLibraryFile() }
             return
         }
-        let meta = index.notes[i]
-        let style = meta.paperStyle
-        let paperColor = meta.paperColor
-        let activeMap = pdfPageMap ?? meta.pdfPageMap
-        let hasPDF = meta.hasPDF
-        let pdfFileURL: URL? = hasPDF ? pdfURL(for: id) : nil
-        let firstPDFPage: Int? = (hasPDF && activeMap != nil && !(activeMap?.isEmpty ?? true)) ? activeMap?[0] : nil
         // A layer whose file couldn't be read this session is never written over.
-        let inkWritable = !isUnreadable(.drawing, of: id)
-        let stickiesToWrite = isUnreadable(.stickies, of: id) ? nil : stickies
-
-        index.notes[i].modified = Date()
-        index.notes[i].pageCount = min(PageLayout.maxPages, max(1, pageCount))
-        if let pdfPageMap { index.notes[i].pdfPageMap = pdfPageMap }
-        touchFolder(index.notes[i].folderID)
-        let drawingURL = drawingURL(for: id)
-        let thumbURL = thumbnailURL(for: id)
-        let stickyURL = stickiesURL(for: id)
-        enqueue { [self] in
-            var saved = true
-            if inkWritable, !isUnreadable(.drawing, of: id) {
-                do {
-                    try drawing.dataRepresentation().write(to: drawingURL, options: .atomic)
-                } catch {
-                    saved = false
-                    reportSaveFailure(of: NoteLayer.drawing.label, for: id, error)
-                }
-            }
-            if let stickiesToWrite, !isUnreadable(.stickies, of: id) {
-                do {
-                    try writeList(stickiesToWrite, to: stickyURL)
-                } catch {
-                    saved = false
-                    reportSaveFailure(of: NoteLayer.stickies.label, for: id, error)
-                }
-            }
-            if let completion {
-                DispatchQueue.main.async { completion(saved) }
-            }
+        let unreadable = unreadableLayers(for: id)
+        changes.remove(NoteParts(unreadable))
+        if unreadable.contains(.drawing) { changes.cardInk = nil }
+        let encoded = encode(&changes, of: id)
+        let outcome = ioQueue.sync { () -> SaveOutcome in
+            let outcome = write(encoded, of: id)
+            writeLibraryFile()
+            return outcome
         }
-        // The ink lands before library.json records the page count and PDF
-        // page map that go with it.
-        persist()
-        guard inkWritable else { return }
-        let job = ThumbnailJob(id: id, drawing: drawing, style: style, paperColor: paperColor,
-                               pdfURL: pdfFileURL, pdfPageIndex: firstPDFPage,
-                               stickies: stickies.map { $0.filter { $0.pageIndex == 0 } }, url: thumbURL)
-        beginWork()
-        thumbnailQueue.async { [self] in
-            refreshThumbnail(job)
-            endWork()
+
+        // What failed stays, for the next try.
+        changes.remove(changes.parts.subtracting(outcome.failed))
+        changes.imageFiles = changes.imageFiles.filter { outcome.unwrittenFiles.contains($0.key) }
+        unsavedNotes.withLockUnchecked { notes in
+            notes.writing[id] = nil
+            guard !changes.parts.isEmpty, noteExists(id) else { return }
+            notes.waiting[id] = notes.waiting[id]?.over(changes) ?? changes
+        }
+        // The card is drawn from what is on disk, so only once the ink is.
+        if let ink = changes.cardInk, changes.drawing == nil {
+            queueThumbnail(of: id, ink: ink, inkUnchanged: encoded.ink == nil)
+        }
+        let failed = changes.parts
+        DispatchQueue.main.async { [weak self] in self?.saveEnded(of: id, failed: failed, outcome.error) }
+    }
+
+    /// A save's files, ready to be written.
+    private struct EncodedSave {
+        var ink: FileContents?
+        var lists: [(part: NoteParts, url: URL, contents: Result<FileContents, Error>)] = []
+        var imageFiles: [String: NoteSave.ImageFile] = [:]
+    }
+
+    private struct SaveOutcome {
+        var failed: NoteParts = []
+        /// Image files that couldn't be written.
+        var unwrittenFiles: Set<String> = []
+        /// Why the first failure happened.
+        var error: Error?
+
+        mutating func fail(_ parts: NoteParts, _ reason: Error) {
+            failed.formUnion(parts)
+            if error == nil { error = reason }
         }
     }
 
-    /// A note's overlays changed without its ink: when `redrawThumbnail` is
-    /// true (something on the first page changed), redraw its thumbnail from
-    /// `drawing` (the overlays are read once their queued saves land) and, when
-    /// `touch` is true, bump its modified date. Tape alone doesn't touch the
-    /// date, so peeling tape while studying doesn't reorder Recents.
-    /// `drawing` must be the ink last given to `saveDrawing`: its first-page
-    /// fingerprint from then is reused.
-    func overlaysDidChange(for id: UUID, drawing: PKDrawing, touch: Bool, redrawThumbnail: Bool = true) {
-        guard let i = index.notes.firstIndex(where: { $0.id == id }) else { return }
-        let meta = index.notes[i]
-        if touch {
-            index.notes[i].modified = Date()
-            touchFolder(meta.folderID)
-            persist()
+    /// Turns a save into bytes. Encoded ink and pictures are put back into
+    /// `changes`, so that trying again doesn't encode them again.
+    private func encode(_ changes: inout NoteSave, of id: UUID) -> EncodedSave {
+        var encoded = EncodedSave()
+        if let drawing = changes.drawing {
+            let data = changes.encodedInk ?? drawing.dataRepresentation()
+            changes.encodedInk = data
+            encoded.ink = FileContents(data)
         }
-        guard redrawThumbnail, !isUnreadable(.drawing, of: id) else { return }
-        let map = meta.pdfPageMap
-        let firstPDFPage: Int? = (meta.hasPDF && !(map?.isEmpty ?? true)) ? (map?[0] ?? nil) : nil
-        let job = ThumbnailJob(id: id, drawing: drawing, style: meta.paperStyle, paperColor: meta.paperColor,
-                               pdfURL: meta.hasPDF ? pdfURL(for: id) : nil, pdfPageIndex: firstPDFPage,
-                               stickies: nil, url: thumbnailURL(for: id), inkUnchanged: true)
-        beginWork()
-        thumbnailQueue.async { [self] in
-            refreshThumbnail(job)
-            endWork()
+        func add<T: Encodable & FiniteForSaving>(_ items: [T]?, _ part: NoteParts, _ url: URL) {
+            guard let items else { return }
+            encoded.lists.append((part, url, Result { try FileContents(list: items) }))
         }
+        add(changes.stickies, .stickies, stickiesURL(for: id))
+        add(changes.textBoxes, .textBoxes, textBoxesURL(for: id))
+        add(changes.images, .images, imagesIndexURL(for: id))
+        add(changes.tapes, .tapes, tapesURL(for: id))
+        for (name, file) in changes.imageFiles {
+            guard case .picture(let image) = file else { continue }
+            let png = Self.normalizedPNGData(from: image)
+            if png == nil { NSLog("Ruled: couldn't encode an inserted image") } // nothing to try again
+            changes.imageFiles[name] = png.map(NoteSave.ImageFile.encoded)
+        }
+        encoded.imageFiles = changes.imageFiles
+        return encoded
+    }
+
+    /// Writes one save's files. Io queue only.
+    private func write(_ save: EncodedSave, of id: UUID) -> SaveOutcome {
+        var outcome = SaveOutcome()
+        // Deleted meanwhile: its files must not come back.
+        guard noteExists(id) else { return outcome }
+        writeImageFiles(save.imageFiles, of: id, &outcome)
+        if let ink = save.ink {
+            do {
+                try write(ink, to: drawingURL(for: id))
+            } catch {
+                outcome.fail([.ink, .pages], error)
+            }
+        }
+        // The image list waits for the files it names.
+        for list in save.lists where !outcome.failed.contains(list.part) {
+            do {
+                try write(list.contents.get(), to: list.url)
+            } catch {
+                outcome.fail(list.part, error)
+            }
+        }
+        return outcome
+    }
+
+    /// Writes inserted pictures and copies of image files. A copy waits for
+    /// its original when that is still to be written; one whose original is
+    /// gone can never be made, so it isn't tried again.
+    private func writeImageFiles(_ files: [String: NoteSave.ImageFile], of id: UUID, _ outcome: inout SaveOutcome) {
+        guard !files.isEmpty else { return }
+        let fm = FileManager.default
+        let folder = imagesFolderURL(for: id)
+        var left = files
+        var wroteOne = true
+        while wroteOne {
+            wroteOne = false
+            for (name, file) in left where !outcome.unwrittenFiles.contains(name) {
+                guard let url = safeChildURL(in: folder, fileName: name) else {
+                    left[name] = nil
+                    continue
+                }
+                do {
+                    switch file {
+                    case .picture:
+                        break // couldn't be encoded
+                    case .encoded(let data):
+                        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+                        try data.write(to: url, options: .atomic)
+                    case .copy(let original):
+                        if left[original] != nil { continue }
+                        guard let source = safeChildURL(in: folder, fileName: original),
+                              fm.fileExists(atPath: source.path) else {
+                            NSLog("Ruled: a page's image has no file to copy")
+                            break
+                        }
+                        try? fm.removeItem(at: url)
+                        try fm.copyItem(at: source, to: url)
+                    }
+                    left[name] = nil
+                    wroteOne = true
+                } catch {
+                    outcome.unwrittenFiles.insert(name)
+                    outcome.fail(.images, error)
+                }
+            }
+        }
+        outcome.unwrittenFiles.formUnion(left.keys)
+    }
+
+    /// A save of a note has finished: `failed` are its parts still not on disk.
+    private func saveEnded(of id: UUID, failed: NoteParts, _ error: Error?) {
+        let before = failingParts[id] ?? []
+        let failed = noteExists(id) ? failed : []
+        if failed != before { failingParts[id] = failed.isEmpty ? nil : failed }
+        guard !failed.isEmpty else {
+            if failingParts.isEmpty { saveRetries = 0 }
+            return
+        }
+        logLine("Ruled: couldn't save the \(failed.label) of a note (\(error.map { "\($0)" } ?? "write failed"))")
+        // Each part is told once per run of failures.
+        let new = failed.subtracting(before)
+        if !new.isEmpty {
+            show(SaveFailure(noteID: id, what: new.label, message: Self.reason(error), isRetried: true))
+        }
+        scheduleSaveRetry()
+    }
+
+    private static let saveRetryDelays: [TimeInterval] = [2, 5, 15, 30, 60, 120, 300]
+    private var saveRetry: DispatchWorkItem?
+    /// Tries since saving last worked, for the delay.
+    private var saveRetries = 0
+
+    private func scheduleSaveRetry() {
+        guard saveRetry == nil else { return }
+        let delay = Self.saveRetryDelays[min(saveRetries, Self.saveRetryDelays.count - 1)]
+        saveRetries += 1
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.saveRetry = nil
+            if UIApplication.shared.applicationState == .background {
+                self.scheduleSaveRetry() // tried on the way there, and again on the way back
+            } else {
+                self.retryFailedSaves()
+            }
+        }
+        saveRetry = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Tries everything that couldn't be written again, now. Main thread.
+    func retryFailedSaves() {
+        for id in failingParts.keys { startSave(of: id) }
+        if libraryFile.withLock({ $0.isBehind }) { enqueue { [self] in writeLibraryFile() } }
     }
 
     // MARK: Thumbnails
@@ -1295,8 +1452,8 @@ final class LibraryStore: ObservableObject {
     private let thumbnailQueue = DispatchQueue(label: "ruled.library.thumbnails", qos: .utility)
     /// What each note's thumbnail last showed this session (thumbnail queue only).
     private var thumbnailInputs: [UUID: ThumbnailInputs] = [:]
-    /// Each note's first-page ink fingerprint from its latest `saveDrawing`,
-    /// with the ink's bounds as a check, so overlay-only changes don't walk
+    /// Each note's first-page ink fingerprint from its last job, with the
+    /// ink's bounds as a check, so overlay-only changes don't walk
     /// every stroke again (thumbnail queue only).
     private var inkSignatures: [UUID: (bounds: CGRect, signature: Int)] = [:]
     /// Rendered first pages of notes' PDFs, so autosaves don't reopen the PDF.
@@ -1319,11 +1476,23 @@ final class LibraryStore: ObservableObject {
         let paperColor: PaperColor
         let pdfURL: URL?
         let pdfPageIndex: Int?
-        /// Page 0's stickies when the save carried them; otherwise read from disk.
-        let stickies: [StickyNote]?
         let url: URL
-        /// The ink is the one of the note's latest `saveDrawing`.
-        var inkUnchanged = false
+        /// The ink is the one of the note's last job.
+        let inkUnchanged: Bool
+    }
+
+    /// Has a note's thumbnail drawn again, from `ink` and the overlays on disk.
+    private func queueThumbnail(of id: UUID, ink: PKDrawing, inkUnchanged: Bool) {
+        guard let note = libraryFile.withLock({ file in file.index.notes.first { $0.id == id } }) else { return }
+        let job = ThumbnailJob(id: id, drawing: ink, style: note.paperStyle, paperColor: note.paperColor,
+                               pdfURL: note.hasPDF ? pdfURL(for: id) : nil,
+                               pdfPageIndex: note.pdfPageMap?.first ?? nil,
+                               url: thumbnailURL(for: id), inkUnchanged: inkUnchanged)
+        beginWork()
+        thumbnailQueue.async { [self] in
+            refreshThumbnail(job)
+            endWork()
+        }
     }
 
     /// Everything that decides how a thumbnail looks.
@@ -1342,13 +1511,11 @@ final class LibraryStore: ObservableObject {
     /// last time. Runs on the thumbnail queue.
     private func refreshThumbnail(_ job: ThumbnailJob) {
         let id = job.id
-        // Overlays saved just before this ink are queued ahead of it.
-        let overlays = afterPendingWrites {
-            (stickies: job.stickies ?? Self.quietList(StickyNote.self, at: stickiesURL(for: id)),
-             textBoxes: Self.quietList(PageTextBox.self, at: textBoxesURL(for: id)),
-             images: Self.quietList(PageImage.self, at: imagesIndexURL(for: id)),
-             tapes: Self.quietList(TapeStrip.self, at: tapesURL(for: id)))
-        }
+        // The job was queued once its save had landed, overlays included.
+        let overlays = (stickies: Self.quietList(StickyNote.self, at: stickiesURL(for: id)),
+                        textBoxes: Self.quietList(PageTextBox.self, at: textBoxesURL(for: id)),
+                        images: Self.quietList(PageImage.self, at: imagesIndexURL(for: id)),
+                        tapes: Self.quietList(TapeStrip.self, at: tapesURL(for: id)))
         let ink: Int
         let bounds = job.drawing.bounds
         if job.inkUnchanged, let cached = inkSignatures[id], cached.bounds == bounds {
@@ -1750,6 +1917,7 @@ final class LibraryStore: ObservableObject {
             if !isUnreadable(layer, of: id) {
                 do {
                     try writeList(items, to: url)
+                    saveWorked(of: layer.label, for: id)
                 } catch {
                     saved = false
                     reportSaveFailure(of: layer.label, for: id, error)
@@ -1761,34 +1929,51 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    /// Writes a list file now, or removes it when the list is empty. Numbers
-    /// are made finite first, since one NaN would fail the whole encode.
-    /// A write identical to the last one that succeeded for the same file
-    /// (the editor re-saves unchanged text boxes and images on every flush,
-    /// and stickies both on change and with the ink) is skipped while the
-    /// file is still there. Call on the io queue or a worker.
+    /// What a file should hold.
+    private struct FileContents {
+        /// Nil when there should be no file.
+        let data: Data?
+        let fingerprint: Data
+
+        init(_ data: Data?) {
+            self.data = data
+            fingerprint = data.map { Data(SHA256.hash(data: $0)) } ?? Data()
+        }
+
+        /// A list file: none for an empty list. Numbers are made finite
+        /// first, since one NaN would fail the whole encode.
+        init<T: Encodable & FiniteForSaving>(list items: [T]) throws {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            self.init(items.isEmpty ? nil : try encoder.encode(items.map { $0.finiteForSaving() }))
+        }
+    }
+
     private func writeList<T: Encodable & FiniteForSaving>(_ items: [T], to url: URL) throws {
+        try write(FileContents(list: items), to: url)
+    }
+
+    /// Writes a note's file now, or removes it when there should be none. A
+    /// write identical to the last one that succeeded for the same file is
+    /// skipped while the file is still there. Call on the io queue or a worker.
+    private func write(_ contents: FileContents, to url: URL) throws {
         let fm = FileManager.default
         let path = url.path
-        if items.isEmpty {
+        guard let data = contents.data else {
             lastWritten.withLock { $0[path] = nil }
             do {
                 try fm.removeItem(at: url)
             } catch where Self.isMissingFile(error) {}
             return
         }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(items.map { $0.finiteForSaving() })
-        let digest = Data(SHA256.hash(data: data))
-        if lastWritten.withLock({ $0[path] }) == digest, fm.fileExists(atPath: path) { return }
+        if lastWritten.withLock({ $0[path] }) == contents.fingerprint, fm.fileExists(atPath: path) { return }
         lastWritten.withLock { $0[path] = nil }
         try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: url, options: .atomic)
-        lastWritten.withLock { $0[path] = digest }
+        lastWritten.withLock { $0[path] = contents.fingerprint }
     }
 
-    /// Fingerprint of the last successful write of each list file this session.
+    /// Fingerprint of the last successful write of each note file this session.
     private let lastWritten = OSAllocatedUnfairLock(initialState: [String: Data]())
 
     // MARK: Orphaned files
@@ -1883,12 +2068,37 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    /// Logs a failed save and publishes it as `lastSaveError` on the main thread.
+    /// What failed and has been told, until a save of it works: a run of
+    /// failures is told once, without hiding another file's.
+    private let failuresTold = OSAllocatedUnfairLock(initialState: Set<String>())
+
+    private static func failureKey(_ what: String, _ noteID: UUID?) -> String {
+        "\(noteID?.uuidString ?? "") \(what)"
+    }
+
+    private func saveWorked(of what: String, for noteID: UUID?) {
+        failuresTold.withLock { _ = $0.remove(Self.failureKey(what, noteID)) }
+    }
+
+    /// Logs a failed save and publishes it as `lastSaveError`, once until a
+    /// save of the same thing works. For everything but the parts of an open
+    /// note, which `saveEnded` looks after.
     private func reportSaveFailure(of what: String, for noteID: UUID?, _ error: Error?) {
-        let message = error?.localizedDescription ?? "The file couldn’t be written."
         logLine("Ruled: couldn't save the \(what)\(noteID == nil ? "" : " of a note") (\(error.map { "\($0)" } ?? "write failed"))")
-        let failure = SaveFailure(noteID: noteID, what: what, message: message)
-        DispatchQueue.main.async { [weak self] in self?.lastSaveError = failure }
+        guard failuresTold.withLock({ $0.insert(Self.failureKey(what, noteID)).inserted }) else { return }
+        let failure = SaveFailure(noteID: noteID, what: what, message: Self.reason(error))
+        DispatchQueue.main.async { [weak self] in self?.show(failure) }
+    }
+
+    private static func reason(_ error: Error?) -> String {
+        error?.localizedDescription ?? "The file couldn’t be written."
+    }
+
+    private func show(_ failure: SaveFailure) {
+        // library.json usually fails along with a note, for the same reason:
+        // the note's failure is the one to tell.
+        if failure.noteID == nil, lastSaveError != nil { return }
+        lastSaveError = failure
     }
 
     // MARK: Helpers
@@ -1910,6 +2120,10 @@ final class LibraryStore: ObservableObject {
         layerState.withLock { state in
             for id in ids { state.unreadable[id] = nil }
         }
+        unsavedNotes.withLockUnchecked { notes in
+            for id in ids { notes.waiting[id] = nil }
+        }
+        for id in ids where failingParts[id] != nil { failingParts[id] = nil }
         thumbnailQueue.async { [self] in
             for id in ids {
                 thumbnailInputs[id] = nil
@@ -1919,10 +2133,10 @@ final class LibraryStore: ObservableObject {
         audioPresence.withLock { presence in
             for id in ids { presence[id] = nil }
         }
-        let listPaths = Set(ids.flatMap { [stickiesURL(for: $0), textBoxesURL(for: $0), imagesIndexURL(for: $0),
+        let writtenPaths = Set(ids.flatMap { [drawingURL(for: $0), stickiesURL(for: $0), textBoxesURL(for: $0), imagesIndexURL(for: $0),
                                           tapesURL(for: $0), audioIndexURL(for: $0)].map(\.path) })
         lastWritten.withLock { written in
-            for path in listPaths { written[path] = nil }
+            for path in writtenPaths { written[path] = nil }
         }
         for id in ids {
             ThumbnailCache.shared.invalidate(id)
@@ -1933,8 +2147,9 @@ final class LibraryStore: ObservableObject {
                                   tapesURL(for: $0), audioFolderURL(for: $0), thumbnailURL(for: $0)] }
         // A duplicate or merge already under way may still be copying these
         // notes' files on the work queue: remove them only after it (the
-        // queue is serial), and then through the io queue, so saves queued
-        // before the delete land first and never recreate a file afterwards.
+        // queue is serial), and then through the io queue: a save writes
+        // there too, and only while its note is still listed, so none
+        // recreates a file afterwards.
         beginWork()
         workQueue.async { [self] in
             enqueue {

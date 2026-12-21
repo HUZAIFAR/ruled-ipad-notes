@@ -93,6 +93,8 @@ final class NoteEditorModel: ObservableObject {
     let initialTextBoxes: [PageTextBox]
     let initialImages: [PageImage]
     let initialTapes: [TapeStrip]
+    /// Pictures of this note whose files aren't written yet, by file name.
+    let unwrittenPictures: [String: UIImage]
     let hasPDF: Bool
     let pdfURL: URL?
 
@@ -186,7 +188,7 @@ final class NoteEditorModel: ObservableObject {
     private var lastInkTool = EditorTool.pen
 
     private let defaults = UserDefaults.standard
-    private var storeWatch: AnyCancellable?
+    private var storeWatch = Set<AnyCancellable>()
 
     /// Parts of this note whose files couldn't be read when it opened. They
     /// show empty, and the store keeps their files (plus a backup copy) from
@@ -194,12 +196,9 @@ final class NoteEditorModel: ObservableObject {
     @Published var unreadableLayers: Set<NoteLayer> = []
     /// Cancels the export in progress, if any.
     var exportCancellation: ExportCancellation?
-    /// A save of this note that didn't reach disk, for the editor to show.
-    @Published var saveFailure: LibraryStore.SaveFailure?
-    /// True once a failed save has been shown. The editor writes failed
-    /// layers again until they reach disk and then clears this, so a run of
-    /// failed retries raises one alert.
-    var saveFailureAlerted = false
+    /// Saves of this note that didn't reach disk, for the editor to show one
+    /// after the other. The store reports each part once per run of failures.
+    @Published var saveFailures: [LibraryStore.SaveFailure] = []
 
     /// Lets the given unreadable parts be written again. Returns the parts
     /// that stay protected because no backup copy of them could be kept.
@@ -237,18 +236,17 @@ final class NoteEditorModel: ObservableObject {
         pdfPageMap = note.pdfPageMap
         bookmarkedPages = note.bookmarkedPages
 
-        let drawing = store.loadDrawing(for: note.id)
+        let contents = store.loadNoteContents(for: note.id)
+        let drawing = contents.drawing
         openingDrawing = drawing
-        let stickies = store.loadStickies(for: note.id)
-        initialStickies = stickies
-        initialTextBoxes = store.loadTextBoxes(for: note.id)
-        let imgs = store.loadPageImages(for: note.id)
-        initialImages = imgs
-        imageCount = imgs.count
-        let tapes = store.loadTapes(for: note.id)
-        initialTapes = tapes
-        tapeCount = tapes.count
-        stickyCount = stickies.count
+        initialStickies = contents.stickies
+        initialTextBoxes = contents.textBoxes
+        initialImages = contents.images
+        initialTapes = contents.tapes
+        unwrittenPictures = contents.unwrittenPictures
+        imageCount = contents.images.count
+        tapeCount = contents.tapes.count
+        stickyCount = contents.stickies.count
         // The audio controller loads audio.json later; read it now so an
         // unreadable index is already marked when the layers are snapshotted.
         _ = store.loadAudioRecordings(for: note.id)
@@ -277,21 +275,29 @@ final class NoteEditorModel: ObservableObject {
 
         // Failed saves of this note are shown in the editor; others wait for
         // the library.
-        storeWatch = store.$lastSaveError
+        store.$lastSaveError
             .receive(on: DispatchQueue.main)
             .sink { [weak self] failure in
                 guard let self, let failure, failure.noteID == self.noteID else { return }
-                self.store.lastSaveError = nil
-                guard !self.saveFailureAlerted else { return }
-                self.saveFailureAlerted = true
-                self.saveFailure = failure
+                if self.store.lastSaveError == failure { self.store.lastSaveError = nil }
+                self.saveFailures.append(failure)
             }
+            .store(in: &storeWatch)
+        store.$failingParts
+            .map { $0[note.id] != nil }
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] failing in
+                if !failing { self?.showToast("Changes saved") }
+            }
+            .store(in: &storeWatch)
     }
 
     /// The note is closing: leaves a save that fails from here on (the last
     /// one, usually) for the library to show, as this editor no longer can.
     func stopShowingSaveFailures() {
-        storeWatch = nil
+        storeWatch = []
     }
 
     /// Hands the note's ink to the canvas and lets go of it: kept here, it
