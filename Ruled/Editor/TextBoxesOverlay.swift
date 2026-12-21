@@ -419,7 +419,7 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
             } else {
                 let v = TextBoxView(box: box)
                 v.onActivate = { [weak self] id in self?.activate(id) }
-                v.onUpdate = { [weak self] updated in self?.update(updated) }
+                v.onStyle = { [weak self] id, change in self?.style(id, change) }
                 v.onTextChange = { [weak self] id, text in self?.updateText(id, text: text) }
                 v.onEndEditing = { [weak self] _ in
                     guard let self, !self.isApplyingExternalState else { return }
@@ -450,13 +450,13 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
         if let v = views[id] { bringSubviewToFront(v) }
     }
 
-    /// Style changes (font, colors, background) commit immediately.
-    private func update(_ updated: PageTextBox) {
-        guard let i = boxes.firstIndex(where: { $0.id == updated.id }) else { return }
-        var copy = updated
-        copy.clampToPage()
-        boxes[i] = copy
-        views[copy.id]?.configure(with: copy, active: activeID == copy.id)
+    /// Style changes (font, colors, background) commit immediately. The view
+    /// sends only the change, which is made to the box as it is now: its own
+    /// copy of the box doesn't follow moves and resizes.
+    private func style(_ id: UUID, _ change: (inout PageTextBox) -> Void) {
+        guard let i = boxes.firstIndex(where: { $0.id == id }) else { return }
+        change(&boxes[i])
+        views[id]?.configure(with: boxes[i], active: activeID == id)
         cancelPendingTextSave()
         onChange?(boxes, true)
     }
@@ -525,12 +525,14 @@ final class TextBoxesOverlay: UIView, UIGestureRecognizerDelegate {
 }
 
 private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteractionDelegate {
+    /// The box as last configured, for its text and style. Its position and
+    /// size are out of date after a move or resize: the overlay has those.
     private var box: PageTextBox
     var boxID: UUID { box.id }
     private var chromeVisible = false
 
     var onActivate: ((UUID) -> Void)?
-    var onUpdate: ((PageTextBox) -> Void)?
+    var onStyle: ((UUID, (inout PageTextBox) -> Void) -> Void)?
     var onTextChange: ((UUID, String) -> Void)?
     var onEndEditing: ((UUID) -> Void)?
     var onMove: ((UUID, CGPoint, _ ended: Bool) -> Void)?
@@ -623,24 +625,16 @@ private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteracti
         }
 
         stack.addArrangedSubview(iconBtn("textformat.size.smaller", label: "Smaller font") { [weak self] in
-            guard let self else { return }
-            self.box.fontSize = max(10, self.box.fontSize - 2)
-            self.onUpdate?(self.box)
+            self?.style { $0.fontSize = max(10, $0.fontSize - 2) }
         })
         stack.addArrangedSubview(iconBtn("textformat.size.larger", label: "Larger font") { [weak self] in
-            guard let self else { return }
-            self.box.fontSize = min(64, self.box.fontSize + 2)
-            self.onUpdate?(self.box)
+            self?.style { $0.fontSize = min(64, $0.fontSize + 2) }
         })
         stack.addArrangedSubview(iconBtn("bold", label: "Bold") { [weak self] in
-            guard let self else { return }
-            self.box.isBold.toggle()
-            self.onUpdate?(self.box)
+            self?.style { $0.isBold.toggle() }
         })
         stack.addArrangedSubview(iconBtn("italic", label: "Italic") { [weak self] in
-            guard let self else { return }
-            self.box.isItalic.toggle()
-            self.onUpdate?(self.box)
+            self?.style { $0.isItalic.toggle() }
         })
 
         let colorBtn = UIButton(type: .system)
@@ -650,11 +644,7 @@ private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteracti
         colorBtn.widthAnchor.constraint(equalToConstant: 26).isActive = true
         colorBtn.heightAnchor.constraint(equalToConstant: 26).isActive = true
         colorBtn.menu = UIMenu(title: "Text Color", children: TextBoxColor.allCases.map { c in
-            UIAction(title: c.label) { [weak self] _ in
-                guard let self else { return }
-                self.box.color = c
-                self.onUpdate?(self.box)
-            }
+            UIAction(title: c.label) { [weak self] _ in self?.style { $0.color = c } }
         })
         stack.addArrangedSubview(colorBtn)
 
@@ -665,11 +655,7 @@ private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteracti
         bgBtn.widthAnchor.constraint(equalToConstant: 26).isActive = true
         bgBtn.heightAnchor.constraint(equalToConstant: 26).isActive = true
         bgBtn.menu = UIMenu(title: "Background", children: TextBoxBackground.allCases.map { bg in
-            UIAction(title: bg.label) { [weak self] _ in
-                guard let self else { return }
-                self.box.background = bg
-                self.onUpdate?(self.box)
-            }
+            UIAction(title: bg.label) { [weak self] _ in self?.style { $0.background = bg } }
         })
         stack.addArrangedSubview(bgBtn)
 
@@ -677,6 +663,10 @@ private final class TextBoxView: UIView, UITextViewDelegate, UIScribbleInteracti
             guard let self else { return }
             self.onDelete?(self.box.id)
         })
+    }
+
+    private func style(_ change: (inout PageTextBox) -> Void) {
+        onStyle?(box.id, change)
     }
 
     func configure(with box: PageTextBox, active: Bool) {
