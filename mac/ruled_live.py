@@ -1784,14 +1784,21 @@ class Handler(socketserver.BaseRequestHandler):
             conn.local = on_local_network(conn.address, local_networks(), peer_scope, local_scope)
             if not server.receiver.test_mode and same_computer(conn.address, local[0]):
                 conn.local = False  # another account on this computer, never an iPad
-            server.wait_for_key(conn, self.request)
-            self.request.settimeout(HANDSHAKE_SECONDS)
+            # Wrapping takes the plain socket over, so it's the wrapped one that waits
+            # (and can be closed to make room) from before the handshake.
             try:
-                sock = server.tls.wrap_socket(self.request, server_side=True)
+                sock = server.tls.wrap_socket(self.request, server_side=True, do_handshake_on_connect=False)
             except (ssl.SSLError, OSError) as error:
                 _noise.log("Secure connection with %s failed: %s" % (conn.address, error))
                 return
-            server.wait_for_key(conn, sock)
+            try:
+                server.wait_for_key(conn, sock)
+                sock.settimeout(HANDSHAKE_SECONDS)
+                sock.do_handshake()
+            except (ssl.SSLError, OSError, ValueError) as error:
+                _noise.log("Secure connection with %s failed: %s" % (conn.address, error))
+                sock.close()
+                return
             self._serve(sock, conn)
         finally:
             server.stop_waiting(conn)
@@ -1861,19 +1868,21 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
         _noise.log("Error with a connection from %s: %r" % (display_address(client_address[0]), sys.exc_info()[1]))
 
     def wait_for_key(self, conn, sock):
-        """Tracks a connection until it shows a key; when too many wait, the oldest goes,
-        so idle or slow connections can never crowd out the iPad."""
+        """Tracks a connection until it shows a key. When too many wait, the oldest one
+        from the address with the most goes, so idle or slow connections, or one
+        device opening many, can never crowd out the iPad."""
         evicted = []
         with self.waiting_lock:
             self.waiting[conn] = sock
-            for other in list(self.waiting):
-                if len(self.waiting) <= MAX_WAITING:
-                    break
-                if other is not conn:
-                    evicted.append(self.waiting.pop(other))
+            while len(self.waiting) > MAX_WAITING:
+                counts = collections.Counter(other.address for other in self.waiting)
+                most = max(counts.values())
+                oldest = next(other for other in self.waiting if counts[other.address] == most and other is not conn)
+                evicted.append(self.waiting.pop(oldest))
         for other_sock in evicted:
             try:
-                other_sock.shutdown(socket.SHUT_RDWR)
+                # The plain shutdown: the TLS one clears state its own thread is using.
+                socket.socket.shutdown(other_sock, socket.SHUT_RDWR)
             except OSError:
                 pass
 
