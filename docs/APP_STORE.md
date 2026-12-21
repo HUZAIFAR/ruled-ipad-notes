@@ -9,7 +9,7 @@ Apple's privacy-manifest and export-compliance documentation as of December 2026
 
 | Item | How it was checked |
 |---|---|
-| Privacy manifest, `Ruled/PrivacyInfo.xcprivacy`: no tracking, no tracking domains, no collected data, and two required-reason APIs: **UserDefaults → CA92.1**, **file timestamps → C617.1** | Ruled imports only these covered symbols: `NSUserDefaults` and `NSURLContentModificationDateKey` (`nm -u` on the Release binary). The file is in the built `.app`. |
+| Privacy manifest, `Ruled/PrivacyInfo.xcprivacy`: no tracking, no tracking domains, no collected data, and three required-reason APIs: **UserDefaults → CA92.1**, **file timestamps → C617.1**, **system boot time → 35F9.1** | The two scans under "Notes on the manifest", run on a Release device build. The file is in the built `.app`. |
 | Export compliance: `ITSAppUsesNonExemptEncryption = NO` (build setting `INFOPLIST_KEY_ITSAppUsesNonExemptEncryption`) | The built `Info.plist` has `false`. |
 | Release device builds declare only `_ruledlive._tcp`. The simulator-only test type `_ruledlive-dev._tcp` is removed by the "Strip simulator-only Bonjour type" build phase. | `plutil -p` on the Info.plist of a clean Release-iphoneos build, an incremental one and an archive. Debug builds and simulator builds keep both types. |
 | App icon: a single 1024×1024 RGB PNG with no alpha channel | `sips` |
@@ -18,13 +18,18 @@ Apple's privacy-manifest and export-compliance documentation as of December 2026
 
 ### Notes on the manifest
 
-- **System boot time isn't declared.** Ruled calls `CACurrentMediaTime()` (laser pointer fade, hold-to-snap timing). Apple's list for this category is `systemUptime` and `mach_absolute_time()`, and the binary imports neither. If App Store Connect ever emails ITMS-91053 about `NSPrivacyAccessedAPICategorySystemBootTime`, add reason **35F9.1** (elapsed time between in-app events). That reason matches the use.
-- **File timestamps (C617.1):** the PNG/PDF export cleans up its own temp folder by modification date. Pending audio work reads `creationDateKey` on recordings in the app container, which C617.1 also covers. The CollaNote import reads file *sizes* (`fileSizeKey`) in the folder the user picks. That API isn't on Apple's list, so it needs no reason. If code is ever added that reads *timestamps* of user-picked files, add **3B52.1**.
-- **Re-check after later changes.** This was checked on a Release archive of `main` as of December 20, 2026. The archive imports only `NSUserDefaults`, `NSURLContentModificationDateKey` and `CACurrentMediaTime`. After further merges, re-run:
+- **System boot time (35F9.1):** the page bitmap cache and the library's drag and drop read `ProcessInfo.systemUptime` to measure the time between events in the app, which is what 35F9.1 covers. Ruled also calls `CACurrentMediaTime()` (laser pointer fade, hold-to-snap timing), which isn't on Apple's list.
+- **File timestamps (C617.1):** the PNG/PDF export cleans up its own temp folder by modification date. Audio notes read `creationDateKey` on recordings in the app container, which C617.1 also covers. The CollaNote import reads file *sizes* (`fileSizeKey`) in the folder the user picks. That API isn't on Apple's list, so it needs no reason. If code is ever added that reads *timestamps* of user-picked files, add **3B52.1**.
+- **Re-check after every merge**, on a Release device build. It takes two scans, because neither sees everything: `nm -u` lists imported symbols but not Objective-C selectors, and the selector scan misses imported constants.
 
   ```bash
-  nm -u Ruled.app/Ruled | grep -E 'NSUserDefaults|ModificationDate|CreationDate|NSFile|_stat|getattrlist|mach_absolute_time|systemUptime|VolumeAvailable|activeInputModes'
+  # Imported symbols
+  nm -u Ruled.app/Ruled | grep -E 'NSUserDefaults|ModificationDate|CreationDate|NSFileSystem|_stat|getattrlist|mach_absolute_time|VolumeAvailable'
+  # Objective-C selectors
+  otool -v -s __TEXT __objc_methname Ruled.app/Ruled | grep -wE 'systemUptime|fileModificationDate|fileCreationDate|creationDate|modificationDate|attributesOfItemAtPath:error:|attributesOfFileSystemForPath:error:|volumeAvailableCapacity.*|activeInputModes'
   ```
+
+  Expected as of December 21, 2026: the first prints `NSUserDefaults` (also inside `AppStorage` symbols), `NSURLContentModificationDateKey`, `NSURLCreationDateKey` and `URLResourceValues.contentModificationDate`; the second prints only `systemUptime`. Anything else needs a reason in the manifest before uploading, or App Store Connect answers with ITMS-91053.
 
 ## Must do before submitting
 
@@ -121,7 +126,7 @@ Ruled is a complete notes app without a computer: Live to Computer is optional, 
   An optional, plainer local-network string: "Ruled finds Ruled Live on your Mac or PC on this network and sends it the notes you choose to share, so AI assistants you run there can read them." It hasn't been changed in `Ruled-Info.plist` yet.
 - **Photos.** Ruled uses `PHPickerViewController` only, which runs out of process and needs no photo-library permission or purpose string.
 - **Device name.** Pairing sends `UIDevice.current.name`. Since iPadOS 16 that returns a generic "iPad" unless the app has Apple's user-assigned-device-name entitlement, which Ruled doesn't.
-- **Background audio (if added).** Pending audio work adds `UIBackgroundModes = [audio]` so lecture recording continues while the iPad is locked. Background audio is an allowed use (2.5.4). Once it ships, mention it in the review notes so the reviewer knows why.
+- **Background audio.** `UIBackgroundModes = [audio]` keeps a lecture recording going while the iPad is locked. Background audio is an allowed use (2.5.4). The review notes below say why it is there.
 - **One window.** `UIApplicationSupportsMultipleScenes = NO` (so two windows can't overwrite the same note). Without `UIRequiresFullScreen`, Split View, Slide Over and Stage Manager still work with one Ruled window.
 
 ### "Save Image" from the share sheet (no crash; optional feature)
@@ -140,7 +145,7 @@ Whether to offer it is your call. To let people save exported pages straight to 
 >
 > Ruled looks for computers on the local network, and so asks for Local Network permission, only once the user opens Live to Computer. The microphone is used only for audio notes.
 >
-> [If background audio is in the build:] The audio background mode keeps a lecture recording going when the iPad locks.
+> The audio background mode keeps a lecture recording going when the iPad locks.
 
 ## Privacy "nutrition label"
 
