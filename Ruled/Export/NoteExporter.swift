@@ -8,6 +8,14 @@ import UIKit
 final class ExportCancellation: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
+    private var plainPaper = false
+
+    /// Set when the note's PDF background couldn't be opened and the export
+    /// went on plain paper instead, for the UI to say so before sharing.
+    var withoutBackground: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return plainPaper }
+        set { lock.lock(); defer { lock.unlock() }; plainPaper = newValue }
+    }
 
     func cancel() {
         lock.lock()
@@ -89,6 +97,8 @@ enum NoteExporter {
     // MARK: Single note
 
     /// Writes the note as a PDF into a fresh export folder and returns its URL.
+    /// If the PDF background can't be opened, the writing is still exported,
+    /// on plain paper, and `cancellation.withoutBackground` says so.
     static func makePDF(drawing: PKDrawing, title: String, style: PaperStyle,
                         paperColor: PaperColor = .white,
                         pdfURL: URL? = nil, pdfPageMap: [Int?]? = nil,
@@ -103,17 +113,32 @@ enum NoteExporter {
         let folder = try freshExportFolder()
         let url = folder.appendingPathComponent(fileName(title) + ".pdf")
         do {
-            try writePDF(drawing: drawing, title: title, style: style,
-                         paperColor: paperColor, pdfURL: pdfURL, pdfPageMap: pdfPageMap,
-                         stickies: stickies, textBoxes: textBoxes,
-                         pageImages: pageImages, imagesFolder: imagesFolder,
-                         tapes: tapes, pageCount: pageCount, to: url,
-                         cancellation: cancellation, progress: progress)
+            try onPlainPaperIfNeeded(pdfURL, cancellation) { background in
+                try writePDF(drawing: drawing, title: title, style: style,
+                             paperColor: paperColor, pdfURL: background, pdfPageMap: pdfPageMap,
+                             stickies: stickies, textBoxes: textBoxes,
+                             pageImages: pageImages, imagesFolder: imagesFolder,
+                             tapes: tapes, pageCount: pageCount, to: url,
+                             cancellation: cancellation, progress: progress)
+            }
         } catch {
             try? FileManager.default.removeItem(at: folder)
             throw isOutOfSpace(error) ? OutOfSpace() : error
         }
         return url
+    }
+
+    /// Runs `write` with the PDF background, or without it if it can't be opened.
+    private static func onPlainPaperIfNeeded<T>(_ pdfURL: URL?, _ cancellation: ExportCancellation?,
+                                                _ write: (URL?) throws -> T) throws -> T {
+        do {
+            return try write(pdfURL)
+        } catch let error as BackgroundUnavailable {
+            // Without a token there is nobody to tell.
+            guard let cancellation else { throw error }
+            cancellation.withoutBackground = true
+            return try write(nil)
+        }
     }
 
     private static func isOutOfSpace(_ error: Error) -> Bool {
@@ -135,7 +160,8 @@ enum NoteExporter {
     /// Writes one PNG per page into a fresh export folder, one page at a
     /// time: each page is written to disk as soon as it's drawn, and the PDF
     /// background is reopened every `pngPagesPerOpen` pages so the images it
-    /// decodes don't pile up.
+    /// decodes don't pile up. A background that can't be opened is handled
+    /// as in `makePDF`.
     static func makePNGs(drawing: PKDrawing, title: String, style: PaperStyle,
                          paperColor: PaperColor = .white,
                          pdfURL: URL? = nil, pdfPageMap: [Int?]? = nil,
@@ -147,6 +173,27 @@ enum NoteExporter {
                          pageCount: Int? = nil,
                          cancellation: ExportCancellation? = nil,
                          progress: (Double) -> Void) throws -> [URL] {
+        try onPlainPaperIfNeeded(pdfURL, cancellation) { background in
+            try writePNGs(drawing: drawing, title: title, style: style,
+                          paperColor: paperColor, pdfURL: background, pdfPageMap: pdfPageMap,
+                          stickies: stickies, textBoxes: textBoxes,
+                          pageImages: pageImages, imagesFolder: imagesFolder,
+                          tapes: tapes, pageCount: pageCount,
+                          cancellation: cancellation, progress: progress)
+        }
+    }
+
+    private static func writePNGs(drawing: PKDrawing, title: String, style: PaperStyle,
+                                  paperColor: PaperColor,
+                                  pdfURL: URL?, pdfPageMap: [Int?]?,
+                                  stickies: [StickyNote],
+                                  textBoxes: [PageTextBox],
+                                  pageImages: [PageImage],
+                                  imagesFolder: URL?,
+                                  tapes: [TapeStrip],
+                                  pageCount: Int?,
+                                  cancellation: ExportCancellation?,
+                                  progress: (Double) -> Void) throws -> [URL] {
         let layerCount = exportPageCount(for: drawing, stickies: stickies, textBoxes: textBoxes,
                                          pageImages: pageImages, tapes: tapes)
         let count = min(PageLayout.maxPages, max(layerCount, pageCount ?? 1))

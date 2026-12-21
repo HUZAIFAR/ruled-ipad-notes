@@ -1728,7 +1728,9 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
                     NoteExporter.discard(urls)
                     return
                 }
-                SharePresenter.present(urls, anchor: model.shareButtonFrame)
+                let missing = cancellation.withoutBackground ? [title] : []
+                SharePresenter.present(urls, notice: LibraryExporter.notice(skipped: [], withoutBackground: missing, incomplete: []),
+                                       anchor: model.shareButtonFrame)
             }
         }
     }

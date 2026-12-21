@@ -107,36 +107,25 @@ final class LibraryExporter: ObservableObject {
                 let imagesFolder = store.imagesFolderURL(for: note.id)
                 let tapes = store.loadTapes(for: note.id)
                 let incomplete = !store.unreadableLayers(for: note.id).isEmpty
-                func make(background: URL?) throws -> URL {
-                    try NoteExporter.makePDF(drawing: drawing,
-                                             title: note.title,
-                                             style: note.paperStyle,
-                                             paperColor: note.paperColor,
-                                             pdfURL: background,
-                                             pdfPageMap: note.pdfPageMap,
-                                             stickies: stickies,
-                                             textBoxes: textBoxes,
-                                             pageImages: pageImages,
-                                             imagesFolder: imagesFolder,
-                                             tapes: tapes,
-                                             pageCount: note.hasPDF ? note.pageCount : nil,
-                                             cancellation: cancellation) { fraction in
-                        DispatchQueue.main.async {
-                            guard self?.cancellation?.isCancelled == false else { return }
-                            self?.job?.progress = fraction
-                        }
+                let url = try NoteExporter.makePDF(drawing: drawing,
+                                                   title: note.title,
+                                                   style: note.paperStyle,
+                                                   paperColor: note.paperColor,
+                                                   pdfURL: pdf,
+                                                   pdfPageMap: note.pdfPageMap,
+                                                   stickies: stickies,
+                                                   textBoxes: textBoxes,
+                                                   pageImages: pageImages,
+                                                   imagesFolder: imagesFolder,
+                                                   tapes: tapes,
+                                                   pageCount: note.hasPDF ? note.pageCount : nil,
+                                                   cancellation: cancellation) { fraction in
+                    DispatchQueue.main.async {
+                        guard self?.cancellation?.isCancelled == false else { return }
+                        self?.job?.progress = fraction
                     }
                 }
-                let url: URL
-                var withoutBackground: [String] = []
-                do {
-                    url = try make(background: pdf)
-                } catch is NoteExporter.BackgroundUnavailable {
-                    // Still share the writing, on plain paper.
-                    url = try make(background: nil)
-                    withoutBackground = [note.title]
-                }
-                let notice = Self.notice(skipped: [], withoutBackground: withoutBackground,
+                let notice = Self.notice(skipped: [], withoutBackground: cancellation.withoutBackground ? [note.title] : [],
                                          incomplete: incomplete ? [note.title] : [])
                 self?.finish([url], started: started, notice: notice)
             } catch is CancellationError {
