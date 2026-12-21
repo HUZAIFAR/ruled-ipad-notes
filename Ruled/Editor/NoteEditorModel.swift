@@ -288,6 +288,12 @@ final class NoteEditorModel: ObservableObject {
             }
     }
 
+    /// The note is closing: leaves a save that fails from here on (the last
+    /// one, usually) for the library to show, as this editor no longer can.
+    func stopShowingSaveFailures() {
+        storeWatch = nil
+    }
+
     /// Hands the note's ink to the canvas and lets go of it: kept here, it
     /// would pin every stroke of a long note while the canvas edits its own
     /// copy. Asked again, it reads the file again; it never returns an empty

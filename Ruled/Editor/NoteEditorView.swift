@@ -353,6 +353,7 @@ struct NoteEditorView: View {
     private func close() {
         audio.stopRecording()
         audio.stopPlayback()
+        model.stopShowingSaveFailures()
         model.canvas?.flushSave()
         dismiss()
     }
