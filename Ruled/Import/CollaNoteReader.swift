@@ -68,6 +68,8 @@ enum CollaNoteReader {
     /// Most values in one JSON file, each of which becomes an object. A real
     /// page has a few, its ink being in long strings.
     static let maxJSONValues = 1_000_000
+    /// Longest name or id kept: they go into the library's list.
+    static let maxNameLength = 200
     /// PencilKit's pen draws thinner than CollaNote's for the same width;
     /// this factor was matched by eye against CollaNote's own page renders.
     static let widthBoost: CGFloat = 1.5
@@ -154,7 +156,7 @@ enum CollaNoteReader {
                 let origin = PageLayout.pageRect(index).origin
                 let placement = Placement(
                     transform: CGAffineTransform(translationX: origin.x + insetX, y: origin.y).scaledBy(x: scale, y: scale),
-                    scale: scale)
+                    scale: scale, pageSize: pageSize)
                 var isWhole = true
                 let blobs = page["_dkDrawing"].flatMap { $0 is NSNull ? nil : $0 }
                 if blobs != nil, !(blobs is [Any]) { isWhole = false }
@@ -175,10 +177,10 @@ enum CollaNoteReader {
         let name = (base["name"] as? String).flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
             ?? fallbackName
         return Note(
-            name: name.trimmingCharacters(in: .whitespaces),
+            name: String(name.trimmingCharacters(in: .whitespaces).prefix(maxNameLength)),
             created: date(base["dateCreated"]),
             modified: date(base["dateEdited"]),
-            sourceID: base["id"] as? String,
+            sourceID: (base["id"] as? String).flatMap { $0.utf8.count <= maxNameLength ? $0 : nil },
             pageSize: pageSize,
             // CollaNote rules lines at a different spacing from Ruled, so writing
             // would sit between Ruled's lines: start on blank paper instead.
@@ -204,13 +206,14 @@ enum CollaNoteReader {
         return object
     }
 
-    /// CollaNote dates are seconds since 1 January 2001.
+    /// CollaNote dates are seconds since 1 January 2001. One past 2100 isn't a
+    /// date (and an infinite one would keep the library from being saved).
     private static func date(_ value: Any?) -> Date? {
         (value as? NSNumber).flatMap { date($0.doubleValue) }
     }
 
     private static func date(_ seconds: Double) -> Date? {
-        guard seconds > 0, seconds.isFinite else { return nil }
+        guard seconds > 0, seconds < 3_124_224_000 else { return nil }
         return Date(timeIntervalSinceReferenceDate: seconds)
     }
 
@@ -220,6 +223,14 @@ enum CollaNoteReader {
     struct Placement {
         let transform: CGAffineTransform
         let scale: CGFloat
+        /// CollaNote's page. Ink can hang over its edge, but not by a page.
+        let pageSize: CGSize
+
+        func holds(_ x: Float, _ y: Float) -> Bool {
+            x.isFinite && y.isFinite
+                && abs(CGFloat(x) - pageSize.width / 2) <= pageSize.width * 1.5
+                && abs(CGFloat(y) - pageSize.height / 2) <= pageSize.height * 1.5
+        }
     }
 
     /// Adds the strokes in `bytes` to `strokes`. Returns false when some of
@@ -258,6 +269,8 @@ enum CollaNoteReader {
         var tool = 1
         var created = Date()
         var isWhole = true
+        /// PencilKit is never given a line wider than any pen's.
+        func isSensible(_ width: Float) -> Bool { width > 0 && width <= 1000 }
 
         inkLeft -= strokeCost
         do {
@@ -271,13 +284,13 @@ enum CollaNoteReader {
                         switch (number, value) {
                         case (1, .fixed32(let v)): x = v
                         case (2, .fixed32(let v)): y = v
-                        case (3, .fixed32(let v)): pointWidth = v
-                        case (4, .fixed64(let v)): time = v
+                        case (3, .fixed32(let v)) where isSensible(v): pointWidth = v
+                        case (4, .fixed64(let v)) where v.isFinite: time = v
                         default: break
                         }
                     }
                     guard points.count < maxStrokePoints, x != nil || y != nil,
-                          (x ?? 0).isFinite, (y ?? 0).isFinite else {
+                          placement.holds(x ?? 0, y ?? 0) else {
                         isWhole = false
                         return
                     }
@@ -287,7 +300,7 @@ enum CollaNoteReader {
                 case (3, .bytes(let s)):
                     try Protobuf.forEachField(s) { number, value in
                         switch (number, value) {
-                        case (1, .fixed32(let v)) where v.isFinite && v > 0: width = v
+                        case (1, .fixed32(let v)) where isSensible(v): width = v
                         case (2, .bytes(let c)):
                             try Protobuf.forEachField(c) { number, value in
                                 if case .fixed32(let v) = value, (1...4).contains(number), v.isFinite {
@@ -323,7 +336,7 @@ enum CollaNoteReader {
         let strokePoints = points.map { p -> PKStrokePoint in
             let w = max(0.3, CGFloat(p.width > 0 ? p.width : width) * placement.scale * widthBoost)
             return PKStrokePoint(location: CGPoint(x: CGFloat(p.x), y: CGFloat(p.y)).applying(placement.transform),
-                                 timeOffset: max(0, p.time - first.time),
+                                 timeOffset: min(max(0, p.time - first.time), 86_400),
                                  size: CGSize(width: w, height: w),
                                  opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
         }
