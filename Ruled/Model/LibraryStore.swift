@@ -1789,10 +1789,16 @@ final class LibraryStore: ObservableObject {
         let image = Self.renderThumbnail(for: job.drawing, style: job.style, paperColor: job.paperColor,
                                          background: background, stickies: inputs.stickies,
                                          textBoxes: inputs.textBoxes, images: photos, tapes: inputs.tapes)
-        // A note deleted meanwhile gets no thumbnail back.
-        guard noteExists(id), let png = image.pngData() else { return }
+        guard let png = image.pngData() else { return }
         do {
-            try png.write(to: job.url, options: .atomic)
+            // A note deleted meanwhile gets no thumbnail back: its files are
+            // removed on the io queue, so the check and the write go there too.
+            let isKept = try ioQueue.sync {
+                guard noteExists(id) else { return false }
+                try png.write(to: job.url, options: .atomic)
+                return true
+            }
+            guard isKept else { return }
         } catch {
             logLine("Ruled: couldn't save a thumbnail (\(error))")
             return
