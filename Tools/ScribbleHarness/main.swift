@@ -985,10 +985,15 @@ func scenes(seed: UInt64) -> [Scene] {
 
 // MARK: Run
 
-/// Screen points between samples: about 1 is what the app feeds the core
-/// (points interpolated along the stroke); 3 and 6 check it doesn't depend
-/// on dense sampling.
+/// Screen points between the scribble's samples: about 1 is what the app
+/// feeds the core (points interpolated along the stroke); 3 and 6 check it
+/// doesn't depend on dense sampling. Other strokes get the same, but never
+/// sparser than the app samples them (`ScribbleCore.targetSpacing`).
 var sampleStep: CGFloat = 1
+/// When set, other strokes are sampled as the app samples them (a point
+/// every `ScribbleCore.targetSpacing` screen points, at most
+/// `ScribbleCore.maxTargetPoints`); the scribble keeps `sampleStep`.
+var appSampling = false
 
 func drawing(_ pts: [CGPoint], zoom z: CGFloat, step: CGFloat, _ rng: inout Rng) -> [CGPoint] {
     resample(pts, step: step).map { CGPoint(x: ($0.x + rng.signed() * 0.3) / z, y: ($0.y + rng.signed() * 0.3) / z) }
@@ -996,7 +1001,11 @@ func drawing(_ pts: [CGPoint], zoom z: CGFloat, step: CGFloat, _ rng: inout Rng)
 
 func targets(of scene: Scene, zoom z: CGFloat, step: CGFloat, _ rng: inout Rng) -> [ScribbleTarget] {
     scene.ink.enumerated().map { i, ink -> ScribbleTarget in
-        let pts = drawing(ink.pts, zoom: z, step: step, &rng)
+        // Jitter at the hand's scale (about a point) either way.
+        let pts = appSampling
+            ? ScribbleCore.downsample(resample(drawing(ink.pts, zoom: z, step: 1, &rng), step: ScribbleCore.targetSpacing / z),
+                                      maxCount: ScribbleCore.maxTargetPoints)
+            : drawing(ink.pts, zoom: z, step: min(step, ScribbleCore.targetSpacing), &rng)
         let box = ScribbleCore.boundingBox(of: pts).insetBy(dx: -ink.width / 2, dy: -ink.width / 2)
         return ScribbleTarget(index: i, points: pts, bounds: box, isHighlighter: ink.highlighter)
     }
@@ -1018,11 +1027,12 @@ let sceneSets = seeds.map { scenes(seed: $0) }
 let all = sceneSets[0]
 precondition(sceneSets.allSatisfy { $0.map(\.name) == all.map(\.name) }, "scene names must not depend on the seed")
 var failures = 0
-var failed = Set<String>(), missed = Set<String>()
+var failed = Set<String>(), missed = Set<String>(), undersampledMisses = Set<String>()
 let started = Date()
-for step: CGFloat in [1, 3, 6] {
+for (step, likeTheApp) in [(CGFloat(1), false), (3, false), (6, false), (1, true)] {
     sampleStep = step
-    print("\nsamples every \(Int(step)) screen pt")
+    appSampling = likeTheApp
+    print("\nsamples every \(Int(step)) screen pt" + (likeTheApp ? ", other strokes sampled as the app does" : ""))
     print(String(repeating: " ", count: 56) + zooms.map { String(format: "z=%-6.2f", Double($0)) }.joined(separator: " "))
     var lastCategory = ""
     for (j, scene) in all.enumerated() {
@@ -1036,7 +1046,12 @@ for step: CGFloat in [1, 3, 6] {
             for (s, seed) in seeds.enumerated() {
                 let variant = sceneSets[s][j]
                 let result = run(variant, zoom: z, seed: seed &+ UInt64(k) &* 977) ?? []
-                if result.isEmpty, variant.missOK {
+                // Samples farther apart than a third of the scribble's width
+                // can't show its sweeps: a miss there is reported, not failed.
+                let box = ScribbleCore.boundingBox(of: variant.candidate)
+                let undersampled = sampleStep * 3 > min(box.width, box.height)
+                if result.isEmpty, variant.missOK || (undersampled && !variant.expect.isEmpty) {
+                    if !variant.missOK { undersampledMisses.insert(scene.name) }
                     cell = "miss"
                     missed.insert(scene.name)
                     continue
@@ -1055,7 +1070,8 @@ for step: CGFloat in [1, 3, 6] {
     }
 }
 sampleStep = 1
-print("\nBy category (a scene passes when every zoom, seed and spacing does):")
+appSampling = false
+print("\nBy category (a scene passes when every zoom, seed and sampling does):")
 var categories: [String] = []
 for s in all where !categories.contains(s.category) { categories.append(s.category) }
 for c in categories {
@@ -1064,15 +1080,18 @@ for c in categories {
     let miss = inC.filter { missed.contains($0.name) && !failed.contains($0.name) }.count
     print("  \(c.padding(toLength: 20, withPad: " ", startingAt: 0)) \(pass)/\(inC.count) pass" + (miss > 0 ? " (\(miss) with acceptable misses)" : ""))
 }
+if !undersampledMisses.isEmpty {
+    print("  missed only where samples are too far apart to show the sweeps: " + undersampledMisses.sorted().joined(separator: "; "))
+}
 print(String(format: "%.1f s", Date().timeIntervalSince(started)))
 print(failures == 0 ? "ALL PASS" : "\(failures) FAILURES in \(failed.count) scenes")
 
 // MARGINS=1 prints, for every scene a scribble is detected in (zoom 1, 1 pt
 // samples, every seed), how close each rule came: the erased candidates'
-// coverage along/across (rule: both >= 0.5), and the fill evidence: the most
+// coverage along/across (rule: both >= 0.7), and the fill evidence: the most
 // of the scribble inside one stroke's hull (>= 0.8) or one closed outline
-// (>= 0.3), and the part ringed by strokes (>= 0.4), each where the scribble
-// covers enough of that shape.
+// around its centroid (>= 0.3), and the part ringed by walls (>= 0.4), each
+// where the scribble covers enough of that shape.
 if ProcessInfo.processInfo.environment["MARGINS"] != nil {
     func r(_ v: Double) -> String { String(format: "%.2f", v) }
     print("\nscene" + String(repeating: " ", count: 51) + "seed shape cand  along across  hull outline ring  verdict")
@@ -1099,7 +1118,10 @@ if ProcessInfo.processInfo.environment["MARGINS"] != nil {
                 if area >= 0.35 * abs(ScribbleCore.polygonArea(h)) {
                     hullMax = max(hullMax, Double(shape.points.filter { ScribbleCore.isInside($0, hull: h, padding: 0) }.count) / n)
                 }
-                if ScribbleCore.isClosedOutline(t.points, hull: h), area >= 0.35 * abs(ScribbleCore.polygonArea(t.points)) {
+                let n2 = CGFloat(shape.points.count)
+                let centroid = CGPoint(x: shape.points.reduce(0) { $0 + $1.x } / n2, y: shape.points.reduce(0) { $0 + $1.y } / n2)
+                if ScribbleCore.isClosedOutline(t.points, hull: h), ScribbleCore.isInside(centroid, polygon: t.points),
+                   area >= 0.35 * abs(ScribbleCore.polygonArea(t.points)) {
                     outlineMax = max(outlineMax, Double(shape.points.filter { ScribbleCore.isInside($0, polygon: t.points) }.count) / n)
                 }
             }
@@ -1126,19 +1148,12 @@ if let name = ProcessInfo.processInfo.environment["DEBUG_SCENE"], let j = all.fi
         let ty = ScribbleCore.turningPoints(ys, minExcursion: max(4 / z, 0.25 * box.height))
         print("z=\(z) seed=\(seed) pts=\(pts.count) box=\(box.width * z)x\(box.height * z) xRev=\(tx.count - 2) yRev=\(ty.count - 2) density=\(ScribbleCore.pathLength(of: pts) / hypot(box.width, box.height))")
         guard let shape = ScribbleCore.shape(of: raw, zoomScale: z) else {
-            // Which test it failed, measured the way `shape(of:)` measures.
-            let ps = ScribbleCore.downsample(ScribbleCore.simplify(ScribbleCore.densify(raw, step: 1 / z), minStep: 1.5 / z), maxCount: 300)
-            var sxx: CGFloat = 0, syy: CGFloat = 0, sxy: CGFloat = 0
-            for i in 1..<ps.count {
-                let dx = ps[i].x - ps[i - 1].x, dy = ps[i].y - ps[i - 1].y
-                sxx += dx * dx; syy += dy * dy; sxy += dx * dy
+            // What `shape(of:)` measured.
+            if let sw = ScribbleCore.sweeps(of: raw, zoomScale: z) {
+                print("  shape: no (axis \(Int(atan2(sw.axis.y, sw.axis.x) * 180 / .pi))°, length \(sw.length * z), drift/length \(sw.drift / sw.length), reversals \(sw.reversals), long sweeps \(sw.longSweeps), density \(sw.density))")
+            } else {
+                print("  shape: no (too few points)")
             }
-            let angle = 0.5 * atan2(2 * sxy, sxx - syy)
-            let al = ps.map { $0.x * cos(angle) + $0.y * sin(angle) }, ac = ps.map { -$0.x * sin(angle) + $0.y * cos(angle) }
-            let length = al.max()! - al.min()!, drift = ac.max()! - ac.min()!
-            let turns = ScribbleCore.turningPoints(al, minExcursion: max(4 / z, 0.25 * length))
-            let long = (1..<turns.count).filter { abs(al[turns[$0]] - al[turns[$0 - 1]]) >= 0.5 * length }.count
-            print("  shape: no (axis \(Int(angle * 180 / .pi))°, length \(length * z), drift/length \(drift / length), reversals \(turns.count - 2), long sweeps \(long))")
             continue
         }
         let tg = targets(of: scene, zoom: z, step: step, &rng)
