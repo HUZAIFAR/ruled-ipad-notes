@@ -8,12 +8,18 @@ struct SharedRecording: Identifiable {
     let url: URL
 
     /// Makes the copy, off the main thread; nil if it can't be made. Copies
-    /// from earlier shares are removed first: a share still being sent when
-    /// its sheet closed keeps its file until then.
+    /// from earlier shares may still be on their way somewhere, so only those
+    /// older than a day are removed first.
     static func make(from source: URL, title: String) async -> SharedRecording? {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("SharedRecordings", isDirectory: true)
-        try? fm.removeItem(at: root)
+        let cutoff = Date().addingTimeInterval(-86400)
+        for old in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] {
+            if let date = (try? old.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+               date < cutoff {
+                try? fm.removeItem(at: old)
+            }
+        }
         let folder = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let copy = folder.appendingPathComponent(NoteExporter.fileName(title) + "." + source.pathExtension)
         do {
