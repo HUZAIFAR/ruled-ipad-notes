@@ -1710,6 +1710,14 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         scrollToPage(index + 1, animated: true)
     }
 
+    /// Whether the page at `index` is the empty one always kept after the last
+    /// writing: deleting it would only bring it straight back.
+    func isKeptBlankPage(_ index: Int) -> Bool {
+        guard index == model.pageCount - 1, !model.bookmarkedPages.contains(index),
+              (lastUsedPage ?? 0) < index else { return false }
+        return PageLayout.pagesNeeded(for: Self.bounds(of: activeDrawing.strokes)) >= model.pageCount
+    }
+
     func deletePage(_ index: Int) {
         guard model.pageCount > 1, index >= 0, index < model.pageCount else { return }
         let old = activeDrawing

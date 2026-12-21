@@ -125,7 +125,7 @@ struct NoteEditorView: View {
                           audio: audio,
                           onClose: close,
                           onRename: { renameText = model.title; renaming = true },
-                          onDeletePage: { pageToDelete = model.currentPage; confirmDeletePage = true },
+                          onDeletePage: askToDeletePage,
                           onShowPages: { showPages = true },
                           onShowAudio: { showAudio = true })
             ZStack(alignment: .bottom) {
@@ -404,6 +404,15 @@ struct NoteEditorView: View {
         closing = false
         model.stopShowingSaveFailures()
         dismiss()
+    }
+
+    private func askToDeletePage() {
+        if model.canvas?.isKeptBlankPage(model.currentPage - 1) == true {
+            model.showToast("There’s always a blank page after your writing", for: 2.5)
+            return
+        }
+        pageToDelete = model.currentPage
+        confirmDeletePage = true
     }
 
     private func flashPageBadge() {
