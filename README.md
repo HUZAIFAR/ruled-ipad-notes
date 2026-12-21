@@ -37,7 +37,7 @@ A lined-paper handwriting notes app for iPad mini, inspired by Colla-style note 
 - **Share a note** as one **PDF** or **PNG images** (one per page) from the share button in the note, or as a PDF from the library (long-press it).
 - **Share a whole folder** (share button in the folder, or long-press a folder card) as a **folder of PDFs** that keeps its subfolders, or as a single **ZIP file**. At the top level this shares all your notes.
 - **Live to Computer**: share a note with Claude Code, Gemini Antigravity, or Codex on your Mac or Windows PC as you write (includes PDF pages, cached images, and typed text boxes with a zero-overhead fast path for ink-only notes), or keep it offline. See below.
-- Autosaves about a second after you stop writing, and whenever you leave the note or the app.
+- Autosaves about a second after you stop writing (a little longer in very long notes), every few seconds while you keep writing, and whenever you leave the note or the app.
 - Fits any window: in a narrow window the note's toolbar takes extra rows and its tools scroll sideways, and it keeps clear of the window controls.
 
 Pencil-only drawing is the default on a real iPad, so one finger scrolls and two fingers zoom. You can turn on **Draw with Finger** in the ••• menu.

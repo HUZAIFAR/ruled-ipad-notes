@@ -40,6 +40,11 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     /// Image files that go with the next save, by file name.
     private var newImageFiles: [String: NoteSave.ImageFile] = [:]
     private var saveWork: DispatchWorkItem?
+    /// When the oldest change that isn't saved yet was made.
+    private var unsavedSince: Date?
+    /// The library card may look different though nothing in the note's
+    /// files changed (another paper).
+    private var cardIsStale = false
     private var lastPencilTap = Date.distantPast
     private var lastEdit = Date()
     private var overlayVersion = 0
@@ -1164,7 +1169,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
     func paperStyleDidChange() {
         refreshPaper()
-        markUnsaved(.ink) // refreshes the thumbnail
+        cardIsStale = true
+        scheduleSave()
         LiveShareService.shared.noteDidChange()
     }
 
@@ -1550,11 +1556,19 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         scheduleSave()
     }
 
+    /// Saves a moment after the last change, and during steady writing at
+    /// least every few seconds. Every save writes all of the note's ink, so
+    /// the longer the note, the longer both waits: 1 and 5 seconds for a
+    /// short one, up to 4 and 10 at 20 MB.
     private func scheduleSave() {
         saveWork?.cancel()
+        let since = unsavedSince ?? Date()
+        unsavedSince = since
+        let length = min(1, Double(model.store.inkSize(of: model.noteID)) / 20_000_000)
+        let untilDue = since.addingTimeInterval(5 + 5 * length).timeIntervalSinceNow
         let work = DispatchWorkItem { [weak self] in self?.flushSave() }
         saveWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, min(1 + 3 * length, untilDue)), execute: work)
     }
 
     /// Hands the parts that changed, as they are on screen now, to the store,
@@ -1566,8 +1580,9 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         textOverlay.flushPendingChanges()
         saveWork?.cancel()
         saveWork = nil
+        unsavedSince = nil
         let parts = unsaved
-        guard !parts.isEmpty else { return }
+        guard !parts.isEmpty || cardIsStale else { return }
         unsaved = []
 
         var save = NoteSave()
@@ -1587,7 +1602,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         lastUnsavedEdit = nil
         // The library card shows the first page.
         let pageZero = PageZeroOverlays(stickyOverlay.notes, textOverlay.boxes, imagesDisplay.items, tapeOverlay.strips)
-        if parts.contains(.ink) || pageZero != thumbnailOverlays { save.cardInk = activeDrawing }
+        if parts.contains(.ink) || cardIsStale || pageZero != thumbnailOverlays { save.cardInk = activeDrawing }
+        cardIsStale = false
         thumbnailOverlays = pageZero
         model.store.save(save, for: model.noteID)
     }

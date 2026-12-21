@@ -1312,6 +1312,7 @@ final class LibraryStore: ObservableObject {
         if let drawing = changes.drawing {
             let data = changes.encodedInk ?? drawing.dataRepresentation()
             changes.encodedInk = data
+            inkSizes.withLock { $0[id] = data.count }
             encoded.ink = FileContents(data)
         }
         encoded.pages = changes.pages
@@ -2012,11 +2013,21 @@ final class LibraryStore: ObservableObject {
             return PKDrawing()
         }
         do {
-            return try PKDrawing(data: data)
+            let drawing = try PKDrawing(data: data)
+            inkSizes.withLock { $0[id] = data.count }
+            return drawing
         } catch {
             layerUnreadable(.drawing, of: id, at: url, data: data, error: error)
             return PKDrawing()
         }
+    }
+
+    /// Bytes of each note's ink when it was last read or encoded this session.
+    private let inkSizes = OSAllocatedUnfairLock(initialState: [UUID: Int]())
+
+    /// How much a save of the note's ink writes, for spacing the saves.
+    func inkSize(of id: UUID) -> Int {
+        inkSizes.withLock { $0[id] ?? 0 }
     }
 
     private func layerUnreadable(_ layer: NoteLayer, of id: UUID, at url: URL, data: Data?, error: Error) {
