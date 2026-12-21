@@ -525,9 +525,9 @@ struct ScribbleTarget {
 /// three times as long as its diagonal. Writing moves on as it goes (m, w, e
 /// and zigzags turn back only a little each time, or drift along the line
 /// far more than they sweep), so it doesn't qualify. Writing runs sideways,
-/// so sweeps closer to vertical may drift only 0.6 times their length: tall
-/// cursive (llll, little, tell), springs and zigzags drawn along a line
-/// don't count.
+/// so sweeps closer to vertical may drift only 0.6 times their length (less
+/// when slanted) and loop over themselves no more than once: tall cursive
+/// (llll, little, tell), springs and zigzags drawn along a line don't count.
 ///
 /// A stroke is a candidate if it is no bigger than the scribble, mostly
 /// (60%) under the ground the sweeps went over (the hull of each two
@@ -601,6 +601,13 @@ enum ScribbleCore {
     static let maxDriftRatio: CGFloat = 1.5
     /// The same for sweeps closer to vertical than horizontal.
     static let maxUprightDriftRatio: CGFloat = 0.6
+    /// The lowest the limit above goes for a slant (30° or more).
+    static let minSlantFactor: CGFloat = 0.75
+    /// The most loops, like those of a cursive l, in sweeps closer to
+    /// vertical: a zigzag turns back without crossing itself.
+    static let maxUprightLoops = 1
+    /// A loop is at least this part of the sweep length tall.
+    static let minLoopHeight: CGFloat = 0.12
     static let minCrossings = 2
     /// The most strokes one scribble erases; over this it erases none.
     static let maxErased = 20
@@ -668,6 +675,21 @@ enum ScribbleCore {
         let density: CGFloat
 
         var reversals: Int { turns.count - 2 }
+        /// Turns after which it crosses the sweep before, well away from the
+        /// turn itself: the loop of an l.
+        var loops: Int {
+            guard turns.count >= 3 else { return 0 }
+            var count = 0
+            for i in 1..<(turns.count - 1) {
+                let before = Array(points[turns[i - 1]...turns[i]]), after = Array(points[turns[i]...turns[i + 1]])
+                let level = along[turns[i]]
+                func isAway(_ k: Int) -> Bool { abs(along[k] - level) >= ScribbleCore.minLoopHeight * length }
+                let awayBefore = (turns[i - 1]...turns[i]).prefix(while: isAway).count
+                let awayAfter = (turns[i]...turns[i + 1]).drop(while: { !isAway($0) }).count
+                if ScribbleCore.crossings(Array(before.prefix(awayBefore)), Array(after.suffix(awayAfter)), atLeast: 1) > 0 { count += 1 }
+            }
+            return count
+        }
         /// Closer to vertical than horizontal.
         var isUpright: Bool { abs(axis.y) > abs(axis.x) }
     }
@@ -712,10 +734,19 @@ enum ScribbleCore {
             && s.reversals >= reversals && s.longSweeps >= reversals && s.density >= minDensity
     }
 
+    /// Shaped like a scribble, but likelier tall cursive (till, llll): loops
+    /// like an l's, or too much drift for its slant (slanted writing sweeps
+    /// farther and drifts less than the same writing upright).
+    static func looksWritten(_ s: Sweeps) -> Bool {
+        guard s.isUpright else { return false }
+        return s.drift > maxUprightDriftRatio * max(s.axis.y * s.axis.y, minSlantFactor) * s.length || s.loops > maxUprightLoops
+    }
+
     /// The scribble, if `raw` (a stroke's points) is shaped like one.
     static func shape(of raw: [CGPoint], zoomScale: CGFloat) -> Shape? {
         let z = max(zoomScale, 0.25)
-        guard let s = sweeps(of: raw, zoomScale: z), isScribbleShaped(s, zoomScale: z, reversals: minReversals) else {
+        guard let s = sweeps(of: raw, zoomScale: z), isScribbleShaped(s, zoomScale: z, reversals: minReversals),
+              !looksWritten(s) else {
             return nil
         }
         let pts = s.points

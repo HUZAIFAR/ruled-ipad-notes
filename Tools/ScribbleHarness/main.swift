@@ -1029,6 +1029,29 @@ func scenes(seed: UInt64) -> [Scene] {
         beside("a colon", [[(0, -0.2), (0.04, -0.17)], [(0, 0.25), (0.04, 0.28)]])
     }
 
+    // MARK: Slanted and narrow cursive with tall loops, written over a word
+    category = "slanted-cursive"
+    let slantedWords: [(String, Template)] = [
+        ("till", chain([TC, IC, L, L], advances: [0.42, 0.33, 0.42, 0.42])),
+        ("little", LITTLE), ("tell", TELL), ("llll", LLLL),
+        ("lll", repeated(L, 3, advance: 0.45)),
+        ("still", chain([S, TC, IC, L, L], advances: [0.6, 0.42, 0.33, 0.42, 0.42])),
+        ("hill", chain([H, IC, L, L], advances: [0.6, 0.33, 0.42, 0.42])),
+    ]
+    for (name, t) in slantedWords {
+        for (kind, lo, hi, squeeze) in [("slanted", 0.2, 0.45, 1.0), ("narrow", 0, 0.1, 0.72), ("slanted narrow", 0.2, 0.45, 0.72),
+                                        ("leaning back", -0.3, -0.15, 0.85)] as [(String, CGFloat, CGFloat, CGFloat)] {
+            let k = rng.between(lo, hi)
+            let hand = slanted(t.map { ($0.0 * squeeze * rng.between(0.97, 1.03), $0.1 * rng.between(0.95, 1.05)) }, k)
+            let width = (hand.map(\.0).max()! - hand.map(\.0).min()!) * xh
+            // As wide as what is written over it.
+            let under = word([(C, 0.8), (A_BOWL, 0.85), (TALL_L, 0.4)], x: 200, y: 1400, size: min(xh, max(6, width / 2)))
+            add(Scene(name: kind + " cursive " + name + " over a word", ink: under.0,
+                      candidate: roundCorners(place(hand, x: 200 - hand.map(\.0).min()! * xh, y: 1400, size: xh), radius: 1.5),
+                      expect: []))
+        }
+    }
+
     return list
 }
 
