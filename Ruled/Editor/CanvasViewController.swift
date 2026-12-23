@@ -143,6 +143,15 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
 
     override var canBecomeFirstResponder: Bool { true }
 
+    /// On iPhone the system brings up its keyboard for whatever is the first
+    /// responder when a menu opens, over half the page. This takes its place.
+    /// Only while the controller has the role itself: text boxes and stickies
+    /// look here too when they have no keyboard of their own.
+    private let noKeyboard = UIView()
+    override var inputView: UIView? {
+        isFirstResponder && traitCollection.userInterfaceIdiom == .phone ? noKeyboard : super.inputView
+    }
+
     override var keyCommands: [UIKeyCommand]? {
         // While text is edited, ⌘Z belongs to the text.
         guard isFirstResponder || canvasView.isFirstResponder else { return nil }
