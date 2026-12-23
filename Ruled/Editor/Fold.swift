@@ -5,16 +5,19 @@ import SwiftUI
 /// phone is fully open or closed, and when the fold runs across the view:
 /// Ruled's bars are along the top and bottom then, clear of it.
 struct FoldReader: ViewModifier {
-    /// In the view's own coordinates, with the room to leave on both sides.
+    /// Where it is across the view, in the view's own coordinates, with the
+    /// room to leave on both sides. Its y and height mean nothing.
     @Binding var fold: CGRect?
 
     func body(content: Content) -> some View {
         content.background {
             if #available(iOS 27.1, *) {
                 GeometryReader { geo in
+                    // Only where it is across the view: in a scrolling view its
+                    // y changes with every frame.
                     let now = geo.reservedRegions(kind: .division).map(\.frame).first { region in
                         region.height > region.width && region.minX > 0 && region.maxX < geo.size.width
-                    }
+                    }.map { CGRect(x: $0.minX, y: 0, width: $0.width, height: 1) }
                     Color.clear
                         .onAppear { fold = now }
                         .onChange(of: now) { _, now in withAnimation(.easeInOut(duration: 0.2)) { fold = now } }
