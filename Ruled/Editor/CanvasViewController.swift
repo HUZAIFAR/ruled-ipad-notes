@@ -734,8 +734,10 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
             knownStrokeCount = nil
         }
 
-        // Erasing never needs another page.
-        if model.tool != .eraser { growPagesIfNeeded(newInk: newInk) }
+        // Erasing never needs another page, but ink that Redo puts back may.
+        if model.tool != .eraser || CACurrentMediaTime() < gesturesPausedUntil {
+            growPagesIfNeeded(newInk: newInk)
+        }
         markUnsaved(.ink)
         lastEdit = Date()
         LiveShareService.shared.noteDidChange()
