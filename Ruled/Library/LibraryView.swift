@@ -517,6 +517,9 @@ struct FolderView: View {
             }
             .padding(.horizontal, grid.padding)
             .padding(.top, 12)
+            // Beside a fold the columns are measured from the leading edge; a
+            // grid narrower than the screen would be centred.
+            .frame(maxWidth: .infinity, alignment: fold == nil ? .center : .leading)
             .readsFold(into: $fold)
             .safeAreaInset(edge: .top, spacing: 0) {
                 if merging || selecting {
