@@ -9,7 +9,7 @@ struct EditorToolbar: View {
     @ObservedObject var model: NoteEditorModel
     @ObservedObject var audio: AudioNotesController
     /// Where an iPhone Duo's fold crosses the toolbar, which is as wide as the editor.
-    let fold: CGRect?
+    let fold: Fold?
     let onClose: () -> Void
     let onRename: () -> Void
     let onDeletePage: () -> Void
@@ -95,7 +95,7 @@ struct EditorToolbar: View {
 
     /// As tall as `twoRows`, with the title and tools on one side of the fold
     /// and the actions on the other.
-    private func rows(beside fold: CGRect) -> some View {
+    private func rows(beside fold: Fold) -> some View {
         HStack(alignment: .top, spacing: 0) {
             VStack(spacing: 0) {
                 leading(titleWidth: nil)

@@ -406,7 +406,7 @@ struct FolderView: View {
     /// autosaves of an open note don't redo them behind the editor.
     @State private var derivedCache = DerivedCache()
 
-    @State private var fold: CGRect?
+    @State private var fold: Fold?
 
     @Environment(\.horizontalSizeClass) private var widthClass
 
@@ -416,10 +416,10 @@ struct FolderView: View {
     }
 
     private var columns: [GridItem] {
-        guard let fold else {
-            return [GridItem(.adaptive(minimum: grid.minimum, maximum: 210), spacing: grid.spacing, alignment: .top)]
+        let split = fold.flatMap {
+            FoldLayout.columns(beside: $0, padding: grid.padding, minimum: grid.minimum, maximum: 210, spacing: grid.spacing)
         }
-        return FoldLayout.columns(beside: fold, padding: grid.padding, minimum: grid.minimum, maximum: 210, spacing: grid.spacing)
+        return split ?? [GridItem(.adaptive(minimum: grid.minimum, maximum: 210), spacing: grid.spacing, alignment: .top)]
     }
 
     var body: some View {
@@ -429,7 +429,7 @@ struct FolderView: View {
         let derived = store.libraryLoadFailed ? DerivedLibrary()
             : derivedCache.value(folderID: folderID, sort: sort, query: query,
                                  frozen: openNote != nil, store: store)
-        withSheets(withEditAlerts(withImportAlerts(withToolbar(derived, grid(derived)))))
+        withSheets(withEditAlerts(withImportAlerts(withToolbar(derived, grid(derived).readsFold(into: $fold)))))
     }
 
     // The screen is built in steps, as one long chain is more than the
@@ -520,7 +520,6 @@ struct FolderView: View {
             // Beside a fold the columns are measured from the leading edge; a
             // grid narrower than the screen would be centred.
             .frame(maxWidth: .infinity, alignment: fold == nil ? .center : .leading)
-            .readsFold(into: $fold)
             .safeAreaInset(edge: .top, spacing: 0) {
                 if merging || selecting {
                     Text(merging

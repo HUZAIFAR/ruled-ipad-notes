@@ -11,7 +11,7 @@ struct NoteEditorView: View {
     /// The page (from 1) the user asked to delete.
     @State private var pageToDelete = 1
     @State private var showPages = false
-    @State private var fold: CGRect?
+    @State private var fold: Fold?
     @State private var showAudio = false
     @State private var showPageBadge = false
     /// Counts the badge's flashes; each new one restarts its timer.
