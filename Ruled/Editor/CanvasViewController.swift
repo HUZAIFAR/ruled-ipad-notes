@@ -113,6 +113,8 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         lastTapes = model.initialTapes
         thumbnailOverlays = PageZeroOverlays(model.initialStickies, model.initialTextBoxes,
                                              model.initialImages, model.initialTapes)
+        // Their files may still not exist, and undo asks for one or the other.
+        sessionImageFiles = Set(model.unwrittenPictures.keys)
         super.init(nibName: nil, bundle: nil)
         noteUndoManager.levelsOfUndo = Self.undoLevels
         // While the page scrolls too: a step's group otherwise stays open until
