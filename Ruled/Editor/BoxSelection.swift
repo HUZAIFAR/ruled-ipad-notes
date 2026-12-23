@@ -561,7 +561,7 @@ final class BoxSelection: NSObject, UIGestureRecognizerDelegate {
     // MARK: Layout
 
     /// The user is done with the selection.
-    private func dismiss() {
+    func dismiss() {
         let backToPen = startedByPen
         clear()
         if backToPen { host.model.backToInk() }

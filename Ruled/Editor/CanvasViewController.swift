@@ -1437,7 +1437,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
         // would bring back what the undo took away.
         if selection.isDragging { selection.cancelActiveDrag() }
         if space.isEnabled { space.cancel() }
-        selection.clear()
+        selection.dismiss()
         guard hiddenDrawing == nil else { return false }
         // Steps still waiting go on the stack first, then typing so far: the
         // step Undo takes back (new typing ends what can be redone).
