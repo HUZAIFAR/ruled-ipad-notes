@@ -694,6 +694,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     // MARK: Drawing changes & natural pen gestures
 
     func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
+        unreachedPosition = nil // the page mustn't move under the Pencil
         claimKeyboard()
         // They come before this stroke's step: above it, undoing one that
         // replaced the ink would leave the stroke out for good.
@@ -1919,6 +1920,7 @@ final class CanvasViewController: UIViewController, PKCanvasViewDelegate, UIPenc
     // MARK: Scrolling & zooming
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        unreachedPosition = nil // the reader has gone somewhere else
         claimKeyboard()
     }
 
